@@ -1,0 +1,48 @@
+# Aria2 高性能低占用推荐配置（重命名为 aria2.conf 并与 Aria2Manager.exe、aria2c.exe 放在同目录）
+
+# ===== 目录、日志与会话持久化 =====
+dir=D:/Downloads
+log=aria2.log
+log-level=notice
+input-file=aria2.session
+save-session=aria2.session
+save-session-interval=30
+force-save=false
+
+# ===== 磁盘 I/O 与内存优化 =====
+# 64MB 写缓存可大幅减少机械硬盘/SSD 随机写入
+disk-cache=64M
+# NTFS 下使用 falloc 瞬时预分配空间，兼顾速度与防碎片
+file-allocation=falloc
+continue=true
+auto-file-renaming=true
+
+# ===== 并发与连接性能 =====
+max-concurrent-downloads=5
+max-connection-per-server=16
+min-split-size=4M
+split=16
+max-overall-download-limit=0
+max-download-limit=0
+max-overall-upload-limit=0
+
+# ===== RPC 配置（供 Aria2 Explorer、优雅退出及 BT Tracker 热更新使用） =====
+enable-rpc=true
+rpc-allow-origin-all=true
+rpc-listen-all=false
+rpc-listen-port=6800
+# 建议取消下一行注释并设置自定义密钥：
+# rpc-secret=your_token_here
+
+# ===== BT / DHT 调优 =====
+enable-dht=true
+bt-enable-lpd=true
+enable-peer-exchange=true
+bt-max-peers=80
+seed-ratio=1.0
+seed-time=0
+follow-torrent=true
+bt-save-metadata=true
+bt-load-saved-metadata=true
+# 可在托盘菜单点击「更新 BT Tracker」自动写入并热生效：
+bt-tracker=

@@ -1,0 +1,117 @@
+name: Release Aria2Manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号 / Release version (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+        type: string
+      publish_release:
+        description: '正式发布 GitHub Release / Publish GitHub Release'
+        required: false
+        default: true
+        type: boolean
+      release_notes:
+        description: '补充发布说明（留空则使用内置版本简介）/ Extra release notes (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  unit-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run C unit tests
+        run: make test
+
+  build-and-release:
+    needs: unit-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure & Build (MSVC x64)
+        run: |
+          cmake -B build -A x64
+          cmake --build build --config Release --verbose
+
+      - name: Package Release Archive & Checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.version }}".Trim().TrimStart('v')
+          $stage = "dist\Aria2Manager"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build\Release\Aria2Manager.exe" "$stage\Aria2Manager.exe"
+          Copy-Item "aria2.conf.example" "$stage\aria2.conf.example"
+          Copy-Item "README.md" "$stage\README.md"
+
+          $zipPath = "dist\Aria2Manager-v$ver-win64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Copy-Item "build\Release\Aria2Manager.exe" "dist\Aria2Manager.exe"
+
+          $exeHash = (Get-FileHash "dist\Aria2Manager.exe" -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+
+          "EXE_HASH=$exeHash" >> $env:GITHUB_ENV
+          "ZIP_HASH=$zipHash" >> $env:GITHUB_ENV
+          "CLEAN_VER=$ver" >> $env:GITHUB_ENV
+          "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: Aria2Manager-v${{ env.CLEAN_VER }}-win64
+          path: |
+            dist/Aria2Manager.exe
+            dist/Aria2Manager-v${{ env.CLEAN_VER }}-win64.zip
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          $ver = $env:CLEAN_VER
+          $tag = "v$ver"
+          $notesFile = "dist\release_notes.md"
+
+          $lines = @(
+            "## Aria2Manager $tag（Aria2 管理器）",
+            "",
+            "### 版本简介 / Release Summary",
+            "- **极速零控制台运行**：启动自动加载同目录 ``aria2.conf`` 运行 ``aria2c.exe``（零 ``conhost.exe`` 驻留），退出自动通过本机 JSON-RPC 优雅刷盘 ``aria2.session`` 并配合 Job Object 彻底关闭子进程。",
+            "- **超低常驻占用**：纯 C11 + Win32 API 构建，启用 Windows 10/11 EcoQoS 效率模式、``winhttp.dll`` 按需动态加载/卸载及 ``ws2_32.dll`` / ``ole32.dll`` 延迟加载，空闲 CPU 0%。",
+            "- **极速日志查看 (``aria2.log``)**：双击托盘图标秒开/秒关运行日志，默认自动换行并带轻量行号 ``[0001]``，每 1 秒增量刷新，支持一键清空日志。",
+            "- **一键更新 BT Tracker**：托盘右键异步拉取 ``cf.trackerslist.com/all_aria2.txt``，原子更新 ``aria2.conf`` 并通过 JSON-RPC 立即热生效。",
+            "- **中文托盘与双状态图标**：内置运行中/已停止文件与托盘图标，支持开机自启及免管理员权限注册 ``aria2://`` 协议。",
+            "",
+            "### SHA-256 校验",
+            "- ``Aria2Manager.exe``: ``$($env:EXE_HASH)``",
+            "- ``Aria2Manager-v$ver-win64.zip``: ``$($env:ZIP_HASH)``"
+          )
+
+          if ($env:EXTRA_NOTES -and $env:EXTRA_NOTES.Trim().Length -gt 0) {
+            $lines += ""
+            $lines += "### 补充说明 / Additional Notes"
+            $lines += $env:EXTRA_NOTES
+          }
+
+          Set-Content -Path $notesFile -Value ($lines -join "`n") -Encoding UTF8
+
+          $null = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist\Aria2Manager.exe" $env:ZIP_PATH --clobber
+            gh release edit $tag --title "Aria2Manager $tag" --notes-file $notesFile
+          } else {
+            gh release create $tag "dist\Aria2Manager.exe" $env:ZIP_PATH `
+              --title "Aria2Manager $tag" `
+              --notes-file $notesFile `
+              --latest
+          }

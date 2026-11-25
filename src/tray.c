@@ -1,0 +1,194 @@
+#include "tray.h"
+#include "resource.h"
+#include "url_scheme.h"
+
+#include <shellapi.h>
+#include <stdio.h>
+#include <string.h>
+
+#define AUTOSTART_REG_KEY   L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define AUTOSTART_VAL_NAME  L"Aria2Manager"
+
+static HICON select_tray_icon(const TrayState *tray, bool running) {
+    if (running) {
+        return tray->icon_running;
+    }
+    return tray->icon_stopped ? tray->icon_stopped : tray->icon_running;
+}
+
+static void fill_nid(const TrayState *tray, bool running, NOTIFYICONDATAW *nid) {
+    memset(nid, 0, sizeof(*nid));
+    nid->cbSize = sizeof(*nid);
+    nid->hWnd = tray->hwnd;
+    nid->uID = 1;
+    nid->uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid->uCallbackMessage = WM_APP_TRAYICON;
+    nid->hIcon = select_tray_icon(tray, running);
+    wcsncpy(nid->szTip,
+            running ? L"Aria2 管理器 - 运行中" : L"Aria2 管理器 - 已停止",
+            (sizeof(nid->szTip) / sizeof(WCHAR)) - 1);
+}
+
+bool tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
+    memset(tray, 0, sizeof(*tray));
+    tray->hwnd = hwnd;
+    tray->taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
+
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+
+    tray->icon_running = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                           IMAGE_ICON, cx, cy, LR_SHARED);
+    if (!tray->icon_running) {
+        tray->icon_running = LoadIconW(NULL, IDI_APPLICATION);
+    }
+
+    tray->icon_stopped = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_STOPPED_ICON),
+                                           IMAGE_ICON, cx, cy, LR_SHARED);
+    return true;
+}
+
+void tray_add_or_restore(TrayState *tray, bool running) {
+    if (!tray || !tray->hwnd) return;
+    NOTIFYICONDATAW nid;
+    fill_nid(tray, running, &nid);
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        tray->icon_added = true;
+    }
+}
+
+void tray_update_status(TrayState *tray, bool running) {
+    if (!tray || !tray->icon_added) return;
+    NOTIFYICONDATAW nid;
+    fill_nid(tray, running, &nid);
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error) {
+    if (!tray || !tray->icon_added) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = tray->hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = is_error ? NIIF_ERROR : NIIF_INFO;
+    wcsncpy(nid.szInfoTitle, title ? title : L"Aria2 管理器",
+            (sizeof(nid.szInfoTitle) / sizeof(WCHAR)) - 1);
+    wcsncpy(nid.szInfo, msg ? msg : L"",
+            (sizeof(nid.szInfo) / sizeof(WCHAR)) - 1);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool tracker_busy) {
+    if (!tray || !tray->hwnd || !proc) return;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    bool running = aria2_proc_is_running(proc);
+    bool registered = url_scheme_is_registered();
+    bool autostart = autostart_is_enabled();
+    bool exe_exists = (GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
+
+    const WCHAR *status_text = running ? L"状态：Aria2 运行中"
+                                       : (exe_exists ? L"状态：Aria2 已停止" : L"状态：未找到同目录 aria2c.exe");
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, status_text);
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_DOWNLOAD_DIR, L"打开下载目录");
+    AppendMenuW(menu, MF_STRING, IDM_EDIT_CONFIG, L"编辑配置 (aria2.conf)");
+    AppendMenuW(menu, MF_STRING | (tracker_busy ? (MF_DISABLED | MF_GRAYED) : 0),
+                IDM_UPDATE_TRACKERS,
+                tracker_busy ? L"正在更新 BT Tracker..." : L"更新 BT Tracker");
+    AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2, L"重启 Aria2");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_TOGGLE_LOG_VIEWER,
+                log_open ? L"关闭日志窗口" : L"查看运行日志 (aria2.log)");
+    AppendMenuW(menu, MF_STRING, IDM_CLEAR_LOG, L"清空日志 (aria2.log)");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),
+                IDM_TOGGLE_AUTOSTART, L"开机自启动");
+    AppendMenuW(menu, MF_STRING | (registered ? MF_CHECKED : MF_UNCHECKED),
+                IDM_REGISTER_SCHEME, L"注册 aria2:// 协议");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(tray->hwnd);
+    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                     pt.x, pt.y, tray->hwnd, NULL);
+    PostMessageW(tray->hwnd, WM_NULL, 0, 0);
+
+    DestroyMenu(menu);
+}
+
+void tray_cleanup(TrayState *tray) {
+    if (!tray) return;
+    if (tray->icon_added) {
+        NOTIFYICONDATAW nid;
+        memset(&nid, 0, sizeof(nid));
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = tray->hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        tray->icon_added = false;
+    }
+    tray->icon_running = NULL;
+    tray->icon_stopped = NULL;
+}
+
+bool autostart_is_enabled(void) {
+    WCHAR exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return false;
+    }
+
+    WCHAR expected[MAX_PATH + 16];
+    _snwprintf(expected, sizeof(expected) / sizeof(WCHAR), L"\"%ls\"", exe_path);
+    expected[(sizeof(expected) / sizeof(WCHAR)) - 1] = L'\0';
+
+    WCHAR actual[MAX_PATH + 64] = {0};
+    DWORD cb = sizeof(actual);
+    if (RegGetValueW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, AUTOSTART_VAL_NAME,
+                     RRF_RT_REG_SZ, NULL, actual, &cb) != ERROR_SUCCESS) {
+        return false;
+    }
+    return _wcsicmp(actual, expected) == 0;
+}
+
+bool autostart_set_enabled(bool enable) {
+    HKEY hkey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, KEY_WRITE, &hkey) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    LSTATUS st;
+    if (!enable) {
+        st = RegDeleteValueW(hkey, AUTOSTART_VAL_NAME);
+        RegCloseKey(hkey);
+        return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
+    }
+
+    WCHAR exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        RegCloseKey(hkey);
+        return false;
+    }
+
+    WCHAR cmd[MAX_PATH + 16];
+    _snwprintf(cmd, sizeof(cmd) / sizeof(WCHAR), L"\"%ls\"", exe_path);
+    cmd[(sizeof(cmd) / sizeof(WCHAR)) - 1] = L'\0';
+
+    st = RegSetValueExW(hkey, AUTOSTART_VAL_NAME, 0, REG_SZ, (const BYTE *)cmd,
+                        (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
+    RegCloseKey(hkey);
+    return st == ERROR_SUCCESS;
+}
