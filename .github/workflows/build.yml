@@ -44,31 +44,13 @@ jobs:
           cmake -B build -A x64 -DAPP_VERSION="$ver"
           cmake --build build --config Release --verbose
 
-      - name: Package Release Archive & SHA256SUMS.txt
+      - name: Prepare Binary & SHA256SUMS.txt
         shell: pwsh
         run: |
-          $ver = $env:CLEAN_VER
-          $stage = "dist\Aria2Manager"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "build\Release\Aria2Manager.exe" "$stage\Aria2Manager.exe"
-          Copy-Item "aria2.conf.example" "$stage\aria2.conf.example"
-          Copy-Item "README.md" "$stage\README.md"
-
-          $zipName = "Aria2Manager-v$ver-win64.zip"
-          $zipPath = "dist\$zipName"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item "build\Release\Aria2Manager.exe" "dist\Aria2Manager.exe"
-
           $exeHash = (Get-FileHash "dist\Aria2Manager.exe" -Algorithm SHA256).Hash.ToLower()
-          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-
-          $sums = @(
-            "$exeHash  Aria2Manager.exe",
-            "$zipHash  $zipName"
-          ) -join "`n"
-          Set-Content -Path "dist\SHA256SUMS.txt" -Value ($sums + "`n") -NoNewline -Encoding UTF8
-
-          "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV
+          Set-Content -Path "dist\SHA256SUMS.txt" -Value ("$exeHash  Aria2Manager.exe`n") -NoNewline -Encoding UTF8
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v6
@@ -76,7 +58,6 @@ jobs:
           name: Aria2Manager-v${{ env.CLEAN_VER }}-win64
           path: |
             dist/Aria2Manager.exe
-            dist/Aria2Manager-v${{ env.CLEAN_VER }}-win64.zip
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -107,10 +88,10 @@ jobs:
 
           $null = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist\Aria2Manager.exe" $env:ZIP_PATH "dist\SHA256SUMS.txt" --clobber
+            gh release upload $tag "dist\Aria2Manager.exe" "dist\SHA256SUMS.txt" --clobber
             gh release edit $tag --title "Aria2Manager $tag" --notes-file $notesFile
           } else {
-            gh release create $tag "dist\Aria2Manager.exe" $env:ZIP_PATH "dist\SHA256SUMS.txt" `
+            gh release create $tag "dist\Aria2Manager.exe" "dist\SHA256SUMS.txt" `
               --title "Aria2Manager $tag" `
               --notes-file $notesFile `
               --latest

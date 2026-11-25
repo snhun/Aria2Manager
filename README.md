@@ -13,7 +13,7 @@
 
 ### 编译与使用
 - **本地编译**：运行 `build_msvc.bat`（推荐）、`build_mingw.bat` 或 `cmake -B build -A x64 && cmake --build build --config Release`。
-- **正式发布**：在 GitHub Actions 页面手动触发工作流，默认版本号 `1.0.0` 并勾选发布 Release，即可自动编译并上传 `Aria2Manager.exe` 与打包压缩包。
+- **正式发布**：在 GitHub Actions 页面手动触发工作流，默认版本号 `1.0.0` 并勾选发布 Release，即可自动编译并上传 `Aria2Manager.exe` 与 `SHA256SUMS.txt`。
 - **运行方式**：将 `Aria2Manager.exe` 放入 `aria2c.exe` 同目录，将配置文件命名为 `aria2.conf`（可参考 `aria2.conf.example`），双击启动即可。
 
 ## English
@@ -29,5 +29,5 @@
 
 ### Build & Usage
 - **Local Build**: Run `build_msvc.bat` (recommended), `build_mingw.bat`, or `cmake -B build -A x64 && cmake --build build --config Release` (`make test` runs the C unit tests).
-- **GitHub Release**: Trigger the workflow manually in GitHub Actions (default version `1.0.0`, Release publishing enabled by default) to build and publish `Aria2Manager.exe` and the release archive.
+- **GitHub Release**: Trigger the workflow manually in GitHub Actions (default version `1.0.0`, Release publishing enabled by default) to build and publish `Aria2Manager.exe` and `SHA256SUMS.txt`.
 - **Usage**: Place `Aria2Manager.exe` alongside `aria2c.exe` and `aria2.conf` (see `aria2.conf.example`), then launch `Aria2Manager.exe`.
