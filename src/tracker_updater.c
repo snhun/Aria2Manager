@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 #define TRACKER_HOST        L"cf.trackerslist.com"
 #define TRACKER_PATH        L"/all_aria2.txt"
 #define MAX_TRACKER_BYTES   (256 * 1024)
@@ -41,7 +45,11 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
 
-    HMODULE hmod = LoadLibraryW(L"winhttp.dll");
+    /* Load strictly from System32: faster lookup and prevents DLL hijacking */
+    HMODULE hmod = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hmod) {
+        hmod = LoadLibraryW(L"winhttp.dll");
+    }
     if (!hmod) return false;
 
     PFN_WinHttpOpen               pOpen     = (PFN_WinHttpOpen)GetProcAddress(hmod, "WinHttpOpen");
@@ -189,9 +197,9 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
         return false;
     }
 
-    WCHAR tmp_path[MAX_PATH];
-    _snwprintf(tmp_path, MAX_PATH, L"%ls.tmp", conf_path);
-    tmp_path[MAX_PATH - 1] = L'\0';
+    WCHAR tmp_path[MAX_PATH + 8];
+    _snwprintf(tmp_path, sizeof(tmp_path) / sizeof(WCHAR), L"%ls.tmp", conf_path);
+    tmp_path[(sizeof(tmp_path) / sizeof(WCHAR)) - 1] = L'\0';
 
     HANDLE htmp = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, NULL);

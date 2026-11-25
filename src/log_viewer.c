@@ -58,27 +58,28 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     WCHAR *norm = heap_norm ? (WCHAR *)malloc(norm_cap * sizeof(WCHAR)) : stack_norm;
 
     if (norm) {
-        /* If currently showing a placeholder ("为空"/"已清空"), replace instead of appending */
         bool do_append = append && lv->has_real_content;
         if (!do_append) {
             lv->line_num = 1;
             lv->at_line_start = true;
         }
 
+        /* Skip raw '\r' and always emit "\r\n" on '\n' so split CRLF across 1s reads never double-breaks */
         size_t o = 0;
         for (int i = 0; i < wlen; ++i) {
             WCHAR ch = wbuf[i];
-            if (lv->at_line_start && ch != L'\r' && ch != L'\n') {
-                o += format_line_prefix(norm + o, lv->line_num++);
-                lv->at_line_start = false;
+            if (ch == L'\r') {
+                continue;
             }
             if (ch == L'\n') {
-                if (i == 0 || wbuf[i - 1] != L'\r') {
-                    norm[o++] = L'\r';
-                }
+                norm[o++] = L'\r';
                 norm[o++] = L'\n';
                 lv->at_line_start = true;
             } else {
+                if (lv->at_line_start) {
+                    o += format_line_prefix(norm + o, lv->line_num++);
+                    lv->at_line_start = false;
+                }
                 norm[o++] = ch;
             }
         }
@@ -90,7 +91,6 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         } else {
             int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
             if (cur_len > 96 * 1024) {
-                /* Trim on a clean line boundary instead of slicing mid-line */
                 int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)(cur_len / 2), 0);
                 int cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
                 if (cut_idx <= 0) cut_idx = cur_len / 2;

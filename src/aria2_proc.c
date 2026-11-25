@@ -60,6 +60,8 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
 
     ctx->conf_exists = false;
     ctx->conf_has_log = false;
+    ctx->conf_mtime.dwLowDateTime = 0;
+    ctx->conf_mtime.dwHighDateTime = 0;
     ctx->rpc_port = 6800;
     ctx->rpc_secret[0] = '\0';
     ctx->input_file[0] = L'\0';
@@ -76,6 +78,11 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
         return;
     }
     ctx->conf_exists = true;
+
+    BY_HANDLE_FILE_INFORMATION finfo;
+    if (GetFileInformationByHandle(hfile, &finfo)) {
+        ctx->conf_mtime = finfo.ftLastWriteTime;
+    }
 
     LARGE_INTEGER fsize;
     if (!GetFileSizeEx(hfile, &fsize) || fsize.QuadPart <= 0 || fsize.QuadPart > ARIA2_CONF_CACHE_MAX_BYTES) {
@@ -426,8 +433,18 @@ bool aria2_proc_is_running(const Aria2Proc *ctx) {
     return WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT;
 }
 
-void aria2_proc_get_download_dir(const Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {
+void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {
     if (!ctx || !out_dir || out_cap == 0) return;
+
+    /* Refresh cached dir= only if aria2.conf's modification timestamp changed */
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
+        if (!ctx->conf_exists ||
+            fad.ftLastWriteTime.dwLowDateTime != ctx->conf_mtime.dwLowDateTime ||
+            fad.ftLastWriteTime.dwHighDateTime != ctx->conf_mtime.dwHighDateTime) {
+            aria2_proc_reload_conf_cache(ctx);
+        }
+    }
 
     if (ctx->download_dir[0] != L'\0' &&
         GetFileAttributesW(ctx->download_dir) != INVALID_FILE_ATTRIBUTES) {
