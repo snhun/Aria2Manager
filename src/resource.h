@@ -20,8 +20,10 @@
 #define WM_APP_ARIA2_EXITED     (WM_APP + 2)
 #define WM_APP_ENSURE_RUNNING   (WM_APP + 3)
 #define WM_APP_TRACKERS_DONE    (WM_APP + 4)
+#define WM_APP_LOG_CLOSED       (WM_APP + 5)
 
 /* Timer IDs */
 #define IDT_RESTART_BACKOFF     1
+#define IDT_IDLE_MEM_TRIM       2
 
 #endif /* ARIA2_RESOURCE_H */

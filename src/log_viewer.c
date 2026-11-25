@@ -1,7 +1,7 @@
 #include "log_viewer.h"
 #include "resource.h"
+#include "url_scheme.h"
 
-#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,7 +64,6 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             lv->at_line_start = true;
         }
 
-        /* Skip raw '\r' and always emit "\r\n" on '\n' so split CRLF across 1s reads never double-breaks */
         size_t o = 0;
         for (int i = 0; i < wlen; ++i) {
             WCHAR ch = wbuf[i];
@@ -258,7 +257,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         if (lv && LOWORD(wparam) == LOG_BTN_CLEAR_ID) {
             log_viewer_clear_file(lv, lv->log_path);
         } else if (lv && LOWORD(wparam) == LOG_BTN_OPEN_ID) {
-            ShellExecuteW(NULL, L"open", lv->log_path, NULL, NULL, SW_SHOWNORMAL);
+            url_scheme_open_path(lv->log_path);
         }
         return 0;
 
@@ -269,6 +268,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
     case WM_DESTROY:
         KillTimer(hwnd, LOG_REFRESH_TIMER_ID);
         if (lv) {
+            HWND owner = lv->owner_hwnd;
             if (lv->font) {
                 DeleteObject(lv->font);
                 lv->font = NULL;
@@ -279,17 +279,20 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             lv->line_num = 1;
             lv->at_line_start = true;
             lv->has_real_content = false;
+            if (owner && IsWindow(owner)) {
+                PostMessageW(owner, WM_APP_LOG_CLOSED, 0, 0);
+            }
         }
-        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
     }
 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-void log_viewer_open(LogViewer *lv, HINSTANCE hinst, const WCHAR *log_path) {
+void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (!lv || !log_path) return;
 
+    lv->owner_hwnd = owner_hwnd;
     wcsncpy(lv->log_path, log_path, MAX_PATH - 1);
     lv->log_path[MAX_PATH - 1] = L'\0';
 
@@ -341,11 +344,11 @@ void log_viewer_close(LogViewer *lv) {
     }
 }
 
-void log_viewer_toggle(LogViewer *lv, HINSTANCE hinst, const WCHAR *log_path) {
+void log_viewer_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (log_viewer_is_open(lv)) {
         log_viewer_close(lv);
     } else {
-        log_viewer_open(lv, hinst, log_path);
+        log_viewer_open(lv, owner_hwnd, hinst, log_path);
     }
 }
 

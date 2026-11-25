@@ -22,4 +22,10 @@ bool url_scheme_is_registered(void);
  */
 bool url_scheme_handle_cmdline(const WCHAR *url_w, bool *out_is_start);
 
+/*
+ * Open a folder or file via detached explorer.exe without calling ShellExecuteW,
+ * keeping combase.dll / windows.storage.dll out of the resident daemon process.
+ */
+void url_scheme_open_path(const WCHAR *path);
+
 #endif /* ARIA2_URL_SCHEME_H */

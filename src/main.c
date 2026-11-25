@@ -12,6 +12,8 @@
 #include "tray.h"
 #include "url_scheme.h"
 
+#define IDLE_MEM_TRIM_DELAY_MS  5000UL
+
 static const WCHAR kWindowClass[] = L"Aria2ManagerHiddenWnd";
 static const WCHAR kMutexName[]   = L"Local\\Aria2Manager_SingleInstance_Mutex";
 
@@ -25,8 +27,15 @@ typedef struct AppContext {
 
 static AppContext g_app;
 
-static void trim_working_set(void) {
+static void reclaim_idle_memory(void) {
+    HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+static void schedule_idle_mem_trim(HWND hwnd) {
+    if (hwnd && !g_app.cleaned_up) {
+        SetTimer(hwnd, IDT_IDLE_MEM_TRIM, IDLE_MEM_TRIM_DELAY_MS, NULL);
+    }
 }
 
 static void set_efficiency_mode(bool enable) {
@@ -59,7 +68,6 @@ static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
     g_app.cleaned_up = true;
 
-    /* Restore normal priority so exit / OS shutdown cleanup finishes at full speed */
     set_efficiency_mode(false);
     tracker_updater_cancel();
     log_viewer_close(&g_app.log_viewer);
@@ -69,6 +77,7 @@ static void cleanup_once(void) {
 
 static void shutdown_and_exit(HWND hwnd) {
     KillTimer(hwnd, IDT_RESTART_BACKOFF);
+    KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
     cleanup_once();
     DestroyWindow(hwnd);
 }
@@ -77,7 +86,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     if (g_app.tray.taskbar_created_msg != 0 && msg == g_app.tray.taskbar_created_msg) {
         if (!g_app.cleaned_up) {
             tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc));
-            trim_working_set();
+            schedule_idle_mem_trim(hwnd);
         }
         return 0;
     }
@@ -89,10 +98,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             tray_show_menu(&g_app.tray, &g_app.proc,
                            log_viewer_is_open(&g_app.log_viewer),
                            tracker_updater_is_busy());
-            trim_working_set();
+            schedule_idle_mem_trim(hwnd);
         } else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) {
-            log_viewer_toggle(&g_app.log_viewer, g_app.hinst, g_app.proc.log_path);
+            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, g_app.proc.log_path);
         }
+        return 0;
+
+    case WM_APP_LOG_CLOSED:
+        schedule_idle_mem_trim(hwnd);
         return 0;
 
     case WM_APP_ARIA2_EXITED: {
@@ -112,6 +125,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             aria2_proc_start(&g_app.proc);
         }
         tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+        schedule_idle_mem_trim(hwnd);
         return 0;
 
     case WM_APP_TRACKERS_DONE: {
@@ -128,7 +142,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             tray_show_balloon(&g_app.tray, L"BT Tracker 更新失败",
                               L"请检查网络连接或确认同目录 aria2.conf 具有写入权限。", true);
         }
-        trim_working_set();
+        schedule_idle_mem_trim(hwnd);
         return 0;
     }
 
@@ -139,6 +153,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 aria2_proc_start(&g_app.proc);
                 tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
             }
+        } else if (wparam == IDT_IDLE_MEM_TRIM) {
+            KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
+            if (!g_app.cleaned_up && !log_viewer_is_open(&g_app.log_viewer)) {
+                reclaim_idle_memory();
+            }
         }
         return 0;
 
@@ -148,12 +167,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_OPEN_DOWNLOAD_DIR: {
             WCHAR dl_dir[MAX_PATH];
             aria2_proc_get_download_dir(&g_app.proc, dl_dir, MAX_PATH);
-            ShellExecuteW(NULL, L"open", dl_dir, NULL, NULL, SW_SHOWNORMAL);
+            url_scheme_open_path(dl_dir);
             break;
         }
         case IDM_EDIT_CONFIG:
             if (GetFileAttributesW(g_app.proc.conf_path) != INVALID_FILE_ATTRIBUTES) {
-                ShellExecuteW(NULL, L"open", g_app.proc.conf_path, NULL, NULL, SW_SHOWNORMAL);
+                url_scheme_open_path(g_app.proc.conf_path);
             } else {
                 tray_show_balloon(&g_app.tray, L"未找到配置文件",
                                   L"同目录下不存在 aria2.conf，请先创建或复制配置模板。", true);
@@ -174,7 +193,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             break;
 
         case IDM_TOGGLE_LOG_VIEWER:
-            log_viewer_toggle(&g_app.log_viewer, g_app.hinst, g_app.proc.log_path);
+            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, g_app.proc.log_path);
             break;
 
         case IDM_CLEAR_LOG:
@@ -199,7 +218,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             shutdown_and_exit(hwnd);
             return 0;
         }
-        trim_working_set();
+        schedule_idle_mem_trim(hwnd);
         return 0;
 
     case WM_CLOSE:
@@ -207,7 +226,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_QUERYENDSESSION:
-        /* Declare clean session-save reason during OS shutdown / reboot / logoff */
         if (aria2_proc_is_running(&g_app.proc)) {
             ShutdownBlockReasonCreate(hwnd, L"正在保存 Aria2 下载会话...");
         }
@@ -216,6 +234,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case WM_ENDSESSION:
         if (wparam) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
+            KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
             cleanup_once();
         }
         ShutdownBlockReasonDestroy(hwnd);
@@ -235,7 +254,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     bool launched_by_start_url = false;
 
-    /* Fast path: skip CommandLineToArgvW entirely on normal launches with no arguments */
     if (cmdline && cmdline[0] != L'\0') {
         int argc = 0;
         LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -276,7 +294,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 0;
     }
 
-    /* Shut down slightly earlier during Windows reboot/logoff while loopback RPC is still active */
     SetProcessShutdownParameters(0x280, 0);
 
     g_app.hinst = hinst;
@@ -305,16 +322,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 1;
     }
 
-    /* Launch aria2c first at full P-core speed, then register tray icon in parallel */
     aria2_proc_init(&g_app.proc, hwnd);
     bool started = aria2_proc_start(&g_app.proc);
 
     tray_init(&g_app.tray, hwnd, hinst);
     tray_add_or_restore(&g_app.tray, started);
 
-    /* Only enter EcoQoS Efficiency Mode and trim RAM AFTER startup completes */
     set_efficiency_mode(true);
-    trim_working_set();
+    reclaim_idle_memory();
+    schedule_idle_mem_trim(hwnd);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

@@ -10,6 +10,33 @@
 #define ARIA2_REG_ROOT_KEY  L"Software\\Classes\\aria2"
 #define ARIA2_REG_CMD_KEY   L"Software\\Classes\\aria2\\shell\\open\\command"
 
+void url_scheme_open_path(const WCHAR *path) {
+    if (!path || !*path) return;
+    WCHAR win_dir[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    WCHAR explorer_exe[MAX_PATH + 16];
+    _snwprintf(explorer_exe, sizeof(explorer_exe) / sizeof(WCHAR), L"%ls\\explorer.exe", win_dir);
+    explorer_exe[(sizeof(explorer_exe) / sizeof(WCHAR)) - 1] = L'\0';
+
+    WCHAR cmdline[MAX_PATH * 2 + 32];
+    _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" \"%ls\"", explorer_exe, path);
+    cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    if (CreateProcessW(explorer_exe, cmdline, NULL, NULL, FALSE,
+                       NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 bool url_scheme_register(void) {
     WCHAR exe_path[MAX_PATH];
     DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
