@@ -13,7 +13,7 @@ RES_OBJ := app_res.o
 
 all: $(TARGET)
 
-$(RES_OBJ): res/app.rc res/app.manifest res/app.ico res/app_stopped.ico src/resource.h
+$(RES_OBJ): res/app.rc res/app.manifest res/app.ico res/app_stopped.ico src/resource.h src/version.h
 	$(WINDRES) --codepage=65001 res/app.rc -O coff -o $(RES_OBJ)
 
 $(TARGET): $(SRCS) $(RES_OBJ)

@@ -1,8 +1,28 @@
 cmake_minimum_required(VERSION 3.16)
-project(Aria2Manager VERSION 1.0.0 LANGUAGES C)
+
+set(APP_VERSION "1.0.0" CACHE STRING "Release version (MAJOR.MINOR.PATCH)")
+string(REGEX MATCH "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)" _ver_match "${APP_VERSION}")
+if(_ver_match)
+    set(APP_VER_MAJOR "${CMAKE_MATCH_1}")
+    set(APP_VER_MINOR "${CMAKE_MATCH_2}")
+    set(APP_VER_PATCH "${CMAKE_MATCH_3}")
+else()
+    set(APP_VER_MAJOR 1)
+    set(APP_VER_MINOR 0)
+    set(APP_VER_PATCH 0)
+endif()
+set(APP_VERSION_CLEAN "${APP_VER_MAJOR}.${APP_VER_MINOR}.${APP_VER_PATCH}")
+
+project(Aria2Manager VERSION ${APP_VERSION_CLEAN} LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/res/app.manifest.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated_app.manifest"
+    @ONLY
+)
 
 add_executable(Aria2Manager WIN32
     src/main.c
@@ -15,6 +35,10 @@ add_executable(Aria2Manager WIN32
     res/app.rc
 )
 
+target_include_directories(Aria2Manager PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 target_compile_definitions(Aria2Manager PRIVATE
     UNICODE
     _UNICODE
@@ -22,6 +46,10 @@ target_compile_definitions(Aria2Manager PRIVATE
     _WIN32_WINNT=0x0601
     WINVER=0x0601
     _CRT_SECURE_NO_WARNINGS
+    APP_VER_MAJOR=${APP_VER_MAJOR}
+    APP_VER_MINOR=${APP_VER_MINOR}
+    APP_VER_PATCH=${APP_VER_PATCH}
+    USE_GENERATED_MANIFEST
 )
 
 target_link_libraries(Aria2Manager PRIVATE

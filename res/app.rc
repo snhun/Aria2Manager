@@ -1,16 +1,21 @@
 #pragma code_page(65001)
 #include <winresrc.h>
 #include "../src/resource.h"
+#include "../src/version.h"
 
 /* Lowest numeric ICON ID is automatically used as the .exe file icon in Windows Explorer */
 IDI_APP_ICON         ICON "app.ico"
 IDI_APP_STOPPED_ICON ICON "app_stopped.ico"
 
+#ifdef USE_GENERATED_MANIFEST
+1 24 "generated_app.manifest"
+#else
 1 24 "app.manifest"
+#endif
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,0
+ PRODUCTVERSION APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -22,11 +27,11 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "FileDescription", "Aria2 管理器"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", APP_VERSION_STR_4
             VALUE "InternalName", "Aria2Manager"
             VALUE "OriginalFilename", "Aria2Manager.exe"
             VALUE "ProductName", "Aria2 管理器"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", APP_VERSION_STR_4
         END
     END
     BLOCK "VarFileInfo"

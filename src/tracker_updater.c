@@ -1,6 +1,7 @@
 #include "tracker_updater.h"
 #include "resource.h"
 #include "url_parse.h"
+#include "version.h"
 
 #include <winhttp.h>
 #include <stdio.h>
@@ -60,7 +61,7 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         return false;
     }
 
-    HINTERNET hsession = pOpen(L"Aria2Manager/1.0",
+    HINTERNET hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
                                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                WINHTTP_NO_PROXY_NAME,
                                WINHTTP_NO_PROXY_BYPASS, 0);
