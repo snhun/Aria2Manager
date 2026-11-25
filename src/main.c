@@ -29,8 +29,9 @@ static void trim_working_set(void) {
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
-static void enable_efficiency_mode(void) {
-    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+static void set_efficiency_mode(bool enable) {
+    SetPriorityClass(GetCurrentProcess(),
+                     enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
 
     typedef struct LocalPowerThrottling {
         ULONG Version;
@@ -46,7 +47,10 @@ static void enable_efficiency_mode(void) {
     PFN_SetProcessInformation pSetProcInfo =
         (PFN_SetProcessInformation)GetProcAddress(hkernel, "SetProcessInformation");
     if (pSetProcInfo) {
-        LocalPowerThrottling pt = { 1, 1, 1 };
+        LocalPowerThrottling pt;
+        pt.Version = 1;
+        pt.ControlMask = 1;
+        pt.StateMask = enable ? 1 : 0;
         pSetProcInfo(GetCurrentProcess(), 4, &pt, sizeof(pt));
     }
 }
@@ -54,6 +58,10 @@ static void enable_efficiency_mode(void) {
 static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
     g_app.cleaned_up = true;
+
+    /* Restore normal priority so exit / OS shutdown cleanup finishes at full speed */
+    set_efficiency_mode(false);
+    tracker_updater_cancel();
     log_viewer_close(&g_app.log_viewer);
     tray_cleanup(&g_app.tray);
     aria2_proc_cleanup(&g_app.proc);
@@ -67,13 +75,16 @@ static void shutdown_and_exit(HWND hwnd) {
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (g_app.tray.taskbar_created_msg != 0 && msg == g_app.tray.taskbar_created_msg) {
-        tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc));
-        trim_working_set();
+        if (!g_app.cleaned_up) {
+            tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+            trim_working_set();
+        }
         return 0;
     }
 
     switch (msg) {
     case WM_APP_TRAYICON:
+        if (g_app.cleaned_up) return 0;
         if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU) {
             tray_show_menu(&g_app.tray, &g_app.proc,
                            log_viewer_is_open(&g_app.log_viewer),
@@ -85,6 +96,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_APP_ARIA2_EXITED: {
+        if (g_app.cleaned_up) return 0;
         DWORD delay_ms = aria2_proc_on_exited(&g_app.proc);
         tray_update_status(&g_app.tray, false);
         if (delay_ms > 0) {
@@ -94,6 +106,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     }
 
     case WM_APP_ENSURE_RUNNING:
+        if (g_app.cleaned_up) return 0;
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
         if (!aria2_proc_is_running(&g_app.proc)) {
             aria2_proc_start(&g_app.proc);
@@ -102,6 +115,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_APP_TRACKERS_DONE: {
+        if (g_app.cleaned_up) return 0;
         bool ok = (wparam != 0);
         size_t count = (size_t)lparam;
         if (ok) {
@@ -121,12 +135,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case WM_TIMER:
         if (wparam == IDT_RESTART_BACKOFF) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            aria2_proc_start(&g_app.proc);
-            tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+            if (!g_app.cleaned_up) {
+                aria2_proc_start(&g_app.proc);
+                tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+            }
         }
         return 0;
 
     case WM_COMMAND:
+        if (g_app.cleaned_up) return 0;
         switch (LOWORD(wparam)) {
         case IDM_OPEN_DOWNLOAD_DIR: {
             WCHAR dl_dir[MAX_PATH];
@@ -190,12 +207,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_QUERYENDSESSION:
+        /* Declare clean session-save reason during OS shutdown / reboot / logoff */
+        if (aria2_proc_is_running(&g_app.proc)) {
+            ShutdownBlockReasonCreate(hwnd, L"正在保存 Aria2 下载会话...");
+        }
         return TRUE;
 
     case WM_ENDSESSION:
         if (wparam) {
+            KillTimer(hwnd, IDT_RESTART_BACKOFF);
             cleanup_once();
         }
+        ShutdownBlockReasonDestroy(hwnd);
         return 0;
 
     case WM_DESTROY:
@@ -208,35 +231,37 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     (void)hprev;
-    (void)cmdline;
     (void)show;
 
     bool launched_by_start_url = false;
 
-    int argc = 0;
-    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) {
-        for (int i = 1; i < argc; ++i) {
-            if (_wcsicmp(argv[i], L"--register") == 0) {
-                bool ok = url_scheme_register();
-                LocalFree(argv);
-                return ok ? 0 : 1;
-            } else if (_wcsicmp(argv[i], L"--unregister") == 0) {
-                bool ok = url_scheme_unregister();
-                LocalFree(argv);
-                return ok ? 0 : 1;
-            } else if (_wcsnicmp(argv[i], L"aria2://", 8) == 0) {
-                bool is_start = false;
-                if (url_scheme_handle_cmdline(argv[i], &is_start)) {
+    /* Fast path: skip CommandLineToArgvW entirely on normal launches with no arguments */
+    if (cmdline && cmdline[0] != L'\0') {
+        int argc = 0;
+        LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--register") == 0) {
+                    bool ok = url_scheme_register();
                     LocalFree(argv);
-                    return 0;
-                }
-                if (is_start) {
-                    launched_by_start_url = true;
+                    return ok ? 0 : 1;
+                } else if (_wcsicmp(argv[i], L"--unregister") == 0) {
+                    bool ok = url_scheme_unregister();
+                    LocalFree(argv);
+                    return ok ? 0 : 1;
+                } else if (_wcsnicmp(argv[i], L"aria2://", 8) == 0) {
+                    bool is_start = false;
+                    if (url_scheme_handle_cmdline(argv[i], &is_start)) {
+                        LocalFree(argv);
+                        return 0;
+                    }
+                    if (is_start) {
+                        launched_by_start_url = true;
+                    }
                 }
             }
+            LocalFree(argv);
         }
-        LocalFree(argv);
     }
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, kMutexName);
@@ -251,7 +276,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 0;
     }
 
-    enable_efficiency_mode();
+    /* Shut down slightly earlier during Windows reboot/logoff while loopback RPC is still active */
+    SetProcessShutdownParameters(0x280, 0);
 
     g_app.hinst = hinst;
 
@@ -279,12 +305,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 1;
     }
 
+    /* Launch aria2c first at full P-core speed, then register tray icon in parallel */
     aria2_proc_init(&g_app.proc, hwnd);
-    tray_init(&g_app.tray, hwnd, hinst);
-
     bool started = aria2_proc_start(&g_app.proc);
+
+    tray_init(&g_app.tray, hwnd, hinst);
     tray_add_or_restore(&g_app.tray, started);
 
+    /* Only enter EcoQoS Efficiency Mode and trim RAM AFTER startup completes */
+    set_efficiency_mode(true);
     trim_working_set();
 
     MSG msg;

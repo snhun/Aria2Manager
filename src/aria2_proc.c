@@ -140,13 +140,11 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
 
 static void ensure_input_session_file(const Aria2Proc *ctx) {
     if (!ctx || ctx->input_file[0] == L'\0') return;
-    if (GetFileAttributesW(ctx->input_file) == INVALID_FILE_ATTRIBUTES) {
-        HANDLE hfile = CreateFileW(ctx->input_file, GENERIC_WRITE,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hfile != INVALID_HANDLE_VALUE) {
-            CloseHandle(hfile);
-        }
+    HANDLE hfile = CreateFileW(ctx->input_file, GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hfile != INVALID_HANDLE_VALUE) {
+        CloseHandle(hfile);
     }
 }
 
@@ -315,10 +313,6 @@ bool aria2_proc_start(Aria2Proc *ctx) {
         return true;
     }
 
-    if (GetFileAttributesW(ctx->aria2_exe) == INVALID_FILE_ATTRIBUTES) {
-        return false;
-    }
-
     WCHAR cmdline[MAX_PATH * 3 + 128];
     if (ctx->conf_exists) {
         ensure_input_session_file(ctx);
@@ -403,8 +397,9 @@ bool aria2_proc_restart(Aria2Proc *ctx) {
 DWORD aria2_proc_on_exited(Aria2Proc *ctx) {
     if (!ctx) return 0;
 
+    /* Wait for threadpool callback completion before closing process_handle (race-free) */
     if (ctx->wait_handle) {
-        UnregisterWaitEx(ctx->wait_handle, NULL);
+        UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);
         ctx->wait_handle = NULL;
     }
     if (ctx->process_handle) {
@@ -436,7 +431,6 @@ bool aria2_proc_is_running(const Aria2Proc *ctx) {
 void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {
     if (!ctx || !out_dir || out_cap == 0) return;
 
-    /* Refresh cached dir= only if aria2.conf's modification timestamp changed */
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
         if (!ctx->conf_exists ||

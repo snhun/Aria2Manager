@@ -18,6 +18,7 @@
 #define MAX_CONF_BYTES      (512 * 1024)
 
 static volatile LONG g_updating = 0;
+static volatile LONG g_abort = 0;
 
 typedef struct TrackerJob {
     HWND    notify_hwnd;
@@ -37,15 +38,24 @@ typedef BOOL      (WINAPI *PFN_WinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 
+static bool is_aborted(void) {
+    return InterlockedCompareExchange(&g_abort, 0, 0) != 0;
+}
+
 bool tracker_updater_is_busy(void) {
     return InterlockedCompareExchange(&g_updating, 0, 0) != 0;
+}
+
+void tracker_updater_cancel(void) {
+    InterlockedExchange(&g_abort, 1);
 }
 
 static bool fetch_https_text(char **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
 
-    /* Load strictly from System32: faster lookup and prevents DLL hijacking */
+    if (is_aborted()) return false;
+
     HMODULE hmod = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hmod) {
         hmod = LoadLibraryW(L"winhttp.dll");
@@ -99,7 +109,8 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     }
 
     bool ok = false;
-    if (pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+    if (!is_aborted() &&
+        pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         pRecvResp(hreq, NULL)) {
 
@@ -114,7 +125,7 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
             char *buf = (char *)malloc(cap);
             if (buf) {
                 DWORD avail = 0;
-                while (pQueryAv(hreq, &avail) && avail > 0) {
+                while (!is_aborted() && pQueryAv(hreq, &avail) && avail > 0) {
                     if (len + avail + 1 > MAX_TRACKER_BYTES) {
                         break;
                     }
@@ -136,7 +147,7 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
                     }
                     len += read_bytes;
                 }
-                if (buf && len > 0) {
+                if (!is_aborted() && buf && len > 0) {
                     buf[len] = '\0';
                     *out_buf = buf;
                     *out_len = len;
@@ -156,6 +167,8 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
 }
 
 static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *trackers) {
+    if (is_aborted()) return false;
+
     char *old_conf = NULL;
     size_t old_len = 0;
 
@@ -192,7 +205,7 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
                                                      new_conf, out_cap);
     free(old_conf);
 
-    if (new_len == (size_t)-1) {
+    if (new_len == (size_t)-1 || is_aborted()) {
         free(new_conf);
         return false;
     }
@@ -213,7 +226,7 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
     CloseHandle(htmp);
     free(new_conf);
 
-    if (!wrote) {
+    if (!wrote || is_aborted()) {
         DeleteFileW(tmp_path);
         return false;
     }
@@ -232,11 +245,11 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
 
     char *raw = NULL;
     size_t raw_len = 0;
-    if (fetch_https_text(&raw, &raw_len)) {
+    if (fetch_https_text(&raw, &raw_len) && !is_aborted()) {
         char *clean = (char *)malloc(raw_len + 1);
         if (clean) {
             tracker_count = aria2_sanitize_trackers(raw, raw_len, clean, raw_len + 1);
-            if (tracker_count > 0 && write_updated_conf_atomic(job->conf_path, clean)) {
+            if (tracker_count > 0 && write_updated_conf_atomic(job->conf_path, clean) && !is_aborted()) {
                 aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
                 success = true;
             }
@@ -249,14 +262,14 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
     free(job);
     InterlockedExchange(&g_updating, 0);
 
-    if (hwnd && IsWindow(hwnd)) {
+    if (!is_aborted() && hwnd && IsWindow(hwnd)) {
         PostMessageW(hwnd, WM_APP_TRACKERS_DONE, success ? 1 : 0, (LPARAM)tracker_count);
     }
     return 0;
 }
 
 bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
-    if (!notify_hwnd || !proc) return false;
+    if (!notify_hwnd || !proc || is_aborted()) return false;
     if (InterlockedCompareExchange(&g_updating, 1, 0) != 0) {
         return false;
     }
