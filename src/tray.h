@@ -10,6 +10,7 @@ typedef struct TrayState {
     HWND            hwnd;
     UINT            taskbar_created_msg;
     bool            icon_added;
+    bool            last_running;
     HICON           icon_running;
     HICON           icon_stopped;
 } TrayState;

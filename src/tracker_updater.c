@@ -12,6 +12,10 @@
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
 
+#ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#endif
+
 #define TRACKER_HOST        L"cf.trackerslist.com"
 #define TRACKER_PATH        L"/all_aria2.txt"
 #define MAX_TRACKER_BYTES   (256 * 1024)
@@ -19,10 +23,12 @@
 
 static volatile LONG g_updating = 0;
 static volatile LONG g_abort = 0;
+static HANDLE        g_worker_thread = NULL; /* UI-thread owned */
 
 typedef struct TrackerJob {
     HWND    notify_hwnd;
     int     rpc_port;
+    bool    aria2_running;
     char    rpc_secret[256];
     WCHAR   conf_path[MAX_PATH];
 } TrackerJob;
@@ -48,6 +54,24 @@ bool tracker_updater_is_busy(void) {
 
 void tracker_updater_cancel(void) {
     InterlockedExchange(&g_abort, 1);
+
+    if (g_worker_thread) {
+        WaitForSingleObject(g_worker_thread, 1000);
+        CloseHandle(g_worker_thread);
+        g_worker_thread = NULL;
+    }
+}
+
+static bool read_file_exact(HANDLE hfile, char *buf, DWORD to_read) {
+    DWORD total = 0;
+    while (total < to_read) {
+        DWORD chunk = 0;
+        if (!ReadFile(hfile, buf + total, to_read - total, &chunk, NULL) || chunk == 0) {
+            return false;
+        }
+        total += chunk;
+    }
+    return true;
 }
 
 static bool fetch_https_text(char **out_buf, size_t *out_len) {
@@ -79,16 +103,23 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         return false;
     }
 
+    /* Prefer automatic system/VPN proxy on Win8.1+, fallback to default proxy on Win7 */
     HINTERNET hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
-                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                               WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                WINHTTP_NO_PROXY_NAME,
                                WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hsession) {
+        hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
+                         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                         WINHTTP_NO_PROXY_NAME,
+                         WINHTTP_NO_PROXY_BYPASS, 0);
+    }
     if (!hsession) {
         FreeLibrary(hmod);
         return false;
     }
 
-    pTimeouts(hsession, 5000, 8000, 8000, 12000);
+    pTimeouts(hsession, 5000, 8000, 8000, 10000);
 
     HINTERNET hconnect = pConnect(hsession, TRACKER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hconnect) {
@@ -100,7 +131,7 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     HINTERNET hreq = pOpenReq(hconnect, L"GET", TRACKER_PATH,
                               NULL, WINHTTP_NO_REFERER,
                               WINHTTP_DEFAULT_ACCEPT_TYPES,
-                              WINHTTP_FLAG_SECURE);
+                              WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
     if (!hreq) {
         pClose(hconnect);
         pClose(hsession);
@@ -122,16 +153,26 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         if (status == 200) {
             size_t cap = 16384;
             size_t len = 0;
+            bool overflow = false;
+            bool read_err = false;
             char *buf = (char *)malloc(cap);
             if (buf) {
                 DWORD avail = 0;
-                while (!is_aborted() && pQueryAv(hreq, &avail) && avail > 0) {
-                    if (len + avail + 1 > MAX_TRACKER_BYTES) {
+                while (!is_aborted()) {
+                    if (!pQueryAv(hreq, &avail)) {
+                        read_err = true;
                         break;
                     }
-                    if (len + avail + 1 > cap) {
+                    if (avail == 0) {
+                        break;
+                    }
+                    if (len + (size_t)avail + 1 > MAX_TRACKER_BYTES) {
+                        overflow = true;
+                        break;
+                    }
+                    if (len + (size_t)avail + 1 > cap) {
                         size_t new_cap = cap * 2;
-                        while (new_cap < len + avail + 1) new_cap *= 2;
+                        while (new_cap < len + (size_t)avail + 1) new_cap *= 2;
                         char *nb = (char *)realloc(buf, new_cap);
                         if (!nb) {
                             free(buf);
@@ -142,12 +183,16 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
                         cap = new_cap;
                     }
                     DWORD read_bytes = 0;
-                    if (!pReadData(hreq, buf + len, avail, &read_bytes) || read_bytes == 0) {
+                    if (!pReadData(hreq, buf + len, avail, &read_bytes)) {
+                        read_err = true;
+                        break;
+                    }
+                    if (read_bytes == 0) {
                         break;
                     }
                     len += read_bytes;
                 }
-                if (!is_aborted() && buf && len > 0) {
+                if (!is_aborted() && !overflow && !read_err && buf && len > 0) {
                     buf[len] = '\0';
                     *out_buf = buf;
                     *out_len = len;
@@ -177,20 +222,28 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER sz;
-        if (GetFileSizeEx(hfile, &sz) && sz.QuadPart > 0 && sz.QuadPart < MAX_CONF_BYTES) {
+        if (!GetFileSizeEx(hfile, &sz) || sz.QuadPart < 0 || sz.QuadPart >= MAX_CONF_BYTES) {
+            CloseHandle(hfile);
+            return false;
+        }
+        if (sz.QuadPart > 0) {
             old_conf = (char *)malloc((size_t)sz.QuadPart + 1);
-            if (old_conf) {
-                DWORD rb = 0;
-                if (ReadFile(hfile, old_conf, (DWORD)sz.QuadPart, &rb, NULL)) {
-                    old_len = rb;
-                    old_conf[old_len] = '\0';
-                } else {
-                    free(old_conf);
-                    old_conf = NULL;
-                }
+            if (!old_conf) {
+                CloseHandle(hfile);
+                return false;
             }
+            if (!read_file_exact(hfile, old_conf, (DWORD)sz.QuadPart)) {
+                free(old_conf);
+                CloseHandle(hfile);
+                return false;
+            }
+            old_len = (size_t)sz.QuadPart;
+            old_conf[old_len] = '\0';
         }
         CloseHandle(hfile);
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        /* Refuse to overwrite an existing unreadable/locked aria2.conf */
+        return false;
     }
 
     size_t out_cap = old_len + strlen(trackers) + 128;
@@ -223,6 +276,9 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
     DWORD written = 0;
     bool wrote = (WriteFile(htmp, new_conf, (DWORD)new_len, &written, NULL) != 0) &&
                  (written == (DWORD)new_len);
+    if (wrote) {
+        FlushFileBuffers(htmp);
+    }
     CloseHandle(htmp);
     free(new_conf);
 
@@ -240,7 +296,7 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
 
 static DWORD WINAPI tracker_worker_proc(LPVOID param) {
     TrackerJob *job = (TrackerJob *)param;
-    bool success = false;
+    WPARAM status = TRACKER_UPDATE_FAILED;
     size_t tracker_count = 0;
 
     char *raw = NULL;
@@ -250,8 +306,9 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
         if (clean) {
             tracker_count = aria2_sanitize_trackers(raw, raw_len, clean, raw_len + 1);
             if (tracker_count > 0 && write_updated_conf_atomic(job->conf_path, clean) && !is_aborted()) {
-                aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
-                success = true;
+                bool rpc_ok = job->aria2_running &&
+                              aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
+                status = rpc_ok ? TRACKER_UPDATE_APPLIED : TRACKER_UPDATE_CONF_ONLY;
             }
             free(clean);
         }
@@ -263,7 +320,7 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
     InterlockedExchange(&g_updating, 0);
 
     if (!is_aborted() && hwnd && IsWindow(hwnd)) {
-        PostMessageW(hwnd, WM_APP_TRACKERS_DONE, success ? 1 : 0, (LPARAM)tracker_count);
+        PostMessageW(hwnd, WM_APP_TRACKERS_DONE, status, (LPARAM)tracker_count);
     }
     return 0;
 }
@@ -282,6 +339,7 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
 
     job->notify_hwnd = notify_hwnd;
     job->rpc_port = proc->rpc_port;
+    job->aria2_running = aria2_proc_is_running(proc);
     strncpy(job->rpc_secret, proc->rpc_secret, sizeof(job->rpc_secret) - 1);
     wcsncpy(job->conf_path, proc->conf_path, MAX_PATH - 1);
     job->conf_path[MAX_PATH - 1] = L'\0';
@@ -292,6 +350,10 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
         InterlockedExchange(&g_updating, 0);
         return false;
     }
-    CloseHandle(hthread);
+
+    if (g_worker_thread) {
+        CloseHandle(g_worker_thread);
+    }
+    g_worker_thread = hthread;
     return true;
 }

@@ -12,9 +12,11 @@ typedef struct LogViewer {
     HFONT           font;
     WCHAR           log_path[MAX_PATH];
     LARGE_INTEGER   last_offset;
+    FILETIME        last_mtime;
     unsigned int    line_num;
     bool            at_line_start;
     bool            has_real_content;
+    bool            was_minimized;
 } LogViewer;
 
 void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);

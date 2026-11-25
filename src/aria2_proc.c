@@ -13,7 +13,39 @@
 #define ARIA2_BACKOFF_INITIAL_MS    1000UL
 #define ARIA2_BACKOFF_MAX_MS        30000UL
 #define ARIA2_GRACEFUL_WAIT_MS      1200UL
-#define ARIA2_CONF_CACHE_MAX_BYTES  (256 * 1024)
+#define ARIA2_CONF_CACHE_MAX_BYTES  (512 * 1024)
+
+static bool is_shutting_down(Aria2Proc *ctx) {
+    return InterlockedCompareExchange(&ctx->shutting_down, 0, 0) != 0;
+}
+
+static void release_process_handles(Aria2Proc *ctx) {
+    if (ctx->wait_handle) {
+        UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);
+        ctx->wait_handle = NULL;
+    }
+    if (ctx->process_handle) {
+        CloseHandle(ctx->process_handle);
+        ctx->process_handle = NULL;
+        ctx->process_id = 0;
+    }
+}
+
+static bool read_file_exact(HANDLE hfile, char *buf, DWORD to_read, DWORD *out_read) {
+    DWORD total = 0;
+    while (total < to_read) {
+        DWORD chunk = 0;
+        if (!ReadFile(hfile, buf + total, to_read - total, &chunk, NULL)) {
+            return false;
+        }
+        if (chunk == 0) {
+            break;
+        }
+        total += chunk;
+    }
+    *out_read = total;
+    return true;
+}
 
 static void resolve_base_paths(Aria2Proc *ctx) {
     DWORD len = GetModuleFileNameW(NULL, ctx->base_dir, MAX_PATH);
@@ -40,8 +72,13 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
     norm[sizeof(norm) - 1] = '\0';
     aria2_normalize_win_path(norm);
 
+    const char *rel = norm;
+    while (rel[0] == '.' && rel[1] == '\\') {
+        rel += 2;
+    }
+
     WCHAR tmp[MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, 0, norm, -1, tmp, MAX_PATH) <= 0) {
+    if (MultiByteToWideChar(CP_UTF8, 0, rel, -1, tmp, MAX_PATH) <= 0) {
         out_w[0] = L'\0';
         return;
     }
@@ -62,6 +99,8 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
     ctx->conf_has_log = false;
     ctx->conf_mtime.dwLowDateTime = 0;
     ctx->conf_mtime.dwHighDateTime = 0;
+    ctx->conf_size_low = 0;
+    ctx->conf_size_high = 0;
     ctx->rpc_port = 6800;
     ctx->rpc_secret[0] = '\0';
     ctx->input_file[0] = L'\0';
@@ -82,6 +121,8 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
     BY_HANDLE_FILE_INFORMATION finfo;
     if (GetFileInformationByHandle(hfile, &finfo)) {
         ctx->conf_mtime = finfo.ftLastWriteTime;
+        ctx->conf_size_low = finfo.nFileSizeLow;
+        ctx->conf_size_high = finfo.nFileSizeHigh;
     }
 
     LARGE_INTEGER fsize;
@@ -99,20 +140,27 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
     }
 
     DWORD bytes_read = 0;
-    bool read_ok = ReadFile(hfile, buf, (DWORD)fsize.QuadPart, &bytes_read, NULL) != 0;
+    bool read_ok = read_file_exact(hfile, buf, (DWORD)fsize.QuadPart, &bytes_read);
     CloseHandle(hfile);
 
     if (read_ok && bytes_read > 0) {
         buf[bytes_read] = '\0';
         char val[1024];
         char *p = buf;
+        if (bytes_read >= 3 && (unsigned char)p[0] == 0xEF &&
+            (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+            p += 3;
+        }
         while (*p) {
             char *nl = strchr(p, '\n');
             if (nl) *nl = '\0';
 
             if (aria2_parse_conf_line(p, "rpc-listen-port", val, sizeof(val))) {
-                int port = atoi(val);
-                if (port > 0 && port <= 65535) ctx->rpc_port = port;
+                char *end = NULL;
+                long port = strtol(val, &end, 10);
+                if (end && *end == '\0' && port > 0 && port <= 65535) {
+                    ctx->rpc_port = (int)port;
+                }
             } else if (aria2_parse_conf_line(p, "rpc-secret", val, sizeof(val))) {
                 strncpy(ctx->rpc_secret, val, sizeof(ctx->rpc_secret) - 1);
                 ctx->rpc_secret[sizeof(ctx->rpc_secret) - 1] = '\0';
@@ -138,6 +186,26 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
     if (use_heap) free(buf);
 }
 
+void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
+    if (!ctx) return;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
+        if (ctx->conf_exists) {
+            aria2_proc_reload_conf_cache(ctx);
+        }
+        return;
+    }
+
+    if (!ctx->conf_exists ||
+        fad.ftLastWriteTime.dwLowDateTime != ctx->conf_mtime.dwLowDateTime ||
+        fad.ftLastWriteTime.dwHighDateTime != ctx->conf_mtime.dwHighDateTime ||
+        fad.nFileSizeLow != ctx->conf_size_low ||
+        fad.nFileSizeHigh != ctx->conf_size_high) {
+        aria2_proc_reload_conf_cache(ctx);
+    }
+}
+
 static void ensure_input_session_file(const Aria2Proc *ctx) {
     if (!ctx || ctx->input_file[0] == L'\0') return;
     HANDLE hfile = CreateFileW(ctx->input_file, GENERIC_WRITE,
@@ -156,6 +224,41 @@ static bool send_all(SOCKET sock, const char *data, size_t len) {
         sent += (size_t)n;
     }
     return true;
+}
+
+static bool connect_with_timeout(SOCKET sock, const struct sockaddr_in *addr, DWORD timeout_ms) {
+    u_long nonblock = 1;
+    if (ioctlsocket(sock, FIONBIO, &nonblock) != 0) {
+        return connect(sock, (const struct sockaddr *)addr, sizeof(*addr)) == 0;
+    }
+
+    int rc = connect(sock, (const struct sockaddr *)addr, sizeof(*addr));
+    bool connected = false;
+    if (rc == 0) {
+        connected = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(sock, &wfds);
+        FD_SET(sock, &efds);
+
+        struct timeval tv;
+        tv.tv_sec = (long)(timeout_ms / 1000);
+        tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+
+        if (select(0, NULL, &wfds, &efds, &tv) > 0 && FD_ISSET(sock, &wfds)) {
+            int so_err = 0;
+            int opt_len = sizeof(so_err);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &opt_len) == 0 && so_err == 0) {
+                connected = true;
+            }
+        }
+    }
+
+    nonblock = 0;
+    ioctlsocket(sock, FIONBIO, &nonblock);
+    return connected;
 }
 
 static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, DWORD timeout_ms) {
@@ -180,7 +283,7 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
         addr.sin_port = htons((u_short)port);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        if (connect_with_timeout(sock, &addr, timeout_ms)) {
             char header[256];
             int hdr_len = _snprintf(
                 header, sizeof(header),
@@ -193,10 +296,18 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
             if (hdr_len > 0 && hdr_len < (int)sizeof(header) &&
                 send_all(sock, header, (size_t)hdr_len) &&
                 send_all(sock, json_body, body_len)) {
-                char resp[128] = {0};
-                int r = recv(sock, resp, sizeof(resp) - 1, 0);
-                if (r > 0 && strstr(resp, "200 OK") != NULL) {
-                    ok = true;
+                char resp[512];
+                size_t total = 0;
+                while (total < sizeof(resp) - 1) {
+                    int r = recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
+                    if (r <= 0) break;
+                    total += (size_t)r;
+                }
+                if (total > 0) {
+                    resp[total] = '\0';
+                    if (strstr(resp, " 200 ") != NULL && strstr(resp, "\"error\"") == NULL) {
+                        ok = true;
+                    }
                 }
             }
         }
@@ -285,7 +396,7 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
 static VOID CALLBACK on_process_exit_cb(PVOID lpParameter, BOOLEAN TimerOrWaitFired) {
     (void)TimerOrWaitFired;
     Aria2Proc *ctx = (Aria2Proc *)lpParameter;
-    if (ctx && !ctx->shutting_down && ctx->notify_hwnd) {
+    if (ctx && !is_shutting_down(ctx) && ctx->notify_hwnd) {
         PostMessageW(ctx->notify_hwnd, WM_APP_ARIA2_EXITED, 0, 0);
     }
 }
@@ -309,9 +420,14 @@ bool aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
 }
 
 bool aria2_proc_start(Aria2Proc *ctx) {
-    if (!ctx || aria2_proc_is_running(ctx)) {
+    if (!ctx) return false;
+    if (aria2_proc_is_running(ctx)) {
         return true;
     }
+
+    /* Clean up any stale handles from a previously exited child before respawning */
+    release_process_handles(ctx);
+    aria2_proc_refresh_conf_if_changed(ctx);
 
     WCHAR cmdline[MAX_PATH * 3 + 128];
     if (ctx->conf_exists) {
@@ -348,13 +464,15 @@ bool aria2_proc_start(Aria2Proc *ctx) {
         AssignProcessToJobObject(ctx->job_handle, pi.hProcess);
     }
 
-    ctx->shutting_down = false;
+    InterlockedExchange(&ctx->shutting_down, 0);
     ctx->process_handle = pi.hProcess;
     ctx->process_id = pi.dwProcessId;
     ctx->last_start_tick = GetTickCount64();
 
-    RegisterWaitForSingleObject(&ctx->wait_handle, ctx->process_handle,
-                                on_process_exit_cb, ctx, INFINITE, WT_EXECUTEONLYONCE);
+    if (!RegisterWaitForSingleObject(&ctx->wait_handle, ctx->process_handle,
+                                     on_process_exit_cb, ctx, INFINITE, WT_EXECUTEONLYONCE)) {
+        ctx->wait_handle = NULL;
+    }
 
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -364,7 +482,7 @@ bool aria2_proc_start(Aria2Proc *ctx) {
 void aria2_proc_stop(Aria2Proc *ctx) {
     if (!ctx) return;
 
-    ctx->shutting_down = true;
+    InterlockedExchange(&ctx->shutting_down, 1);
 
     if (ctx->wait_handle) {
         UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);
@@ -397,18 +515,15 @@ bool aria2_proc_restart(Aria2Proc *ctx) {
 DWORD aria2_proc_on_exited(Aria2Proc *ctx) {
     if (!ctx) return 0;
 
-    /* Wait for threadpool callback completion before closing process_handle (race-free) */
-    if (ctx->wait_handle) {
-        UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);
-        ctx->wait_handle = NULL;
-    }
-    if (ctx->process_handle) {
-        CloseHandle(ctx->process_handle);
-        ctx->process_handle = NULL;
-        ctx->process_id = 0;
+    /* Ignore stale exit notifications if no child exists or a new child is already running */
+    if (!ctx->process_handle || WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
+        return 0;
     }
 
-    if (ctx->shutting_down) {
+    /* Wait for threadpool callback completion before closing process_handle (race-free) */
+    release_process_handles(ctx);
+
+    if (is_shutting_down(ctx)) {
         return 0;
     }
 
@@ -431,14 +546,7 @@ bool aria2_proc_is_running(const Aria2Proc *ctx) {
 void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {
     if (!ctx || !out_dir || out_cap == 0) return;
 
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
-        if (!ctx->conf_exists ||
-            fad.ftLastWriteTime.dwLowDateTime != ctx->conf_mtime.dwLowDateTime ||
-            fad.ftLastWriteTime.dwHighDateTime != ctx->conf_mtime.dwHighDateTime) {
-            aria2_proc_reload_conf_cache(ctx);
-        }
-    }
+    aria2_proc_refresh_conf_if_changed(ctx);
 
     if (ctx->download_dir[0] != L'\0' &&
         GetFileAttributesW(ctx->download_dir) != INVALID_FILE_ATTRIBUTES) {

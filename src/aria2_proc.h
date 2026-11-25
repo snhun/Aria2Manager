@@ -6,32 +6,35 @@
 #include <stdbool.h>
 
 typedef struct Aria2Proc {
-    HWND        notify_hwnd;
-    HANDLE      job_handle;
-    HANDLE      process_handle;
-    HANDLE      wait_handle;
-    DWORD       process_id;
-    ULONGLONG   last_start_tick;
-    DWORD       backoff_ms;
-    bool        shutting_down;
+    HWND            notify_hwnd;
+    HANDLE          job_handle;
+    HANDLE          process_handle;
+    HANDLE          wait_handle;
+    DWORD           process_id;
+    ULONGLONG       last_start_tick;
+    DWORD           backoff_ms;
+    volatile LONG   shutting_down;
 
-    /* Single-pass cached aria2.conf values with mtime validation */
-    bool        conf_exists;
-    bool        conf_has_log;
-    FILETIME    conf_mtime;
-    int         rpc_port;
-    char        rpc_secret[256];
+    /* Single-pass cached aria2.conf values with mtime + size validation */
+    bool            conf_exists;
+    bool            conf_has_log;
+    FILETIME        conf_mtime;
+    DWORD           conf_size_low;
+    DWORD           conf_size_high;
+    int             rpc_port;
+    char            rpc_secret[256];
 
-    WCHAR       base_dir[MAX_PATH];
-    WCHAR       aria2_exe[MAX_PATH];
-    WCHAR       conf_path[MAX_PATH];
-    WCHAR       log_path[MAX_PATH];
-    WCHAR       download_dir[MAX_PATH];
-    WCHAR       input_file[MAX_PATH];
+    WCHAR           base_dir[MAX_PATH];
+    WCHAR           aria2_exe[MAX_PATH];
+    WCHAR           conf_path[MAX_PATH];
+    WCHAR           log_path[MAX_PATH];
+    WCHAR           download_dir[MAX_PATH];
+    WCHAR           input_file[MAX_PATH];
 } Aria2Proc;
 
 bool aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd);
 void aria2_proc_reload_conf_cache(Aria2Proc *ctx);
+void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
 bool aria2_proc_start(Aria2Proc *ctx);
 void aria2_proc_stop(Aria2Proc *ctx);
 bool aria2_proc_restart(Aria2Proc *ctx);

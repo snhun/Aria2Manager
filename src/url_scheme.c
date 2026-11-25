@@ -20,8 +20,24 @@ void url_scheme_open_path(const WCHAR *path) {
     _snwprintf(explorer_exe, sizeof(explorer_exe) / sizeof(WCHAR), L"%ls\\explorer.exe", win_dir);
     explorer_exe[(sizeof(explorer_exe) / sizeof(WCHAR)) - 1] = L'\0';
 
+    WCHAR clean_path[MAX_PATH];
+    wcsncpy(clean_path, path, MAX_PATH - 1);
+    clean_path[MAX_PATH - 1] = L'\0';
+
+    size_t plen = wcslen(clean_path);
+    while (plen > 3 && clean_path[plen - 1] == L'\\') {
+        clean_path[--plen] = L'\0';
+    }
+
+    /* Drive roots like "D:\" must not be quoted as "\"D:\"" because \" escapes the closing quote */
+    bool is_drive_root = (plen == 3 && clean_path[1] == L':' && clean_path[2] == L'\\');
+
     WCHAR cmdline[MAX_PATH * 2 + 32];
-    _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" \"%ls\"", explorer_exe, path);
+    if (is_drive_root) {
+        _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" %ls", explorer_exe, clean_path);
+    } else {
+        _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" \"%ls\"", explorer_exe, clean_path);
+    }
     cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
 
     STARTUPINFOW si;
@@ -51,9 +67,13 @@ bool url_scheme_register(void) {
     }
 
     const WCHAR *desc = L"URL:Aria2 Manager Protocol";
-    RegSetValueExW(hkey, NULL, 0, REG_SZ, (const BYTE *)desc, (DWORD)((wcslen(desc) + 1) * sizeof(WCHAR)));
-    RegSetValueExW(hkey, L"URL Protocol", 0, REG_SZ, (const BYTE *)L"", sizeof(WCHAR));
+    LSTATUS st1 = RegSetValueExW(hkey, NULL, 0, REG_SZ, (const BYTE *)desc,
+                                 (DWORD)((wcslen(desc) + 1) * sizeof(WCHAR)));
+    LSTATUS st2 = RegSetValueExW(hkey, L"URL Protocol", 0, REG_SZ, (const BYTE *)L"", sizeof(WCHAR));
     RegCloseKey(hkey);
+    if (st1 != ERROR_SUCCESS || st2 != ERROR_SUCCESS) {
+        return false;
+    }
 
     WCHAR cmd[MAX_PATH + 32];
     _snwprintf(cmd, sizeof(cmd) / sizeof(WCHAR), L"\"%ls\" \"%%1\"", exe_path);
@@ -63,10 +83,10 @@ bool url_scheme_register(void) {
                         REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
         return false;
     }
-    LSTATUS st = RegSetValueExW(hkey, NULL, 0, REG_SZ, (const BYTE *)cmd,
-                                (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
+    LSTATUS st3 = RegSetValueExW(hkey, NULL, 0, REG_SZ, (const BYTE *)cmd,
+                                 (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
     RegCloseKey(hkey);
-    return st == ERROR_SUCCESS;
+    return st3 == ERROR_SUCCESS;
 }
 
 bool url_scheme_unregister(void) {
@@ -114,8 +134,16 @@ static void reveal_in_explorer(const WCHAR *target_w) {
         } else {
             WCHAR *slash = wcsrchr(parent, L'\\');
             if (slash) {
-                *slash = L'\0';
-                ShellExecuteW(NULL, L"open", parent, NULL, NULL, SW_SHOWNORMAL);
+                /* Preserve trailing backslash for drive roots (e.g. D:\) */
+                if (slash == parent + 2 && parent[1] == L':') {
+                    slash[1] = L'\0';
+                } else {
+                    *slash = L'\0';
+                }
+                DWORD pattr = GetFileAttributesW(parent);
+                if (pattr != INVALID_FILE_ATTRIBUTES && (pattr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    ShellExecuteW(NULL, L"open", parent, NULL, NULL, SW_SHOWNORMAL);
+                }
             }
         }
     }

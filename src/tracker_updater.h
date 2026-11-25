@@ -6,10 +6,15 @@
 #include <stdbool.h>
 #include "aria2_proc.h"
 
+/* WPARAM status codes posted with WM_APP_TRACKERS_DONE */
+#define TRACKER_UPDATE_FAILED       0
+#define TRACKER_UPDATE_CONF_ONLY    1
+#define TRACKER_UPDATE_APPLIED      2
+
 /*
  * Asynchronously fetch https://cf.trackerslist.com/all_aria2.txt via WinHTTP,
  * atomically update `bt-tracker=` in aria2.conf, and hot-apply via local JSON-RPC.
- * Posts WM_APP_TRACKERS_DONE (wparam = success ? 1 : 0, lparam = tracker_count) to hwnd.
+ * Posts WM_APP_TRACKERS_DONE (wparam = TRACKER_UPDATE_*, lparam = tracker_count) to hwnd.
  */
 bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc);
 

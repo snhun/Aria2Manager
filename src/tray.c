@@ -52,17 +52,21 @@ void tray_add_or_restore(TrayState *tray, bool running) {
     if (!tray || !tray->hwnd) return;
     NOTIFYICONDATAW nid;
     fill_nid(tray, running, &nid);
-    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-        tray->icon_added = true;
+    tray->icon_added = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    if (tray->icon_added) {
+        tray->last_running = running;
     }
 }
 
 void tray_update_status(TrayState *tray, bool running) {
     if (!tray || !tray->icon_added) return;
+    if (tray->last_running == running) return;
     NOTIFYICONDATAW nid;
     fill_nid(tray, running, &nid);
     nid.uFlags = NIF_ICON | NIF_TIP;
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        tray->last_running = running;
+    }
 }
 
 void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error) {
@@ -88,6 +92,7 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     if (!menu) return;
 
     bool running = aria2_proc_is_running(proc);
+    tray_update_status(tray, running);
     bool registered = url_scheme_is_registered();
     bool autostart = autostart_is_enabled();
     bool exe_exists = (GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
