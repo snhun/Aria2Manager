@@ -2,7 +2,7 @@ CC      ?= gcc
 WINDRES ?= windres
 TARGET  := Aria2Manager.exe
 
-CFLAGS  := -std=c11 -finput-charset=UTF-8 -fexec-charset=UTF-8 -Os -Wall -Wextra -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -ffunction-sections -fdata-sections
+CFLAGS  := -std=c11 -finput-charset=UTF-8 -fexec-charset=UTF-8 -DNDEBUG -Os -Wall -Wextra -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -ffunction-sections -fdata-sections
 LDFLAGS := -municode -mwindows -s -Wl,--gc-sections
 LIBS    := -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -lws2_32
 

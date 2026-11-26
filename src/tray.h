@@ -16,7 +16,7 @@ typedef struct TrayState {
 } TrayState;
 
 bool tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst);
-void tray_add_or_restore(TrayState *tray, bool running);
+bool tray_add_or_restore(TrayState *tray, bool running);
 void tray_update_status(TrayState *tray, bool running);
 void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error);
 void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool tracker_busy);

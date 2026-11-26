@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct LogViewer {
     HWND            owner_hwnd;
@@ -13,6 +14,8 @@ typedef struct LogViewer {
     WCHAR           log_path[MAX_PATH];
     LARGE_INTEGER   last_offset;
     FILETIME        last_mtime;
+    uint64_t        tail_hash;
+    DWORD           tail_hash_len;
     unsigned int    line_num;
     bool            at_line_start;
     bool            has_real_content;

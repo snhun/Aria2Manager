@@ -5,15 +5,47 @@
 #include "resource.h"
 #include "url_parse.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define ARIA2_STABLE_RUNTIME_MS     60000ULL
-#define ARIA2_BACKOFF_INITIAL_MS    1000UL
-#define ARIA2_BACKOFF_MAX_MS        30000UL
-#define ARIA2_GRACEFUL_WAIT_MS      1200UL
-#define ARIA2_CONF_CACHE_MAX_BYTES  (512 * 1024)
+#define ARIA2_STABLE_RUNTIME_MS         60000ULL
+#define ARIA2_BACKOFF_INITIAL_MS        1000UL
+#define ARIA2_BACKOFF_MAX_MS            30000UL
+#define ARIA2_MAX_CONSECUTIVE_FAILURES  5U
+#define ARIA2_GRACEFUL_WAIT_MS          1200UL
+#define ARIA2_FORCE_SHUTDOWN_WAIT_MS    600UL
+#define ARIA2_CONF_CACHE_MAX_BYTES      (512 * 1024)
+
+#define LOCAL_PROCESS_POWER_THROTTLING  4
+#define LOCAL_POWER_THROTTLING_VER      1UL
+#define LOCAL_POWER_THROTTLING_ECOQOS   1UL
+
+void aria2_set_process_ecoqos(HANDLE hproc, bool enable) {
+    if (!hproc) return;
+
+    typedef struct LocalPowerThrottling {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } LocalPowerThrottling;
+
+    typedef BOOL (WINAPI *PFN_SetProcessInformation)(HANDLE, int, LPVOID, DWORD);
+
+    HMODULE hkernel = GetModuleHandleW(L"kernel32.dll");
+    if (!hkernel) return;
+
+    PFN_SetProcessInformation pSetProcInfo =
+        (PFN_SetProcessInformation)(ULONG_PTR)GetProcAddress(hkernel, "SetProcessInformation");
+    if (pSetProcInfo) {
+        LocalPowerThrottling pt;
+        pt.Version = LOCAL_POWER_THROTTLING_VER;
+        pt.ControlMask = LOCAL_POWER_THROTTLING_ECOQOS;
+        pt.StateMask = enable ? LOCAL_POWER_THROTTLING_ECOQOS : 0;
+        pSetProcInfo(hproc, LOCAL_PROCESS_POWER_THROTTLING, &pt, sizeof(pt));
+    }
+}
 
 static bool is_shutting_down(Aria2Proc *ctx) {
     return InterlockedCompareExchange(&ctx->shutting_down, 0, 0) != 0;
@@ -47,6 +79,53 @@ static bool read_file_exact(HANDLE hfile, char *buf, DWORD to_read, DWORD *out_r
     return true;
 }
 
+static bool parse_conf_bool(const char *val, bool default_val) {
+    if (!val || !*val) return default_val;
+    if (_stricmp(val, "true") == 0 || strcmp(val, "1") == 0) return true;
+    if (_stricmp(val, "false") == 0 || strcmp(val, "0") == 0) return false;
+    return default_val;
+}
+
+static void ensure_parent_dir_exists(const WCHAR *file_path) {
+    if (!file_path || !*file_path) return;
+    WCHAR dir[MAX_PATH];
+    wcsncpy(dir, file_path, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = L'\0';
+
+    WCHAR *last_slash = wcsrchr(dir, L'\\');
+    if (!last_slash) return;
+    *last_slash = L'\0';
+    if (dir[0] == L'\0') return;
+    if (wcslen(dir) == 2 && dir[1] == L':') return;
+
+    DWORD attr = GetFileAttributesW(dir);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return;
+    }
+
+    WCHAR *p = dir;
+    if (p[0] != L'\0' && p[1] == L':' && p[2] == L'\\') {
+        p += 3;
+    } else if (p[0] == L'\\' && p[1] == L'\\') {
+        p += 2;
+        WCHAR *s = wcschr(p, L'\\');
+        if (!s) return;
+        p = s + 1;
+        s = wcschr(p, L'\\');
+        if (!s) return;
+        p = s + 1;
+    }
+
+    for (; *p; ++p) {
+        if (*p == L'\\') {
+            *p = L'\0';
+            CreateDirectoryW(dir, NULL);
+            *p = L'\\';
+        }
+    }
+    CreateDirectoryW(dir, NULL);
+}
+
 static void resolve_base_paths(Aria2Proc *ctx) {
     DWORD len = GetModuleFileNameW(NULL, ctx->base_dir, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
@@ -59,11 +138,13 @@ static void resolve_base_paths(Aria2Proc *ctx) {
         }
     }
 
-    _snwprintf(ctx->aria2_exe, MAX_PATH, L"%ls\\aria2c.exe", ctx->base_dir);
-    ctx->aria2_exe[MAX_PATH - 1] = L'\0';
+    int n1 = _snwprintf(ctx->aria2_exe, MAX_PATH, L"%ls\\aria2c.exe", ctx->base_dir);
+    if (n1 < 0 || n1 >= MAX_PATH) ctx->aria2_exe[0] = L'\0';
+    else ctx->aria2_exe[MAX_PATH - 1] = L'\0';
 
-    _snwprintf(ctx->conf_path, MAX_PATH, L"%ls\\aria2.conf", ctx->base_dir);
-    ctx->conf_path[MAX_PATH - 1] = L'\0';
+    int n2 = _snwprintf(ctx->conf_path, MAX_PATH, L"%ls\\aria2.conf", ctx->base_dir);
+    if (n2 < 0 || n2 >= MAX_PATH) ctx->conf_path[0] = L'\0';
+    else ctx->conf_path[MAX_PATH - 1] = L'\0';
 }
 
 static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, WCHAR *out_w, size_t out_cap) {
@@ -86,10 +167,15 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
     bool is_abs = (tmp[0] == L'\\' || (tmp[0] != L'\0' && tmp[1] == L':'));
     if (is_abs) {
         wcsncpy(out_w, tmp, out_cap - 1);
+        out_w[out_cap - 1] = L'\0';
     } else {
-        _snwprintf(out_w, out_cap, L"%ls\\%ls", base_dir, tmp);
+        int n = _snwprintf(out_w, out_cap, L"%ls\\%ls", base_dir, tmp);
+        if (n < 0 || (size_t)n >= out_cap) {
+            out_w[0] = L'\0';
+        } else {
+            out_w[out_cap - 1] = L'\0';
+        }
     }
-    out_w[out_cap - 1] = L'\0';
 }
 
 void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
@@ -97,6 +183,8 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
 
     ctx->conf_exists = false;
     ctx->conf_has_log = false;
+    ctx->rpc_enabled = true; /* Default when no aria2.conf: launched with --enable-rpc */
+    ctx->rpc_secure = false;
     ctx->conf_mtime.dwLowDateTime = 0;
     ctx->conf_mtime.dwHighDateTime = 0;
     ctx->conf_size_low = 0;
@@ -105,10 +193,14 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
     ctx->rpc_secret[0] = '\0';
     ctx->input_file[0] = L'\0';
 
-    _snwprintf(ctx->log_path, MAX_PATH, L"%ls\\aria2.log", ctx->base_dir);
-    ctx->log_path[MAX_PATH - 1] = L'\0';
+    int nlog = _snwprintf(ctx->log_path, MAX_PATH, L"%ls\\aria2.log", ctx->base_dir);
+    if (nlog < 0 || nlog >= MAX_PATH) ctx->log_path[0] = L'\0';
+    else ctx->log_path[MAX_PATH - 1] = L'\0';
+
     wcsncpy(ctx->download_dir, ctx->base_dir, MAX_PATH - 1);
     ctx->download_dir[MAX_PATH - 1] = L'\0';
+
+    if (ctx->conf_path[0] == L'\0') return;
 
     HANDLE hfile = CreateFileW(ctx->conf_path, GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -117,30 +209,33 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
         return;
     }
     ctx->conf_exists = true;
+    ctx->rpc_enabled = false; /* Match aria2c default when --conf-path is used */
 
     BY_HANDLE_FILE_INFORMATION finfo;
-    if (GetFileInformationByHandle(hfile, &finfo)) {
-        ctx->conf_mtime = finfo.ftLastWriteTime;
-        ctx->conf_size_low = finfo.nFileSizeLow;
-        ctx->conf_size_high = finfo.nFileSizeHigh;
+    if (!GetFileInformationByHandle(hfile, &finfo)) {
+        CloseHandle(hfile);
+        return;
     }
+    ctx->conf_mtime = finfo.ftLastWriteTime;
+    ctx->conf_size_low = finfo.nFileSizeLow;
+    ctx->conf_size_high = finfo.nFileSizeHigh;
 
-    LARGE_INTEGER fsize;
-    if (!GetFileSizeEx(hfile, &fsize) || fsize.QuadPart <= 0 || fsize.QuadPart > ARIA2_CONF_CACHE_MAX_BYTES) {
+    ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
+    if (fsize == 0 || fsize > ARIA2_CONF_CACHE_MAX_BYTES) {
         CloseHandle(hfile);
         return;
     }
 
-    char stack_buf[16384];
-    bool use_heap = ((size_t)fsize.QuadPart + 1 > sizeof(stack_buf));
-    char *buf = use_heap ? (char *)malloc((size_t)fsize.QuadPart + 1) : stack_buf;
+    char stack_buf[2048];
+    bool use_heap = ((size_t)fsize + 1 > sizeof(stack_buf));
+    char *buf = use_heap ? (char *)malloc((size_t)fsize + 1) : stack_buf;
     if (!buf) {
         CloseHandle(hfile);
         return;
     }
 
     DWORD bytes_read = 0;
-    bool read_ok = read_file_exact(hfile, buf, (DWORD)fsize.QuadPart, &bytes_read);
+    bool read_ok = read_file_exact(hfile, buf, (DWORD)fsize, &bytes_read);
     CloseHandle(hfile);
 
     if (read_ok && bytes_read > 0) {
@@ -155,7 +250,11 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
             char *nl = strchr(p, '\n');
             if (nl) *nl = '\0';
 
-            if (aria2_parse_conf_line(p, "rpc-listen-port", val, sizeof(val))) {
+            if (aria2_parse_conf_line(p, "enable-rpc", val, sizeof(val))) {
+                ctx->rpc_enabled = parse_conf_bool(val, ctx->rpc_enabled);
+            } else if (aria2_parse_conf_line(p, "rpc-secure", val, sizeof(val))) {
+                ctx->rpc_secure = parse_conf_bool(val, ctx->rpc_secure);
+            } else if (aria2_parse_conf_line(p, "rpc-listen-port", val, sizeof(val))) {
                 char *end = NULL;
                 long port = strtol(val, &end, 10);
                 if (end && *end == '\0' && port > 0 && port <= 65535) {
@@ -164,9 +263,15 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
             } else if (aria2_parse_conf_line(p, "rpc-secret", val, sizeof(val))) {
                 strncpy(ctx->rpc_secret, val, sizeof(ctx->rpc_secret) - 1);
                 ctx->rpc_secret[sizeof(ctx->rpc_secret) - 1] = '\0';
-            } else if (aria2_parse_conf_line(p, "log", val, sizeof(val)) && val[0] != '\0') {
-                resolve_rel_or_abs_w(ctx->base_dir, val, ctx->log_path, MAX_PATH);
-                if (ctx->log_path[0] != L'\0') ctx->conf_has_log = true;
+            } else if (aria2_parse_conf_line(p, "log", val, sizeof(val)) &&
+                       val[0] != '\0' && strcmp(val, "-") != 0) {
+                WCHAR candidate[MAX_PATH];
+                resolve_rel_or_abs_w(ctx->base_dir, val, candidate, MAX_PATH);
+                if (candidate[0] != L'\0') {
+                    wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
+                    ctx->log_path[MAX_PATH - 1] = L'\0';
+                    ctx->conf_has_log = true;
+                }
             } else if (aria2_parse_conf_line(p, "dir", val, sizeof(val)) && val[0] != '\0') {
                 WCHAR candidate[MAX_PATH];
                 resolve_rel_or_abs_w(ctx->base_dir, val, candidate, MAX_PATH);
@@ -187,7 +292,7 @@ void aria2_proc_reload_conf_cache(Aria2Proc *ctx) {
 }
 
 void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
-    if (!ctx) return;
+    if (!ctx || ctx->conf_path[0] == L'\0') return;
 
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
@@ -206,8 +311,15 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
     }
 }
 
+void aria2_proc_reset_backoff(Aria2Proc *ctx) {
+    if (!ctx) return;
+    ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
+    ctx->consecutive_failures = 0;
+}
+
 static void ensure_input_session_file(const Aria2Proc *ctx) {
     if (!ctx || ctx->input_file[0] == L'\0') return;
+    ensure_parent_dir_exists(ctx->input_file);
     HANDLE hfile = CreateFileW(ctx->input_file, GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -261,6 +373,42 @@ static bool connect_with_timeout(SOCKET sock, const struct sockaddr_in *addr, DW
     return connected;
 }
 
+static bool parse_content_length_ci(const char *headers, size_t hdr_len, size_t *out_len) {
+    const char *p = headers;
+    const char *end = headers + hdr_len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (line_len > 15 && _strnicmp(p, "content-length:", 15) == 0) {
+            const char *v = p + 15;
+            while (v < p + line_len && (*v == ' ' || *v == '\t')) v++;
+            char *num_end = NULL;
+            unsigned long val = strtoul(v, &num_end, 10);
+            if (num_end > v) {
+                *out_len = (size_t)val;
+                return true;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool verify_rpc_http_response(const char *resp, size_t total) {
+    if (total < 12 || strncmp(resp, "HTTP/1.", 7) != 0) return false;
+    const char *eol = strstr(resp, "\r\n");
+    if (!eol) return false;
+    const char *sp = (const char *)memchr(resp, ' ', (size_t)(eol - resp));
+    if (!sp || (size_t)(eol - sp) < 4 || strncmp(sp, " 200", 4) != 0) {
+        return false;
+    }
+    const char *sep = strstr(resp, "\r\n\r\n");
+    if (!sep) return false;
+    const char *body = sep + 4;
+    return strstr(body, "\"result\"") != NULL && strstr(body, "\"error\"") == NULL;
+}
+
 static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, DWORD timeout_ms) {
     if (port <= 0 || port > 65535) port = 6800;
 
@@ -290,24 +438,39 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 "POST /jsonrpc HTTP/1.1\r\n"
                 "Host: 127.0.0.1:%d\r\n"
                 "Content-Type: application/json\r\n"
-                "Content-Length: %zu\r\n"
+                "Content-Length: %lu\r\n"
                 "Connection: close\r\n\r\n",
-                port, body_len);
+                port, (unsigned long)body_len);
             if (hdr_len > 0 && hdr_len < (int)sizeof(header) &&
                 send_all(sock, header, (size_t)hdr_len) &&
                 send_all(sock, json_body, body_len)) {
-                char resp[512];
+                char resp[2048];
                 size_t total = 0;
+                bool have_cl = false;
+                size_t expected_total = 0;
                 while (total < sizeof(resp) - 1) {
                     int r = recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
                     if (r <= 0) break;
                     total += (size_t)r;
+                    resp[total] = '\0';
+                    if (!have_cl) {
+                        const char *sep = strstr(resp, "\r\n\r\n");
+                        if (sep) {
+                            size_t cl = 0;
+                            size_t hbytes = (size_t)(sep - resp + 4);
+                            if (parse_content_length_ci(resp, hbytes, &cl)) {
+                                have_cl = true;
+                                expected_total = hbytes + cl;
+                            }
+                        }
+                    }
+                    if (have_cl && total >= expected_total) {
+                        break;
+                    }
                 }
                 if (total > 0) {
                     resp[total] = '\0';
-                    if (strstr(resp, " 200 ") != NULL && strstr(resp, "\"error\"") == NULL) {
-                        ok = true;
-                    }
+                    ok = verify_rpc_http_response(resp, total);
                 }
             }
         }
@@ -318,11 +481,11 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
     return ok;
 }
 
-static void send_rpc_shutdown(const Aria2Proc *ctx) {
+static bool send_rpc_simple_method(const Aria2Proc *ctx, const char *method, DWORD timeout_ms) {
     char esc_secret[512] = "";
     if (ctx->rpc_secret[0] != '\0') {
         if (aria2_json_escape(ctx->rpc_secret, esc_secret, sizeof(esc_secret)) == (size_t)-1) {
-            return;
+            return false;
         }
     }
 
@@ -331,16 +494,18 @@ static void send_rpc_shutdown(const Aria2Proc *ctx) {
     if (esc_secret[0] != '\0') {
         body_len = _snprintf(
             body, sizeof(body),
-            "{\"jsonrpc\":\"2.0\",\"id\":\"quit\",\"method\":\"aria2.shutdown\",\"params\":[\"token:%s\"]}",
-            esc_secret);
+            "{\"jsonrpc\":\"2.0\",\"id\":\"quit\",\"method\":\"%s\",\"params\":[\"token:%s\"]}",
+            method, esc_secret);
     } else {
         body_len = _snprintf(
             body, sizeof(body),
-            "{\"jsonrpc\":\"2.0\",\"id\":\"quit\",\"method\":\"aria2.shutdown\",\"params\":[]}");
+            "{\"jsonrpc\":\"2.0\",\"id\":\"quit\",\"method\":\"%s\",\"params\":[]}",
+            method);
     }
     if (body_len > 0 && body_len < (int)sizeof(body)) {
-        send_local_rpc_ex(ctx->rpc_port, body, (size_t)body_len, 250);
+        return send_local_rpc_ex(ctx->rpc_port, body, (size_t)body_len, timeout_ms);
     }
+    return false;
 }
 
 bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv) {
@@ -397,7 +562,8 @@ static VOID CALLBACK on_process_exit_cb(PVOID lpParameter, BOOLEAN TimerOrWaitFi
     (void)TimerOrWaitFired;
     Aria2Proc *ctx = (Aria2Proc *)lpParameter;
     if (ctx && !is_shutting_down(ctx) && ctx->notify_hwnd) {
-        PostMessageW(ctx->notify_hwnd, WM_APP_ARIA2_EXITED, 0, 0);
+        LONG gen = InterlockedCompareExchange(&ctx->run_gen, 0, 0);
+        PostMessageW(ctx->notify_hwnd, WM_APP_ARIA2_EXITED, (WPARAM)gen, 0);
     }
 }
 
@@ -420,30 +586,37 @@ bool aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
 }
 
 bool aria2_proc_start(Aria2Proc *ctx) {
-    if (!ctx) return false;
+    if (!ctx || ctx->aria2_exe[0] == L'\0') return false;
     if (aria2_proc_is_running(ctx)) {
         return true;
     }
 
-    /* Clean up any stale handles from a previously exited child before respawning */
     release_process_handles(ctx);
     aria2_proc_refresh_conf_if_changed(ctx);
 
+    if (ctx->log_path[0] != L'\0') {
+        ensure_parent_dir_exists(ctx->log_path);
+    }
+
     WCHAR cmdline[MAX_PATH * 3 + 128];
+    int ncmd;
     if (ctx->conf_exists) {
         ensure_input_session_file(ctx);
         if (ctx->conf_has_log) {
-            _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                       L"\"%ls\" --conf-path=\"%ls\"", ctx->aria2_exe, ctx->conf_path);
+            ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
+                              L"\"%ls\" --conf-path=\"%ls\"", ctx->aria2_exe, ctx->conf_path);
         } else {
-            _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                       L"\"%ls\" --conf-path=\"%ls\" --log=\"%ls\" --log-level=notice",
-                       ctx->aria2_exe, ctx->conf_path, ctx->log_path);
+            ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
+                              L"\"%ls\" --conf-path=\"%ls\" --log=\"%ls\" --log-level=notice",
+                              ctx->aria2_exe, ctx->conf_path, ctx->log_path);
         }
     } else {
-        _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                   L"\"%ls\" --enable-rpc --rpc-listen-all=false --log=\"%ls\" --log-level=notice",
-                   ctx->aria2_exe, ctx->log_path);
+        ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
+                          L"\"%ls\" --enable-rpc --rpc-listen-all=false --log=\"%ls\" --log-level=notice",
+                          ctx->aria2_exe, ctx->log_path);
+    }
+    if (ncmd < 0 || (size_t)ncmd >= sizeof(cmdline) / sizeof(WCHAR)) {
+        return false;
     }
     cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
 
@@ -464,6 +637,10 @@ bool aria2_proc_start(Aria2Proc *ctx) {
         AssignProcessToJobObject(ctx->job_handle, pi.hProcess);
     }
 
+    /* Prevent Win11 child inheritance of parent EcoQoS efficiency mode */
+    aria2_set_process_ecoqos(pi.hProcess, false);
+
+    InterlockedIncrement(&ctx->run_gen);
     InterlockedExchange(&ctx->shutting_down, 0);
     ctx->process_handle = pi.hProcess;
     ctx->process_id = pi.dwProcessId;
@@ -491,9 +668,15 @@ void aria2_proc_stop(Aria2Proc *ctx) {
 
     if (ctx->process_handle) {
         if (WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
-            send_rpc_shutdown(ctx);
-
-            if (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_TIMEOUT) {
+            bool exited = false;
+            if (ctx->rpc_enabled && !ctx->rpc_secure &&
+                send_rpc_simple_method(ctx, "aria2.shutdown", 250)) {
+                exited = (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_OBJECT_0);
+                if (!exited && send_rpc_simple_method(ctx, "aria2.forceShutdown", 250)) {
+                    exited = (WaitForSingleObject(ctx->process_handle, ARIA2_FORCE_SHUTDOWN_WAIT_MS) == WAIT_OBJECT_0);
+                }
+            }
+            if (!exited) {
                 TerminateProcess(ctx->process_handle, 0);
                 WaitForSingleObject(ctx->process_handle, 300);
             }
@@ -508,19 +691,23 @@ bool aria2_proc_restart(Aria2Proc *ctx) {
     if (!ctx) return false;
     aria2_proc_stop(ctx);
     aria2_proc_reload_conf_cache(ctx);
-    ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
+    aria2_proc_reset_backoff(ctx);
     return aria2_proc_start(ctx);
 }
 
-DWORD aria2_proc_on_exited(Aria2Proc *ctx) {
+DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up) {
+    if (out_gave_up) *out_gave_up = false;
     if (!ctx) return 0;
 
-    /* Ignore stale exit notifications if no child exists or a new child is already running */
+    LONG current_gen = InterlockedCompareExchange(&ctx->run_gen, 0, 0);
+    if ((LONG)run_gen != current_gen) {
+        return 0;
+    }
+
     if (!ctx->process_handle || WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
         return 0;
     }
 
-    /* Wait for threadpool callback completion before closing process_handle (race-free) */
     release_process_handles(ctx);
 
     if (is_shutting_down(ctx)) {
@@ -530,6 +717,13 @@ DWORD aria2_proc_on_exited(Aria2Proc *ctx) {
     ULONGLONG uptime = GetTickCount64() - ctx->last_start_tick;
     if (uptime >= ARIA2_STABLE_RUNTIME_MS) {
         ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
+        ctx->consecutive_failures = 0;
+    } else {
+        ctx->consecutive_failures++;
+        if (ctx->consecutive_failures >= ARIA2_MAX_CONSECUTIVE_FAILURES) {
+            if (out_gave_up) *out_gave_up = true;
+            return 0;
+        }
     }
 
     DWORD delay = ctx->backoff_ms;

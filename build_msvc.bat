@@ -5,7 +5,7 @@ echo Building Aria2Manager.exe with MSVC (size-optimized, delay-load, UTF-8)...
 rc /nologo /c65001 /fo app.res res\app.rc
 if errorlevel 1 exit /b 1
 
-cl /nologo /utf-8 /std:c11 /W4 /O1 /Os /GL /Gy /GF /Zc:inline /MD ^
+cl /nologo /utf-8 /std:c11 /W4 /O1 /GL /Gy /GF /Zc:inline /MD /DNDEBUG ^
    /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /D_CRT_SECURE_NO_WARNINGS ^
    src\main.c src\aria2_proc.c src\log_viewer.c src\tracker_updater.c src\url_parse.c src\url_scheme.c src\tray.c app.res ^
    /Fe:Aria2Manager.exe ^

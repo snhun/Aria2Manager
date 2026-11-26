@@ -64,7 +64,7 @@ target_link_libraries(Aria2Manager PRIVATE
 if(MSVC)
     target_link_libraries(Aria2Manager PRIVATE delayimp)
     target_compile_options(Aria2Manager PRIVATE
-        /utf-8 /W4 /O1 /Os /GL /Gy /GF /Zc:inline
+        /utf-8 /W4 /O1 /GL /Gy /GF /Zc:inline
     )
     target_link_options(Aria2Manager PRIVATE
         /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
@@ -73,9 +73,11 @@ if(MSVC)
     set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
 else()
     target_compile_options(Aria2Manager PRIVATE
-        -finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra -Os -ffunction-sections -fdata-sections
+        -finput-charset=UTF-8 -fexec-charset=UTF-8 -DNDEBUG -Wall -Wextra -Os
+        -ffunction-sections -fdata-sections
     )
     target_link_options(Aria2Manager PRIVATE
         -municode -mwindows -s -Wl,--gc-sections
     )
+    set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
 endif()

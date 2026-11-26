@@ -1,7 +1,12 @@
 #include "url_parse.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <string.h>
+
+#define TRACKER_HASH_SLOTS      1024U
+#define TRACKER_HASH_MASK       (TRACKER_HASH_SLOTS - 1U)
+#define TRACKER_HASH_MAX_LOAD   768U
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -21,9 +26,15 @@ static bool starts_with_ci(const char *str, const char *prefix) {
     return true;
 }
 
-static bool has_utf8_bom(const char *s, size_t len) {
+static bool has_utf8_bom_len(const char *s, size_t len) {
     return len >= 3 &&
            (unsigned char)s[0] == 0xEF &&
+           (unsigned char)s[1] == 0xBB &&
+           (unsigned char)s[2] == 0xBF;
+}
+
+static bool has_utf8_bom_cstr(const char *s) {
+    return (unsigned char)s[0] == 0xEF &&
            (unsigned char)s[1] == 0xBB &&
            (unsigned char)s[2] == 0xBF;
 }
@@ -45,7 +56,6 @@ size_t aria2_percent_decode(const char *src, size_t src_len, char *dst, size_t d
             if (hi >= 0 && lo >= 0) {
                 unsigned char decoded = (unsigned char)((hi << 4) | lo);
                 if (decoded == 0) {
-                    /* Reject embedded NUL bytes (%00) to prevent path truncation */
                     dst[out] = '\0';
                     return (size_t)-1;
                 }
@@ -54,11 +64,7 @@ size_t aria2_percent_decode(const char *src, size_t src_len, char *dst, size_t d
                 continue;
             }
         }
-        if (query_mode && src[i] == '+') {
-            dst[out++] = ' ';
-        } else {
-            dst[out++] = src[i];
-        }
+        dst[out++] = (query_mode && src[i] == '+') ? ' ' : src[i];
     }
     dst[out] = '\0';
     return out;
@@ -94,7 +100,7 @@ void aria2_normalize_win_path(char *path) {
     bool is_unc = (len >= 2 && path[0] == '\\' && path[1] == '\\');
     size_t read_idx = is_unc ? 2 : 0;
     size_t write_idx = read_idx;
-    bool prev_slash = false;
+    bool prev_slash = is_unc;
 
     for (; read_idx < len; ++read_idx) {
         char c = path[read_idx];
@@ -116,6 +122,51 @@ void aria2_normalize_win_path(char *path) {
         }
         path[--write_idx] = '\0';
     }
+}
+
+static bool is_safe_absolute_win_path(const char *path) {
+    if (!path || !*path) return false;
+
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7F) return false;
+    }
+
+    const char *scan = NULL;
+    if (isalpha((unsigned char)path[0]) && path[1] == ':' && path[2] == '\\') {
+        scan = path + 3;
+    } else if (path[0] == '\\' && path[1] == '\\') {
+        const char *host = path + 2;
+        if (*host == '\0' || *host == '\\') return false;
+        const char *slash = strchr(host, '\\');
+        if (!slash) return false;
+        size_t host_len = (size_t)(slash - host);
+        if ((host_len == 1 && (host[0] == '?' || host[0] == '.')) ||
+            (host_len == 2 && host[0] == '.' && host[1] == '.')) {
+            return false;
+        }
+        const char *share = slash + 1;
+        if (*share == '\0') return false;
+        const char *next = strchr(share, '\\');
+        size_t share_len = next ? (size_t)(next - share) : strlen(share);
+        if (share_len == 0 ||
+            (share_len == 1 && share[0] == '.') ||
+            (share_len == 2 && share[0] == '.' && share[1] == '.')) {
+            return false;
+        }
+        scan = next ? (next + 1) : (share + share_len);
+    } else {
+        return false;
+    }
+
+    const char *comp = scan;
+    while (*comp) {
+        const char *sep = strchr(comp, '\\');
+        size_t clen = sep ? (size_t)(sep - comp) : strlen(comp);
+        if (clen == 2 && comp[0] == '.' && comp[1] == '.') return false;
+        if (!sep) break;
+        comp = sep + 1;
+    }
+    return true;
 }
 
 static const char *find_query_param(const char *query, size_t query_len, const char *key, size_t *out_val_len) {
@@ -168,7 +219,6 @@ bool aria2_parse_url_utf8(const char *url, Aria2UrlCommand *out_cmd) {
         raw_len--;
     }
 
-    /* Strip URL fragment (#...) if present */
     const char *hash = (const char *)memchr(p, '#', raw_len);
     if (hash) {
         raw_len = (size_t)(hash - p);
@@ -209,7 +259,8 @@ bool aria2_parse_url_utf8(const char *url, Aria2UrlCommand *out_cmd) {
     }
 
     aria2_normalize_win_path(out_cmd->target_utf8);
-    if (out_cmd->target_utf8[0] == '\0') {
+    if (!is_safe_absolute_win_path(out_cmd->target_utf8)) {
+        out_cmd->target_utf8[0] = '\0';
         return false;
     }
 
@@ -220,9 +271,7 @@ bool aria2_parse_url_utf8(const char *url, Aria2UrlCommand *out_cmd) {
 bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_val, size_t out_cap) {
     if (!line || !target_key || !out_val || out_cap == 0) return false;
 
-    if ((unsigned char)line[0] == 0xEF &&
-        (unsigned char)line[1] == 0xBB &&
-        (unsigned char)line[2] == 0xBF) {
+    if (has_utf8_bom_cstr(line)) {
         line += 3;
     }
 
@@ -266,17 +315,17 @@ bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_v
 
 static bool is_valid_tracker_token(const char *tok, size_t tok_len) {
     size_t sep = 0;
-    for (size_t k = 0; k + 2 < tok_len; ++k) {
-        if (tok[k] == ':' && tok[k + 1] == '/' && tok[k + 2] == '/') {
+    for (size_t k = 0; k < tok_len; ++k) {
+        unsigned char c = (unsigned char)tok[k];
+        if (c < 0x21 || c == 0x7F) return false;
+        if (sep == 0 && k + 2 < tok_len && tok[k] == ':' && tok[k + 1] == '/' && tok[k + 2] == '/') {
             sep = k;
-            break;
         }
     }
-    /* Require non-empty scheme and non-empty authority/host after "://" */
-    if (sep == 0 || sep + 3 >= tok_len) {
+    if (sep == 0 || sep + 3 >= tok_len || !isalpha((unsigned char)tok[0])) {
         return false;
     }
-    for (size_t k = 0; k < sep; ++k) {
+    for (size_t k = 1; k < sep; ++k) {
         unsigned char c = (unsigned char)tok[k];
         if (!isalnum(c) && c != '+' && c != '-' && c != '.') {
             return false;
@@ -285,7 +334,16 @@ static bool is_valid_tracker_token(const char *tok, size_t tok_len) {
     return true;
 }
 
-static bool tracker_already_present(const char *out_buf, size_t out_len, const char *tok, size_t tok_len) {
+static uint32_t fnv1a_32(const char *data, size_t len) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (unsigned char)data[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static bool tracker_already_present_linear(const char *out_buf, size_t out_len, const char *tok, size_t tok_len) {
     size_t pos = 0;
     while (pos < out_len) {
         const char *comma = (const char *)memchr(out_buf + pos, ',', out_len - pos);
@@ -299,31 +357,73 @@ static bool tracker_already_present(const char *out_buf, size_t out_len, const c
     return false;
 }
 
+typedef struct TrackerSlot {
+    uint32_t off;
+    uint32_t len;
+} TrackerSlot;
+
 size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, size_t out_cap) {
     if (!raw || !out_buf || out_cap == 0) return 0;
 
+    TrackerSlot slots[TRACKER_HASH_SLOTS];
+    memset(slots, 0, sizeof(slots));
+    bool table_overflowed = false;
+
     size_t out_len = 0;
     size_t count = 0;
-    size_t i = has_utf8_bom(raw, raw_len) ? 3 : 0;
+    size_t i = has_utf8_bom_len(raw, raw_len) ? 3 : 0;
+    bool at_line_start = true;
 
     while (i < raw_len) {
-        while (i < raw_len && (raw[i] == ',' || isspace((unsigned char)raw[i]))) {
-            i++;
+        while (i < raw_len) {
+            unsigned char c = (unsigned char)raw[i];
+            if (c == '\r' || c == '\n') {
+                at_line_start = true;
+                i++;
+            } else if (c == ',' || isspace(c)) {
+                i++;
+            } else if (at_line_start && c == '#') {
+                while (i < raw_len && raw[i] != '\n') i++;
+            } else {
+                break;
+            }
         }
         if (i >= raw_len) break;
 
+        at_line_start = false;
         size_t start = i;
         while (i < raw_len && raw[i] != ',' && !isspace((unsigned char)raw[i])) {
             i++;
         }
         size_t tok_len = i - start;
+        const char *tok = raw + start;
 
-        if (!is_valid_tracker_token(raw + start, tok_len)) {
+        if (!is_valid_tracker_token(tok, tok_len)) {
             continue;
         }
-        if (tracker_already_present(out_buf, out_len, raw + start, tok_len)) {
-            continue;
+
+        uint32_t idx = fnv1a_32(tok, tok_len) & TRACKER_HASH_MASK;
+        bool dup = false;
+        bool found_slot = false;
+
+        if (!table_overflowed) {
+            for (uint32_t probe = 0; probe < TRACKER_HASH_SLOTS; ++probe) {
+                uint32_t s = (idx + probe) & TRACKER_HASH_MASK;
+                if (slots[s].len == 0) {
+                    idx = s;
+                    found_slot = true;
+                    break;
+                }
+                if (slots[s].len == tok_len && memcmp(out_buf + slots[s].off, tok, tok_len) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+        } else {
+            dup = tracker_already_present_linear(out_buf, out_len, tok, tok_len);
         }
+
+        if (dup) continue;
 
         size_t need = tok_len + (count > 0 ? 1 : 0);
         if (out_len + need + 1 > out_cap) {
@@ -332,9 +432,20 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
         if (count > 0) {
             out_buf[out_len++] = ',';
         }
-        memcpy(out_buf + out_len, raw + start, tok_len);
+        size_t tok_off = out_len;
+        memcpy(out_buf + out_len, tok, tok_len);
         out_len += tok_len;
         count++;
+
+        if (!table_overflowed) {
+            if (found_slot && count <= TRACKER_HASH_MAX_LOAD &&
+                tok_off <= UINT32_MAX && tok_len <= UINT32_MAX) {
+                slots[idx].off = (uint32_t)tok_off;
+                slots[idx].len = (uint32_t)tok_len;
+            } else {
+                table_overflowed = true;
+            }
+        }
     }
 
     out_buf[out_len] = '\0';
@@ -380,16 +491,16 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     size_t key_len = strlen(key);
     size_t val_len = strlen(new_value);
     size_t out_pos = 0;
+    size_t bom_len = 0;
     out_buf[0] = '\0';
 
     const char *eol = strstr(conf_text, "\r\n") ? "\r\n" : (strchr(conf_text, '\n') ? "\n" : "\r\n");
     size_t eol_len = strlen(eol);
 
     const char *p = conf_text;
-    if ((unsigned char)p[0] == 0xEF &&
-        (unsigned char)p[1] == 0xBB &&
-        (unsigned char)p[2] == 0xBF) {
+    if (has_utf8_bom_cstr(p)) {
         if (!append_bytes(out_buf, &out_pos, out_cap, p, 3)) return (size_t)-1;
+        bom_len = 3;
         p += 3;
     }
 
@@ -429,7 +540,7 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     }
 
     if (!replaced) {
-        if (out_pos > 0 && out_buf[out_pos - 1] != '\n') {
+        if (out_pos > bom_len && out_buf[out_pos - 1] != '\n') {
             if (!append_bytes(out_buf, &out_pos, out_cap, eol, eol_len)) return (size_t)-1;
         }
         if (!append_bytes(out_buf, &out_pos, out_cap, key, key_len)) return (size_t)-1;
@@ -455,7 +566,6 @@ size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap) {
             dst[o++] = '\\';
             dst[o++] = (char)c;
         } else if (c < 0x20 || c == 0x7F) {
-            /* Skip control characters in RPC tokens/tracker URLs */
             continue;
         } else {
             if (o + 1 >= dst_cap) {

@@ -20,7 +20,10 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc);
 
 bool tracker_updater_is_busy(void);
 
-/* Signal any in-flight background tracker update to abort cleanly on app exit/shutdown */
+/* Reap completed worker thread handle immediately upon WM_APP_TRACKERS_DONE */
+void tracker_updater_reap_thread(void);
+
+/* Abort any in-flight background tracker update cleanly on app exit/shutdown */
 void tracker_updater_cancel(void);
 
 #endif /* ARIA2_TRACKER_UPDATER_H */

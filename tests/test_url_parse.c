@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_start_urls(void) {
@@ -36,7 +37,6 @@ static void test_browse_urls(void) {
     assert(cmd.action == ARIA2_ACTION_BROWSE);
     assert(strcmp(cmd.target_utf8, "C:\\Users\\Test\\a+b.iso") == 0);
 
-    /* Multiple leading slashes before drive letter must not become UNC */
     assert(aria2_parse_url_utf8("aria2://browse///C:/Users/Test/file.iso#section", &cmd));
     assert(cmd.action == ARIA2_ACTION_BROWSE);
     assert(strcmp(cmd.target_utf8, "C:\\Users\\Test\\file.iso") == 0);
@@ -46,6 +46,11 @@ static void test_browse_urls(void) {
     assert(strcmp(cmd.target_utf8, "E:\\Video Files\\clip.mp4") == 0);
 
     assert(aria2_parse_url_utf8("aria2://browse/%5C%5CNAS%5CShare%5Cmovie.mkv", &cmd));
+    assert(cmd.action == ARIA2_ACTION_BROWSE);
+    assert(strcmp(cmd.target_utf8, "\\\\NAS\\Share\\movie.mkv") == 0);
+
+    /* Triple leading backslash UNC must fold cleanly to \\NAS\Share\file */
+    assert(aria2_parse_url_utf8("aria2://browse/%5C%5C%5CNAS%5CShare%5Cmovie.mkv", &cmd));
     assert(cmd.action == ARIA2_ACTION_BROWSE);
     assert(strcmp(cmd.target_utf8, "\\\\NAS\\Share\\movie.mkv") == 0);
 
@@ -60,7 +65,7 @@ static void test_browse_urls(void) {
     assert(strlen(cmd.target_utf8) > 300);
 }
 
-static void test_open_and_invalid_urls(void) {
+static void test_open_and_security_rejection(void) {
     Aria2UrlCommand cmd;
 
     assert(aria2_parse_url_utf8("aria2://open/C:/Downloads/readme.pdf", &cmd));
@@ -70,8 +75,15 @@ static void test_open_and_invalid_urls(void) {
     assert(!aria2_parse_url_utf8("http://example.com", &cmd));
     assert(!aria2_parse_url_utf8("aria2://browse/", &cmd));
     assert(!aria2_parse_url_utf8("aria2://unknown/test", &cmd));
-    /* Reject embedded NUL byte (%00) */
     assert(!aria2_parse_url_utf8("aria2://open/C:/evil.exe%00.txt", &cmd));
+    /* Reject relative paths, drive-relative paths, traversal, device namespaces, control chars */
+    assert(!aria2_parse_url_utf8("aria2://open/aria2c.exe", &cmd));
+    assert(!aria2_parse_url_utf8("aria2://open/C:relative.exe", &cmd));
+    assert(!aria2_parse_url_utf8("aria2://open/C:/Downloads/../../Windows/System32/calc.exe", &cmd));
+    assert(!aria2_parse_url_utf8("aria2://browse/%5C%5C.%5CPhysicalDrive0", &cmd));
+    assert(!aria2_parse_url_utf8("aria2://browse/%5C%5C%3F%5CC%3A%5CWindows", &cmd));
+    assert(!aria2_parse_url_utf8("aria2://browse/%5C%5CNAS", &cmd));
+    assert(!aria2_parse_url_utf8("aria2://open/C:/Downloads/bad%0Aname.txt", &cmd));
 }
 
 static void test_conf_parser(void) {
@@ -83,7 +95,6 @@ static void test_conf_parser(void) {
     assert(aria2_parse_conf_line("  DIR = \"C:\\My Downloads\"  \n", "dir", val, sizeof(val)));
     assert(strcmp(val, "C:\\My Downloads") == 0);
 
-    /* UTF-8 BOM on first line */
     assert(aria2_parse_conf_line("\xEF\xBB\xBF" "rpc-listen-port=6801\r\n", "rpc-listen-port", val, sizeof(val)));
     assert(strcmp(val, "6801") == 0);
 
@@ -93,13 +104,31 @@ static void test_conf_parser(void) {
 
 static void test_tracker_sanitizer_and_conf_updater(void) {
     char clean[512];
-    const char *raw = "\xEF\xBB\xBFudp://tracker1.example:80/announce,\n"
+    const char *raw = "\xEF\xBB\xBF# comment http://ignored.example/announce\n"
+                      "udp://tracker1.example:80/announce,\n"
                       "  https://tracker2.example/announce  \r\n\r\n"
-                      "udp://tracker1.example:80/announce,://broken,udp://,"
+                      "udp://tracker1.example:80/announce,://broken,udp://,1bad://host,"
                       "not-a-tracker,wss://tracker3.example/ws,\n";
     size_t count = aria2_sanitize_trackers(raw, strlen(raw), clean, sizeof(clean));
     assert(count == 3);
     assert(strcmp(clean, "udp://tracker1.example:80/announce,https://tracker2.example/announce,wss://tracker3.example/ws") == 0);
+
+    /* Stress test O(N) hash table + overflow fallback (900 unique + 200 duplicates) */
+    size_t big_cap = 96 * 1024;
+    char *big_raw = (char *)malloc(big_cap);
+    char *big_out = (char *)malloc(big_cap);
+    assert(big_raw && big_out);
+    size_t pos = 0;
+    for (int i = 0; i < 900; ++i) {
+        pos += (size_t)snprintf(big_raw + pos, big_cap - pos, "udp://t%d.example.org:6969/announce\n", i);
+    }
+    for (int i = 0; i < 200; ++i) {
+        pos += (size_t)snprintf(big_raw + pos, big_cap - pos, "udp://t%d.example.org:6969/announce\n", i);
+    }
+    size_t big_count = aria2_sanitize_trackers(big_raw, pos, big_out, big_cap);
+    assert(big_count == 900);
+    free(big_raw);
+    free(big_out);
 
     char out[1024];
     const char *conf1 = "# comment\r\ndir=D:/Downloads\r\nbt-tracker=udp://old:80\r\nbt-tracker=udp://dup:80\r\nenable-rpc=true\r\n";
@@ -112,11 +141,15 @@ static void test_tracker_sanitizer_and_conf_updater(void) {
     assert(len2 != (size_t)-1);
     assert(strcmp(out, "dir=D:/Downloads\n# bt-tracker=commented\nbt-tracker=udp://a:80\n") == 0);
 
-    /* UTF-8 BOM on line 1 with bt-tracker= must be preserved and updated in-place */
     const char *conf_bom = "\xEF\xBB\xBF" "bt-tracker=udp://old:80\r\ndir=D:/Downloads\r\n";
     size_t len3 = aria2_update_conf_key_in_memory(conf_bom, "bt-tracker", "udp://new:80", out, sizeof(out));
     assert(len3 != (size_t)-1);
     assert(strcmp(out, "\xEF\xBB\xBF" "bt-tracker=udp://new:80\r\ndir=D:/Downloads\r\n") == 0);
+
+    const char *conf_bom_only = "\xEF\xBB\xBF";
+    size_t len4 = aria2_update_conf_key_in_memory(conf_bom_only, "bt-tracker", "udp://new:80", out, sizeof(out));
+    assert(len4 != (size_t)-1);
+    assert(strcmp(out, "\xEF\xBB\xBF" "bt-tracker=udp://new:80\r\n") == 0);
 }
 
 static void test_json_escape(void) {
@@ -128,7 +161,7 @@ static void test_json_escape(void) {
 int main(void) {
     test_start_urls();
     test_browse_urls();
-    test_open_and_invalid_urls();
+    test_open_and_security_rejection();
     test_conf_parser();
     test_tracker_sanitizer_and_conf_updater();
     test_json_escape();

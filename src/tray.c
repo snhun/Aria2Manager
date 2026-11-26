@@ -10,6 +10,20 @@
 #define AUTOSTART_REG_KEY   L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define AUTOSTART_VAL_NAME  L"Aria2Manager"
 
+static bool format_self_quoted_path(WCHAR *out_buf, size_t out_cap) {
+    WCHAR exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return false;
+    }
+    int n = _snwprintf(out_buf, out_cap, L"\"%ls\"", exe_path);
+    if (n < 0 || (size_t)n >= out_cap) {
+        return false;
+    }
+    out_buf[out_cap - 1] = L'\0';
+    return true;
+}
+
 static HICON select_tray_icon(const TrayState *tray, bool running) {
     if (running) {
         return tray->icon_running;
@@ -50,14 +64,19 @@ bool tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
     return true;
 }
 
-void tray_add_or_restore(TrayState *tray, bool running) {
-    if (!tray || !tray->hwnd) return;
+bool tray_add_or_restore(TrayState *tray, bool running) {
+    if (!tray || !tray->hwnd) return false;
     NOTIFYICONDATAW nid;
     fill_nid(tray, running, &nid);
-    tray->icon_added = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
+    if (!ok) {
+        ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+    tray->icon_added = (ok != FALSE);
     if (tray->icon_added) {
         tray->last_running = running;
     }
+    return tray->icon_added;
 }
 
 void tray_update_status(TrayState *tray, bool running) {
@@ -98,7 +117,8 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     tray_update_status(tray, running);
     bool registered = url_scheme_is_registered();
     bool autostart = autostart_is_enabled();
-    bool exe_exists = (GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
+    bool exe_exists = (proc->aria2_exe[0] != L'\0' &&
+                       GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
 
     const WCHAR *status_text = running
         ? i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running")
@@ -165,15 +185,10 @@ void tray_cleanup(TrayState *tray) {
 }
 
 bool autostart_is_enabled(void) {
-    WCHAR exe_path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    WCHAR expected[MAX_PATH + 16];
+    if (!format_self_quoted_path(expected, sizeof(expected) / sizeof(WCHAR))) {
         return false;
     }
-
-    WCHAR expected[MAX_PATH + 16];
-    _snwprintf(expected, sizeof(expected) / sizeof(WCHAR), L"\"%ls\"", exe_path);
-    expected[(sizeof(expected) / sizeof(WCHAR)) - 1] = L'\0';
 
     WCHAR actual[MAX_PATH + 64] = {0};
     DWORD cb = sizeof(actual);
@@ -186,30 +201,26 @@ bool autostart_is_enabled(void) {
 
 bool autostart_set_enabled(bool enable) {
     HKEY hkey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, KEY_WRITE, &hkey) != ERROR_SUCCESS) {
-        return false;
-    }
-
-    LSTATUS st;
     if (!enable) {
-        st = RegDeleteValueW(hkey, AUTOSTART_VAL_NAME);
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, KEY_WRITE, &hkey) != ERROR_SUCCESS) {
+            return true;
+        }
+        LSTATUS st = RegDeleteValueW(hkey, AUTOSTART_VAL_NAME);
         RegCloseKey(hkey);
         return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
     }
 
-    WCHAR exe_path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        RegCloseKey(hkey);
+    WCHAR cmd[MAX_PATH + 16];
+    if (!format_self_quoted_path(cmd, sizeof(cmd) / sizeof(WCHAR))) {
         return false;
     }
 
-    WCHAR cmd[MAX_PATH + 16];
-    _snwprintf(cmd, sizeof(cmd) / sizeof(WCHAR), L"\"%ls\"", exe_path);
-    cmd[(sizeof(cmd) / sizeof(WCHAR)) - 1] = L'\0';
-
-    st = RegSetValueExW(hkey, AUTOSTART_VAL_NAME, 0, REG_SZ, (const BYTE *)cmd,
-                        (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, NULL,
+                        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = RegSetValueExW(hkey, AUTOSTART_VAL_NAME, 0, REG_SZ, (const BYTE *)cmd,
+                                (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
     RegCloseKey(hkey);
     return st == ERROR_SUCCESS;
 }

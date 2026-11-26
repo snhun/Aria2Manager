@@ -13,23 +13,32 @@
 #include "tray.h"
 #include "url_scheme.h"
 
-#define IDLE_MEM_TRIM_DELAY_MS          5000UL
-#define LOCAL_PROCESS_POWER_THROTTLING  4
-#define LOCAL_POWER_THROTTLING_VER      1UL
-#define LOCAL_POWER_THROTTLING_ECOQOS   1UL
+#define IDLE_MEM_TRIM_DELAY_MS  5000UL
+#define TRAY_RETRY_INTERVAL_MS  1500UL
+#define TRAY_RETRY_MAX_ATTEMPTS 20U
 
 static const WCHAR kWindowClass[] = L"Aria2ManagerHiddenWnd";
 static const WCHAR kMutexName[]   = L"Local\\Aria2Manager_SingleInstance_Mutex";
 
 typedef struct AppContext {
-    HINSTANCE   hinst;
-    Aria2Proc   proc;
-    TrayState   tray;
-    LogViewer   log_viewer;
-    bool        cleaned_up;
+    HINSTANCE    hinst;
+    Aria2Proc    proc;
+    TrayState    tray;
+    LogViewer    log_viewer;
+    unsigned int tray_retry_count;
+    bool         cleaned_up;
 } AppContext;
 
 static AppContext g_app;
+
+bool i18n_is_zh(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        LANGID lang = GetUserDefaultUILanguage();
+        cached = (PRIMARYLANGID(lang) == LANG_CHINESE) ? 1 : 0;
+    }
+    return cached != 0;
+}
 
 static void reclaim_idle_memory(void) {
     HeapCompact(GetProcessHeap(), 0);
@@ -43,29 +52,9 @@ static void schedule_idle_mem_trim(HWND hwnd) {
 }
 
 static void set_efficiency_mode(bool enable) {
-    SetPriorityClass(GetCurrentProcess(),
-                     enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
-
-    typedef struct LocalPowerThrottling {
-        ULONG Version;
-        ULONG ControlMask;
-        ULONG StateMask;
-    } LocalPowerThrottling;
-
-    typedef BOOL (WINAPI *PFN_SetProcessInformation)(HANDLE, int, LPVOID, DWORD);
-
-    HMODULE hkernel = GetModuleHandleW(L"kernel32.dll");
-    if (!hkernel) return;
-
-    PFN_SetProcessInformation pSetProcInfo =
-        (PFN_SetProcessInformation)GetProcAddress(hkernel, "SetProcessInformation");
-    if (pSetProcInfo) {
-        LocalPowerThrottling pt;
-        pt.Version = LOCAL_POWER_THROTTLING_VER;
-        pt.ControlMask = LOCAL_POWER_THROTTLING_ECOQOS;
-        pt.StateMask = enable ? LOCAL_POWER_THROTTLING_ECOQOS : 0;
-        pSetProcInfo(GetCurrentProcess(), LOCAL_PROCESS_POWER_THROTTLING, &pt, sizeof(pt));
-    }
+    HANDLE self = GetCurrentProcess();
+    SetPriorityClass(self, enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+    aria2_set_process_ecoqos(self, enable);
 }
 
 static void cleanup_once(void) {
@@ -82,6 +71,7 @@ static void cleanup_once(void) {
 static void shutdown_and_exit(HWND hwnd) {
     KillTimer(hwnd, IDT_RESTART_BACKOFF);
     KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
+    KillTimer(hwnd, IDT_TRAY_RETRY);
     cleanup_once();
     DestroyWindow(hwnd);
 }
@@ -89,7 +79,11 @@ static void shutdown_and_exit(HWND hwnd) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (g_app.tray.taskbar_created_msg != 0 && msg == g_app.tray.taskbar_created_msg) {
         if (!g_app.cleaned_up) {
-            tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+            KillTimer(hwnd, IDT_TRAY_RETRY);
+            g_app.tray_retry_count = 0;
+            if (!tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+                SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
+            }
             schedule_idle_mem_trim(hwnd);
         }
         return 0;
@@ -115,10 +109,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     case WM_APP_ARIA2_EXITED: {
         if (g_app.cleaned_up) return 0;
-        DWORD delay_ms = aria2_proc_on_exited(&g_app.proc);
+        bool gave_up = false;
+        DWORD delay_ms = aria2_proc_on_exited(&g_app.proc, wparam, &gave_up);
         tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
         if (delay_ms > 0) {
             SetTimer(hwnd, IDT_RESTART_BACKOFF, delay_ms, NULL);
+        } else if (gave_up) {
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"Aria2 异常退出", L"Aria2 Stopped Unexpectedly"),
+                              i18n_tr(L"Aria2 连续启动失败，已暂停自动重启。请检查 aria2.conf 或运行日志。",
+                                      L"Aria2 failed repeatedly; auto-restart paused. Check aria2.conf or the log."),
+                              true);
         }
         return 0;
     }
@@ -126,6 +127,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case WM_APP_ENSURE_RUNNING:
         if (g_app.cleaned_up) return 0;
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
+        aria2_proc_reset_backoff(&g_app.proc);
         if (!aria2_proc_is_running(&g_app.proc)) {
             aria2_proc_start(&g_app.proc);
         }
@@ -135,19 +137,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     case WM_APP_TRACKERS_DONE: {
         if (g_app.cleaned_up) return 0;
-        size_t count = (size_t)lparam;
+        tracker_updater_reap_thread();
+        unsigned long count = (unsigned long)(size_t)lparam;
         if (wparam == TRACKER_UPDATE_APPLIED || wparam == TRACKER_UPDATE_CONF_ONLY) {
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
             WCHAR msg_buf[160];
             if (wparam == TRACKER_UPDATE_APPLIED) {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
-                           i18n_tr(L"已写入 %zu 条 BT Tracker 到 aria2.conf 并热生效。",
-                                   L"Updated %zu BT trackers in aria2.conf and applied live."),
+                           i18n_tr(L"已写入 %lu 条 BT Tracker 到 aria2.conf 并热生效。",
+                                   L"Updated %lu BT trackers in aria2.conf and applied live."),
                            count);
             } else {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
-                           i18n_tr(L"已写入 %zu 条 BT Tracker 到 aria2.conf（重启 Aria2 后生效）。",
-                                   L"Updated %zu BT trackers in aria2.conf (restart Aria2 to apply)."),
+                           i18n_tr(L"已写入 %lu 条 BT Tracker 到 aria2.conf（重启 Aria2 后生效）。",
+                                   L"Updated %lu BT trackers in aria2.conf (restart Aria2 to apply)."),
                            count);
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
@@ -178,6 +181,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             if (!g_app.cleaned_up && !log_viewer_is_open(&g_app.log_viewer)) {
                 reclaim_idle_memory();
             }
+        } else if (wparam == IDT_TRAY_RETRY) {
+            if (g_app.cleaned_up ||
+                tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc)) ||
+                ++g_app.tray_retry_count >= TRAY_RETRY_MAX_ATTEMPTS) {
+                KillTimer(hwnd, IDT_TRAY_RETRY);
+                g_app.tray_retry_count = 0;
+            }
         }
         return 0;
 
@@ -191,7 +201,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             break;
         }
         case IDM_EDIT_CONFIG:
-            if (GetFileAttributesW(g_app.proc.conf_path) != INVALID_FILE_ATTRIBUTES) {
+            if (g_app.proc.conf_path[0] != L'\0' &&
+                GetFileAttributesW(g_app.proc.conf_path) != INVALID_FILE_ATTRIBUTES) {
                 url_scheme_open_path(g_app.proc.conf_path);
             } else {
                 tray_show_balloon(&g_app.tray,
@@ -268,6 +279,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (wparam) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
+            KillTimer(hwnd, IDT_TRAY_RETRY);
             cleanup_once();
         }
         ShutdownBlockReasonDestroy(hwnd);
@@ -339,12 +351,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hinst;
-    wc.hIcon = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-                                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
-                                 LR_SHARED);
-    wc.hIconSm = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
-                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-                                   LR_SHARED);
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc)) {
         if (mutex) {
@@ -369,10 +375,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     bool started = aria2_proc_start(&g_app.proc);
 
     tray_init(&g_app.tray, hwnd, hinst);
-    tray_add_or_restore(&g_app.tray, started);
+    if (!tray_add_or_restore(&g_app.tray, started)) {
+        SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
+    }
 
     set_efficiency_mode(true);
-    reclaim_idle_memory();
     schedule_idle_mem_trim(hwnd);
 
     MSG msg = {0};

@@ -9,6 +9,9 @@
 
 #define LOG_VIEWER_CLASS        L"Aria2ManagerLogWnd"
 #define LOG_TAIL_MAX_BYTES      (64 * 1024)
+#define LOG_EDIT_LIMIT_BYTES    (512 * 1024)
+#define LOG_TRIM_THRESHOLD      (96 * 1024)
+#define LOG_TAIL_HASH_BYTES     64U
 #define LOG_REFRESH_TIMER_ID    101
 #define LOG_REFRESH_INTERVAL_MS 1000
 #define LOG_BTN_CLEAR_ID        3001
@@ -20,14 +23,21 @@
 
 static bool g_class_registered = false;
 
+static uint64_t fnv1a_64(const char *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (unsigned char)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static size_t format_line_prefix(WCHAR *dst, unsigned int line_num) {
     int n = _snwprintf(dst, 16, L"[%04u] ", line_num);
     return (n > 0) ? (size_t)n : 0;
 }
 
 static size_t trim_incomplete_utf8_tail(const char *buf, size_t len) {
-    /* Only hold back trailing incomplete bytes when more than 3 bytes were read;
-       if <= 3 bytes remain at EOF on the next tick, consume them to prevent spin loops. */
     if (len <= 3) return len;
     size_t back = 0;
     while (back < 3 && back < len) {
@@ -57,6 +67,20 @@ static void reset_placeholder(LogViewer *lv, const WCHAR *placeholder) {
     SetWindowTextW(lv->edit_hwnd, placeholder);
 }
 
+static bool edit_is_at_bottom(HWND edit_hwnd) {
+    SCROLLINFO si;
+    memset(&si, 0, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if (!GetScrollInfo(edit_hwnd, SB_VERT, &si)) {
+        return true;
+    }
+    if (si.nPage == 0 || (int)si.nPage >= si.nMax) {
+        return true;
+    }
+    return (si.nPos + (int)si.nPage >= si.nMax - 1);
+}
+
 static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, bool append) {
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
@@ -69,8 +93,8 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, NULL, 0);
     if (wlen <= 0) return;
 
-    WCHAR stack_wbuf[2048];
-    WCHAR stack_norm[6144];
+    WCHAR stack_wbuf[512];
+    WCHAR stack_norm[1024];
     bool heap_wbuf = ((size_t)wlen + 1 > sizeof(stack_wbuf) / sizeof(WCHAR));
     WCHAR *wbuf = heap_wbuf ? (WCHAR *)malloc(((size_t)wlen + 1) * sizeof(WCHAR)) : stack_wbuf;
     if (!wbuf) return;
@@ -119,21 +143,44 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             SetWindowTextW(lv->edit_hwnd, norm);
             int end_len = GetWindowTextLengthW(lv->edit_hwnd);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
+            SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
         } else {
+            DWORD sel_start = 0, sel_end = 0;
+            SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
+            int first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+            bool auto_follow = (sel_start == sel_end) && edit_is_at_bottom(lv->edit_hwnd);
+
             int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
-            if (cur_len > 96 * 1024) {
-                int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)(cur_len / 2), 0);
+            int trimmed_chars = 0;
+            int trimmed_lines = 0;
+            if (cur_len + (int)o > LOG_TRIM_THRESHOLD) {
+                int cut_target = cur_len / 2;
+                int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)cut_target, 0);
                 int cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
-                if (cut_idx <= 0) cut_idx = cur_len / 2;
+                if (cut_idx <= 0) cut_idx = cut_target;
+                trimmed_chars = cut_idx;
+                trimmed_lines = cut_line + 1;
                 SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
                 SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
                 cur_len = GetWindowTextLengthW(lv->edit_hwnd);
             }
             SendMessageW(lv->edit_hwnd, EM_SETSEL, cur_len, cur_len);
             SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)norm);
+
+            if (auto_follow) {
+                SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
+            } else {
+                DWORD new_s = (sel_start > (DWORD)trimmed_chars) ? (sel_start - (DWORD)trimmed_chars) : 0;
+                DWORD new_e = (sel_end > (DWORD)trimmed_chars) ? (sel_end - (DWORD)trimmed_chars) : 0;
+                int target_vis = (first_vis > trimmed_lines) ? (first_vis - trimmed_lines) : 0;
+                SendMessageW(lv->edit_hwnd, EM_SETSEL, new_s, new_e);
+                int cur_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+                if (cur_vis != target_vis) {
+                    SendMessageW(lv->edit_hwnd, EM_LINESCROLL, 0, (LPARAM)(target_vis - cur_vis));
+                }
+            }
         }
         lv->has_real_content = true;
-        SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
         SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(lv->edit_hwnd, NULL, FALSE);
 
@@ -143,6 +190,21 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     if (heap_wbuf) free(wbuf);
 }
 
+static bool verify_tail_unchanged(HANDLE hfile, LONGLONG fsize, const LogViewer *lv) {
+    if (fsize <= 0 || lv->tail_hash_len == 0) return false;
+    DWORD sample_len = (fsize >= (LONGLONG)LOG_TAIL_HASH_BYTES) ? LOG_TAIL_HASH_BYTES : (DWORD)fsize;
+    if (sample_len != lv->tail_hash_len) return false;
+
+    LARGE_INTEGER pos;
+    pos.QuadPart = fsize - (LONGLONG)sample_len;
+    if (!SetFilePointerEx(hfile, pos, NULL, FILE_BEGIN)) return false;
+
+    char sample[LOG_TAIL_HASH_BYTES];
+    DWORD rb = 0;
+    if (!ReadFile(hfile, sample, sample_len, &rb, NULL) || rb != sample_len) return false;
+    return fnv1a_64(sample, rb) == lv->tail_hash;
+}
+
 static void refresh_log_content(LogViewer *lv, bool initial_load) {
     if (!lv || !lv->edit_hwnd) return;
 
@@ -150,10 +212,13 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     if (!initial_load) {
         WIN32_FILE_ATTRIBUTE_DATA fad;
         if (!GetFileAttributesExW(lv->log_path, GetFileExInfoStandard, &fad)) {
-            if (lv->has_real_content && GetLastError() == ERROR_FILE_NOT_FOUND) {
+            DWORD err = GetLastError();
+            if (lv->has_real_content && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
                 lv->last_offset.QuadPart = 0;
                 lv->last_mtime.dwLowDateTime = 0;
                 lv->last_mtime.dwHighDateTime = 0;
+                lv->tail_hash = 0;
+                lv->tail_hash_len = 0;
                 reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                               L"(aria2.log not found yet; make sure aria2c is running)"));
             }
@@ -182,20 +247,30 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
             lv->last_offset.QuadPart = 0;
             lv->last_mtime.dwLowDateTime = 0;
             lv->last_mtime.dwHighDateTime = 0;
+            lv->tail_hash = 0;
+            lv->tail_hash_len = 0;
         }
         return;
     }
 
     BY_HANDLE_FILE_INFORMATION finfo;
-    FILETIME cur_mtime = {0, 0};
-    if (GetFileInformationByHandle(hfile, &finfo)) {
-        cur_mtime = finfo.ftLastWriteTime;
-    }
-
-    LARGE_INTEGER fsize;
-    if (!GetFileSizeEx(hfile, &fsize)) {
+    if (!GetFileInformationByHandle(hfile, &finfo)) {
         CloseHandle(hfile);
         return;
+    }
+
+    FILETIME cur_mtime = finfo.ftLastWriteTime;
+    LARGE_INTEGER fsize;
+    fsize.HighPart = (LONG)finfo.nFileSizeHigh;
+    fsize.LowPart = finfo.nFileSizeLow;
+
+    /* Guard against NTFS delayed mtime flush when file size & tail bytes did not change */
+    if (!initial_load && mtime_changed_same_size && fsize.QuadPart == lv->last_offset.QuadPart) {
+        if (fsize.QuadPart == 0 || verify_tail_unchanged(hfile, fsize.QuadPart, lv)) {
+            lv->last_mtime = cur_mtime;
+            CloseHandle(hfile);
+            return;
+        }
     }
 
     bool full_reload = initial_load || mtime_changed_same_size || (fsize.QuadPart < lv->last_offset.QuadPart);
@@ -222,6 +297,8 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     if (to_read == 0) {
         lv->last_offset = fsize;
         lv->last_mtime = cur_mtime;
+        lv->tail_hash = 0;
+        lv->tail_hash_len = 0;
         CloseHandle(hfile);
         if (full_reload) {
             reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
@@ -230,7 +307,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     }
 
     if (SetFilePointerEx(hfile, start_pos, NULL, FILE_BEGIN)) {
-        char stack_buf[4096];
+        char stack_buf[2048];
         bool heap_buf = ((size_t)to_read + 1 > sizeof(stack_buf));
         char *buf = heap_buf ? (char *)malloc((size_t)to_read + 1) : stack_buf;
         if (buf) {
@@ -241,18 +318,38 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 const char *text = buf;
                 size_t text_len = valid_bytes;
 
-                if (full_reload && start_pos.QuadPart > 0) {
-                    const char *nl = (const char *)memchr(text, '\n', text_len);
-                    if (nl) {
-                        text_len -= (size_t)(nl - text + 1);
-                        text = nl + 1;
+                if (full_reload) {
+                    if (start_pos.QuadPart == 0 && text_len >= 3 &&
+                        (unsigned char)text[0] == 0xEF &&
+                        (unsigned char)text[1] == 0xBB &&
+                        (unsigned char)text[2] == 0xBF) {
+                        text += 3;
+                        text_len -= 3;
+                    } else if (start_pos.QuadPart > 0) {
+                        const char *nl = (const char *)memchr(text, '\n', text_len);
+                        if (nl) {
+                            text_len -= (size_t)(nl - text + 1);
+                            text = nl + 1;
+                        } else {
+                            /* Align to next valid UTF-8 codepoint if tail slice has no newline */
+                            while (text_len > 0 && (((unsigned char)*text) & 0xC0) == 0x80) {
+                                text++;
+                                text_len--;
+                            }
+                        }
                     }
                 }
                 if (text_len > 0 || full_reload) {
                     convert_and_render_log(lv, text, text_len, !full_reload);
                 }
+
                 lv->last_offset.QuadPart = start_pos.QuadPart + (LONGLONG)valid_bytes;
                 lv->last_mtime = cur_mtime;
+                if (valid_bytes > 0) {
+                    DWORD tail_len = (valid_bytes >= LOG_TAIL_HASH_BYTES) ? LOG_TAIL_HASH_BYTES : (DWORD)valid_bytes;
+                    lv->tail_hash = fnv1a_64(buf + (valid_bytes - tail_len), tail_len);
+                    lv->tail_hash_len = tail_len;
+                }
             }
             if (heap_buf) free(buf);
         }
@@ -265,8 +362,9 @@ static int query_window_dpi(HWND hwnd) {
     typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
     HMODULE huser = GetModuleHandleW(L"user32.dll");
     if (huser) {
-        PFN_GetDpiForWindow pGetDpi = (PFN_GetDpiForWindow)GetProcAddress(huser, "GetDpiForWindow");
-        if (pGetDpi) {
+        PFN_GetDpiForWindow pGetDpi =
+            (PFN_GetDpiForWindow)(ULONG_PTR)GetProcAddress(huser, "GetDpiForWindow");
+        if (pGetDpi && hwnd) {
             UINT dpi = pGetDpi(hwnd);
             if (dpi > 0) return (int)dpi;
         }
@@ -310,11 +408,13 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             }
         }
 
+        RECT rc;
+        GetClientRect(hwnd, &rc);
         lv->edit_hwnd = CreateWindowExW(
             0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL |
             ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-            0, 0, 100, 100, hwnd, NULL, cs->hInstance, NULL);
+            0, 0, rc.right - rc.left, rc.bottom - rc.top, hwnd, NULL, cs->hInstance, NULL);
         if (!lv->edit_hwnd) {
             return -1;
         }
@@ -323,7 +423,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         if (lv->font) {
             SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)lv->font, TRUE);
         }
-        SendMessageW(lv->edit_hwnd, EM_SETLIMITTEXT, 256 * 1024, 0);
+        SendMessageW(lv->edit_hwnd, EM_SETLIMITTEXT, LOG_EDIT_LIMIT_BYTES, 0);
 
         lv->hwnd = hwnd;
         lv->line_num = 1;
@@ -382,7 +482,9 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         if (lv && LOWORD(wparam) == LOG_BTN_CLEAR_ID) {
             log_viewer_clear_file(lv, lv->log_path);
         } else if (lv && LOWORD(wparam) == LOG_BTN_OPEN_ID) {
-            url_scheme_open_path(lv->log_path);
+            if (GetFileAttributesW(lv->log_path) != INVALID_FILE_ATTRIBUTES) {
+                url_scheme_open_path(lv->log_path);
+            }
         }
         return 0;
 
@@ -403,6 +505,8 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             lv->last_offset.QuadPart = 0;
             lv->last_mtime.dwLowDateTime = 0;
             lv->last_mtime.dwHighDateTime = 0;
+            lv->tail_hash = 0;
+            lv->tail_hash_len = 0;
             lv->line_num = 1;
             lv->at_line_start = true;
             lv->has_real_content = false;
@@ -430,9 +534,11 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
             lv->last_offset.QuadPart = 0;
             lv->last_mtime.dwLowDateTime = 0;
             lv->last_mtime.dwHighDateTime = 0;
+            lv->tail_hash = 0;
+            lv->tail_hash_len = 0;
         }
         bool was_min = lv->was_minimized;
-        ShowWindow(lv->hwnd, SW_RESTORE);
+        ShowWindow(lv->hwnd, IsIconic(lv->hwnd) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(lv->hwnd);
         if (!was_min || path_changed) {
             refresh_log_content(lv, path_changed);
@@ -463,15 +569,22 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
     lv->last_offset.QuadPart = 0;
     lv->last_mtime.dwLowDateTime = 0;
     lv->last_mtime.dwHighDateTime = 0;
+    lv->tail_hash = 0;
+    lv->tail_hash_len = 0;
     lv->line_num = 1;
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->was_minimized = false;
+
+    int dpi = query_window_dpi(NULL);
+    int w = MulDiv(820, dpi, 96);
+    int h = MulDiv(480, dpi, 96);
+
     HWND hwnd = CreateWindowExW(
         0, LOG_VIEWER_CLASS,
         i18n_tr(L"Aria2 运行日志 (aria2.log)", L"Aria2 Log (aria2.log)"),
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 820, 480,
+        CW_USEDEFAULT, CW_USEDEFAULT, w, h,
         NULL, NULL, hinst, lv);
     if (hwnd) {
         ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -513,6 +626,8 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
     if (ok && lv && lv->edit_hwnd) {
         lv->last_offset.QuadPart = 0;
         lv->last_mtime = cleared_mtime;
+        lv->tail_hash = 0;
+        lv->tail_hash_len = 0;
         reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
     }
     return ok;

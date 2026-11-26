@@ -9,32 +9,25 @@
 #include <string.h>
 
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#define LOAD_LIBRARY_SEARCH_SYSTEM32        0x00000800
 #endif
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
 #endif
 
-#define TRACKER_HOST        L"cf.trackerslist.com"
-#define TRACKER_PATH        L"/all_aria2.txt"
-#define MAX_TRACKER_BYTES   (256 * 1024)
-#define MAX_CONF_BYTES      (512 * 1024)
+#define LOCAL_WINHTTP_OPT_SECURE_PROTOCOLS  84
+#define LOCAL_WINHTTP_PROTO_TLS1_2          0x00000800UL
+#define LOCAL_WINHTTP_PROTO_TLS1_3          0x00002000UL
 
-static volatile LONG g_updating = 0;
-static volatile LONG g_abort = 0;
-static HANDLE        g_worker_thread = NULL; /* UI-thread owned */
-
-typedef struct TrackerJob {
-    HWND    notify_hwnd;
-    int     rpc_port;
-    bool    aria2_running;
-    char    rpc_secret[256];
-    WCHAR   conf_path[MAX_PATH];
-} TrackerJob;
+#define TRACKER_HOST                        L"cf.trackerslist.com"
+#define TRACKER_PATH                        L"/all_aria2.txt"
+#define MAX_TRACKER_BYTES                   (256 * 1024)
+#define MAX_CONF_BYTES                      (512 * 1024)
 
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpSetTimeouts)(HINTERNET, int, int, int, int);
+typedef BOOL      (WINAPI *PFN_WinHttpSetOption)(HINTERNET, DWORD, LPVOID, DWORD);
 typedef HINTERNET (WINAPI *PFN_WinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
 typedef HINTERNET (WINAPI *PFN_WinHttpOpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpSendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
@@ -44,6 +37,21 @@ typedef BOOL      (WINAPI *PFN_WinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 
+static volatile LONG          g_updating = 0;
+static volatile LONG          g_abort = 0;
+static HANDLE                 g_worker_thread = NULL; /* UI-thread owned */
+static SRWLOCK                g_cancel_lock = SRWLOCK_INIT;
+static HINTERNET              g_active_req = NULL;
+static PFN_WinHttpCloseHandle g_active_close = NULL;
+
+typedef struct TrackerJob {
+    HWND    notify_hwnd;
+    int     rpc_port;
+    bool    can_rpc;
+    char    rpc_secret[256];
+    WCHAR   conf_path[MAX_PATH];
+} TrackerJob;
+
 static bool is_aborted(void) {
     return InterlockedCompareExchange(&g_abort, 0, 0) != 0;
 }
@@ -52,11 +60,29 @@ bool tracker_updater_is_busy(void) {
     return InterlockedCompareExchange(&g_updating, 0, 0) != 0;
 }
 
+void tracker_updater_reap_thread(void) {
+    if (g_worker_thread && !tracker_updater_is_busy() &&
+        WaitForSingleObject(g_worker_thread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_worker_thread);
+        g_worker_thread = NULL;
+    }
+}
+
 void tracker_updater_cancel(void) {
     InterlockedExchange(&g_abort, 1);
 
+    AcquireSRWLockExclusive(&g_cancel_lock);
+    HINTERNET req = g_active_req;
+    PFN_WinHttpCloseHandle close_fn = g_active_close;
+    g_active_req = NULL;
+    g_active_close = NULL;
+    if (req && close_fn) {
+        close_fn(req);
+    }
+    ReleaseSRWLockExclusive(&g_cancel_lock);
+
     if (g_worker_thread) {
-        WaitForSingleObject(g_worker_thread, 1000);
+        WaitForSingleObject(g_worker_thread, 2000);
         CloseHandle(g_worker_thread);
         g_worker_thread = NULL;
     }
@@ -67,6 +93,18 @@ static bool read_file_exact(HANDLE hfile, char *buf, DWORD to_read) {
     while (total < to_read) {
         DWORD chunk = 0;
         if (!ReadFile(hfile, buf + total, to_read - total, &chunk, NULL) || chunk == 0) {
+            return false;
+        }
+        total += chunk;
+    }
+    return true;
+}
+
+static bool write_file_exact(HANDLE hfile, const char *buf, DWORD to_write) {
+    DWORD total = 0;
+    while (total < to_write) {
+        DWORD chunk = 0;
+        if (!WriteFile(hfile, buf + total, to_write - total, &chunk, NULL) || chunk == 0) {
             return false;
         }
         total += chunk;
@@ -86,16 +124,17 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     }
     if (!hmod) return false;
 
-    PFN_WinHttpOpen               pOpen     = (PFN_WinHttpOpen)GetProcAddress(hmod, "WinHttpOpen");
-    PFN_WinHttpSetTimeouts        pTimeouts = (PFN_WinHttpSetTimeouts)GetProcAddress(hmod, "WinHttpSetTimeouts");
-    PFN_WinHttpConnect            pConnect  = (PFN_WinHttpConnect)GetProcAddress(hmod, "WinHttpConnect");
-    PFN_WinHttpOpenRequest        pOpenReq  = (PFN_WinHttpOpenRequest)GetProcAddress(hmod, "WinHttpOpenRequest");
-    PFN_WinHttpSendRequest        pSendReq  = (PFN_WinHttpSendRequest)GetProcAddress(hmod, "WinHttpSendRequest");
-    PFN_WinHttpReceiveResponse    pRecvResp = (PFN_WinHttpReceiveResponse)GetProcAddress(hmod, "WinHttpReceiveResponse");
-    PFN_WinHttpQueryHeaders       pQueryHdr = (PFN_WinHttpQueryHeaders)GetProcAddress(hmod, "WinHttpQueryHeaders");
-    PFN_WinHttpQueryDataAvailable pQueryAv  = (PFN_WinHttpQueryDataAvailable)GetProcAddress(hmod, "WinHttpQueryDataAvailable");
-    PFN_WinHttpReadData           pReadData = (PFN_WinHttpReadData)GetProcAddress(hmod, "WinHttpReadData");
-    PFN_WinHttpCloseHandle        pClose    = (PFN_WinHttpCloseHandle)GetProcAddress(hmod, "WinHttpCloseHandle");
+    PFN_WinHttpOpen               pOpen     = (PFN_WinHttpOpen)(ULONG_PTR)GetProcAddress(hmod, "WinHttpOpen");
+    PFN_WinHttpSetTimeouts        pTimeouts = (PFN_WinHttpSetTimeouts)(ULONG_PTR)GetProcAddress(hmod, "WinHttpSetTimeouts");
+    PFN_WinHttpSetOption          pSetOpt   = (PFN_WinHttpSetOption)(ULONG_PTR)GetProcAddress(hmod, "WinHttpSetOption");
+    PFN_WinHttpConnect            pConnect  = (PFN_WinHttpConnect)(ULONG_PTR)GetProcAddress(hmod, "WinHttpConnect");
+    PFN_WinHttpOpenRequest        pOpenReq  = (PFN_WinHttpOpenRequest)(ULONG_PTR)GetProcAddress(hmod, "WinHttpOpenRequest");
+    PFN_WinHttpSendRequest        pSendReq  = (PFN_WinHttpSendRequest)(ULONG_PTR)GetProcAddress(hmod, "WinHttpSendRequest");
+    PFN_WinHttpReceiveResponse    pRecvResp = (PFN_WinHttpReceiveResponse)(ULONG_PTR)GetProcAddress(hmod, "WinHttpReceiveResponse");
+    PFN_WinHttpQueryHeaders       pQueryHdr = (PFN_WinHttpQueryHeaders)(ULONG_PTR)GetProcAddress(hmod, "WinHttpQueryHeaders");
+    PFN_WinHttpQueryDataAvailable pQueryAv  = (PFN_WinHttpQueryDataAvailable)(ULONG_PTR)GetProcAddress(hmod, "WinHttpQueryDataAvailable");
+    PFN_WinHttpReadData           pReadData = (PFN_WinHttpReadData)(ULONG_PTR)GetProcAddress(hmod, "WinHttpReadData");
+    PFN_WinHttpCloseHandle        pClose    = (PFN_WinHttpCloseHandle)(ULONG_PTR)GetProcAddress(hmod, "WinHttpCloseHandle");
 
     if (!pOpen || !pTimeouts || !pConnect || !pOpenReq || !pSendReq ||
         !pRecvResp || !pQueryHdr || !pQueryAv || !pReadData || !pClose) {
@@ -103,7 +142,6 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         return false;
     }
 
-    /* Prefer automatic system/VPN proxy on Win8.1+, fallback to default proxy on Win7 */
     HINTERNET hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
                                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                WINHTTP_NO_PROXY_NAME,
@@ -120,6 +158,15 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     }
 
     pTimeouts(hsession, 5000, 8000, 8000, 10000);
+
+    /* Explicitly enable TLS 1.2/1.3 so Windows 7 can negotiate HTTPS reliably */
+    if (pSetOpt) {
+        DWORD protos = LOCAL_WINHTTP_PROTO_TLS1_2 | LOCAL_WINHTTP_PROTO_TLS1_3;
+        if (!pSetOpt(hsession, LOCAL_WINHTTP_OPT_SECURE_PROTOCOLS, &protos, sizeof(protos))) {
+            protos = LOCAL_WINHTTP_PROTO_TLS1_2;
+            pSetOpt(hsession, LOCAL_WINHTTP_OPT_SECURE_PROTOCOLS, &protos, sizeof(protos));
+        }
+    }
 
     HINTERNET hconnect = pConnect(hsession, TRACKER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hconnect) {
@@ -139,8 +186,16 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         return false;
     }
 
+    AcquireSRWLockExclusive(&g_cancel_lock);
+    bool already_aborted = is_aborted();
+    if (!already_aborted) {
+        g_active_req = hreq;
+        g_active_close = pClose;
+    }
+    ReleaseSRWLockExclusive(&g_cancel_lock);
+
     bool ok = false;
-    if (!is_aborted() &&
+    if (!already_aborted &&
         pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         pRecvResp(hreq, NULL)) {
@@ -204,7 +259,15 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
-    pClose(hreq);
+    AcquireSRWLockExclusive(&g_cancel_lock);
+    HINTERNET req_to_close = already_aborted ? hreq : g_active_req;
+    g_active_req = NULL;
+    g_active_close = NULL;
+    ReleaseSRWLockExclusive(&g_cancel_lock);
+
+    if (req_to_close) {
+        pClose(req_to_close);
+    }
     pClose(hconnect);
     pClose(hsession);
     FreeLibrary(hmod);
@@ -242,7 +305,6 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
         }
         CloseHandle(hfile);
     } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
-        /* Refuse to overwrite an existing unreadable/locked aria2.conf */
         return false;
     }
 
@@ -273,9 +335,7 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
         free(new_conf);
         return false;
     }
-    DWORD written = 0;
-    bool wrote = (WriteFile(htmp, new_conf, (DWORD)new_len, &written, NULL) != 0) &&
-                 (written == (DWORD)new_len);
+    bool wrote = write_file_exact(htmp, new_conf, (DWORD)new_len);
     if (wrote) {
         FlushFileBuffers(htmp);
     }
@@ -287,7 +347,20 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
         return false;
     }
 
-    if (!MoveFileExW(tmp_path, conf_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    bool moved = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(tmp_path, conf_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        if (is_aborted()) break;
+        Sleep(50);
+    }
+    if (!moved) {
         DeleteFileW(tmp_path);
         return false;
     }
@@ -306,7 +379,7 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
         if (clean) {
             tracker_count = aria2_sanitize_trackers(raw, raw_len, clean, raw_len + 1);
             if (tracker_count > 0 && write_updated_conf_atomic(job->conf_path, clean) && !is_aborted()) {
-                bool rpc_ok = job->aria2_running &&
+                bool rpc_ok = job->can_rpc &&
                               aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
                 status = rpc_ok ? TRACKER_UPDATE_APPLIED : TRACKER_UPDATE_CONF_ONLY;
             }
@@ -339,7 +412,7 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
 
     job->notify_hwnd = notify_hwnd;
     job->rpc_port = proc->rpc_port;
-    job->aria2_running = aria2_proc_is_running(proc);
+    job->can_rpc = aria2_proc_is_running(proc) && proc->rpc_enabled && !proc->rpc_secure;
     strncpy(job->rpc_secret, proc->rpc_secret, sizeof(job->rpc_secret) - 1);
     wcsncpy(job->conf_path, proc->conf_path, MAX_PATH - 1);
     job->conf_path[MAX_PATH - 1] = L'\0';

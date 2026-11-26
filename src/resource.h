@@ -25,5 +25,6 @@
 /* Timer IDs */
 #define IDT_RESTART_BACKOFF     1
 #define IDT_IDLE_MEM_TRIM       2
+#define IDT_TRAY_RETRY          3
 
 #endif /* ARIA2_RESOURCE_H */
