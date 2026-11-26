@@ -26,9 +26,11 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
+            VALUE "CompanyName", "Yaxshi"
             VALUE "FileDescription", "Aria2 管理器"
             VALUE "FileVersion", APP_VERSION_STR_4
             VALUE "InternalName", "Aria2Manager"
+            VALUE "LegalCopyright", "snhun@qq.com"
             VALUE "OriginalFilename", "Aria2Manager.exe"
             VALUE "ProductName", "Aria2 管理器"
             VALUE "ProductVersion", APP_VERSION_STR_4
