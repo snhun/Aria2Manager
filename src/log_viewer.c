@@ -1,4 +1,5 @@
 #include "log_viewer.h"
+#include "i18n.h"
 #include "resource.h"
 #include "url_scheme.h"
 
@@ -60,7 +61,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
         if (!append) {
-            reset_placeholder(lv, L"（aria2.log 当前为空）");
+            reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
         }
         return;
     }
@@ -153,7 +154,8 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 lv->last_offset.QuadPart = 0;
                 lv->last_mtime.dwLowDateTime = 0;
                 lv->last_mtime.dwHighDateTime = 0;
-                reset_placeholder(lv, L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）");
+                reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
+                                              L"(aria2.log not found yet; make sure aria2c is running)"));
             }
             return;
         }
@@ -175,7 +177,8 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile == INVALID_HANDLE_VALUE) {
         if (initial_load) {
-            reset_placeholder(lv, L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）");
+            reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
+                                          L"(aria2.log not found yet; make sure aria2c is running)"));
             lv->last_offset.QuadPart = 0;
             lv->last_mtime.dwLowDateTime = 0;
             lv->last_mtime.dwHighDateTime = 0;
@@ -221,7 +224,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         lv->last_mtime = cur_mtime;
         CloseHandle(hfile);
         if (full_reload) {
-            reset_placeholder(lv, L"（aria2.log 当前为空）");
+            reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
         }
         return;
     }
@@ -298,8 +301,10 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 
         HMENU menubar = CreateMenu();
         if (menubar) {
-            AppendMenuW(menubar, MF_STRING, LOG_BTN_CLEAR_ID, L"清空日志");
-            AppendMenuW(menubar, MF_STRING, LOG_BTN_OPEN_ID, L"用外部编辑器打开");
+            AppendMenuW(menubar, MF_STRING, LOG_BTN_CLEAR_ID,
+                        i18n_tr(L"清空日志", L"Clear Log"));
+            AppendMenuW(menubar, MF_STRING, LOG_BTN_OPEN_ID,
+                        i18n_tr(L"用外部编辑器打开", L"Open in External Editor"));
             if (!SetMenu(hwnd, menubar)) {
                 DestroyMenu(menubar);
             }
@@ -463,7 +468,8 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
     lv->has_real_content = false;
     lv->was_minimized = false;
     HWND hwnd = CreateWindowExW(
-        0, LOG_VIEWER_CLASS, L"Aria2 运行日志 (aria2.log)",
+        0, LOG_VIEWER_CLASS,
+        i18n_tr(L"Aria2 运行日志 (aria2.log)", L"Aria2 Log (aria2.log)"),
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 820, 480,
         NULL, NULL, hinst, lv);
@@ -507,7 +513,7 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
     if (ok && lv && lv->edit_hwnd) {
         lv->last_offset.QuadPart = 0;
         lv->last_mtime = cleared_mtime;
-        reset_placeholder(lv, L"（日志已清空）");
+        reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
     }
     return ok;
 }

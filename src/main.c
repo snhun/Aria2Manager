@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "aria2_proc.h"
+#include "i18n.h"
 #include "log_viewer.h"
 #include "resource.h"
 #include "tracker_updater.h"
@@ -140,16 +141,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             WCHAR msg_buf[160];
             if (wparam == TRACKER_UPDATE_APPLIED) {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
-                           L"已写入 %zu 条 BT Tracker 到 aria2.conf 并热生效。", count);
+                           i18n_tr(L"已写入 %zu 条 BT Tracker 到 aria2.conf 并热生效。",
+                                   L"Updated %zu BT trackers in aria2.conf and applied live."),
+                           count);
             } else {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
-                           L"已写入 %zu 条 BT Tracker 到 aria2.conf（重启 Aria2 后生效）。", count);
+                           i18n_tr(L"已写入 %zu 条 BT Tracker 到 aria2.conf（重启 Aria2 后生效）。",
+                                   L"Updated %zu BT trackers in aria2.conf (restart Aria2 to apply)."),
+                           count);
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
-            tray_show_balloon(&g_app.tray, L"BT Tracker 更新成功", msg_buf, false);
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"BT Tracker 更新成功", L"BT Trackers Updated"),
+                              msg_buf, false);
         } else {
-            tray_show_balloon(&g_app.tray, L"BT Tracker 更新失败",
-                              L"请检查网络连接或确认同目录 aria2.conf 具有写入权限。", true);
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"BT Tracker 更新失败", L"BT Tracker Update Failed"),
+                              i18n_tr(L"请检查网络连接或确认同目录 aria2.conf 具有写入权限。",
+                                      L"Check your network connection or write permission for aria2.conf."),
+                              true);
         }
         schedule_idle_mem_trim(hwnd);
         return 0;
@@ -184,16 +194,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             if (GetFileAttributesW(g_app.proc.conf_path) != INVALID_FILE_ATTRIBUTES) {
                 url_scheme_open_path(g_app.proc.conf_path);
             } else {
-                tray_show_balloon(&g_app.tray, L"未找到配置文件",
-                                  L"同目录下不存在 aria2.conf，请先创建或复制配置模板。", true);
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"未找到配置文件", L"Config File Not Found"),
+                                  i18n_tr(L"同目录下不存在 aria2.conf，请先创建或复制配置模板。",
+                                          L"aria2.conf was not found in the app folder. Create or copy one first."),
+                                  true);
             }
             break;
 
         case IDM_UPDATE_TRACKERS:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
             if (tracker_updater_start_async(hwnd, &g_app.proc)) {
-                tray_show_balloon(&g_app.tray, L"BT Tracker 更新",
-                                  L"正在后台获取最新 Tracker 列表...", false);
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"BT Tracker 更新", L"Updating BT Trackers"),
+                                  i18n_tr(L"正在后台获取最新 Tracker 列表...",
+                                          L"Fetching the latest tracker list in the background..."),
+                                  false);
             }
             break;
 
@@ -211,7 +227,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_CLEAR_LOG:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
             if (log_viewer_clear_file(&g_app.log_viewer, g_app.proc.log_path)) {
-                tray_show_balloon(&g_app.tray, L"日志已清空", L"aria2.log 已成功清空。", false);
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"日志已清空", L"Log Cleared"),
+                                  i18n_tr(L"aria2.log 已成功清空。", L"aria2.log has been cleared."),
+                                  false);
             }
             break;
 
@@ -240,7 +259,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     case WM_QUERYENDSESSION:
         if (aria2_proc_is_running(&g_app.proc)) {
-            ShutdownBlockReasonCreate(hwnd, L"正在保存 Aria2 下载会话...");
+            ShutdownBlockReasonCreate(hwnd, i18n_tr(L"正在保存 Aria2 下载会话...",
+                                                    L"Saving Aria2 download session..."));
         }
         return TRUE;
 
@@ -334,7 +354,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 1;
     }
 
-    HWND hwnd = CreateWindowExW(0, kWindowClass, L"Aria2 管理器", 0,
+    HWND hwnd = CreateWindowExW(0, kWindowClass,
+                                i18n_tr(L"Aria2 管理器", L"Aria2 Manager"), 0,
                                 0, 0, 0, 0, NULL, NULL, hinst, NULL);
     if (!hwnd) {
         if (mutex) {

@@ -1,4 +1,5 @@
 #include "tray.h"
+#include "i18n.h"
 #include "resource.h"
 #include "url_scheme.h"
 
@@ -25,7 +26,8 @@ static void fill_nid(const TrayState *tray, bool running, NOTIFYICONDATAW *nid) 
     nid->uCallbackMessage = WM_APP_TRAYICON;
     nid->hIcon = select_tray_icon(tray, running);
     wcsncpy(nid->szTip,
-            running ? L"Aria2 管理器 - 运行中" : L"Aria2 管理器 - 已停止",
+            running ? i18n_tr(L"Aria2 管理器 - 运行中", L"Aria2 Manager - Running")
+                    : i18n_tr(L"Aria2 管理器 - 已停止", L"Aria2 Manager - Stopped"),
             (sizeof(nid->szTip) / sizeof(WCHAR)) - 1);
 }
 
@@ -78,7 +80,8 @@ void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bo
     nid.uID = 1;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = is_error ? NIIF_ERROR : NIIF_INFO;
-    wcsncpy(nid.szInfoTitle, title ? title : L"Aria2 管理器",
+    wcsncpy(nid.szInfoTitle,
+            title ? title : i18n_tr(L"Aria2 管理器", L"Aria2 Manager"),
             (sizeof(nid.szInfoTitle) / sizeof(WCHAR)) - 1);
     wcsncpy(nid.szInfo, msg ? msg : L"",
             (sizeof(nid.szInfo) / sizeof(WCHAR)) - 1);
@@ -97,31 +100,44 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     bool autostart = autostart_is_enabled();
     bool exe_exists = (GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
 
-    const WCHAR *status_text = running ? L"状态：Aria2 运行中"
-                                       : (exe_exists ? L"状态：Aria2 已停止" : L"状态：未找到同目录 aria2c.exe");
+    const WCHAR *status_text = running
+        ? i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running")
+        : (exe_exists
+            ? i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped")
+            : i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found"));
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, status_text);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_DOWNLOAD_DIR, L"打开下载目录");
-    AppendMenuW(menu, MF_STRING, IDM_EDIT_CONFIG, L"编辑配置 (aria2.conf)");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_DOWNLOAD_DIR,
+                i18n_tr(L"打开下载目录", L"Open Download Folder"));
+    AppendMenuW(menu, MF_STRING, IDM_EDIT_CONFIG,
+                i18n_tr(L"编辑配置 (aria2.conf)", L"Edit Config (aria2.conf)"));
     AppendMenuW(menu, MF_STRING | (tracker_busy ? (MF_DISABLED | MF_GRAYED) : 0),
                 IDM_UPDATE_TRACKERS,
-                tracker_busy ? L"正在更新 BT Tracker..." : L"更新 BT Tracker");
-    AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2, L"重启 Aria2");
+                tracker_busy
+                    ? i18n_tr(L"正在更新 BT Tracker...", L"Updating BT Trackers...")
+                    : i18n_tr(L"更新 BT Tracker", L"Update BT Trackers"));
+    AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2,
+                i18n_tr(L"重启 Aria2", L"Restart Aria2"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_TOGGLE_LOG_VIEWER,
-                log_open ? L"关闭日志窗口" : L"查看运行日志 (aria2.log)");
-    AppendMenuW(menu, MF_STRING, IDM_CLEAR_LOG, L"清空日志 (aria2.log)");
+                log_open
+                    ? i18n_tr(L"关闭日志窗口", L"Close Log Window")
+                    : i18n_tr(L"查看运行日志 (aria2.log)", L"View Log (aria2.log)"));
+    AppendMenuW(menu, MF_STRING, IDM_CLEAR_LOG,
+                i18n_tr(L"清空日志 (aria2.log)", L"Clear Log (aria2.log)"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),
-                IDM_TOGGLE_AUTOSTART, L"开机自启动");
+                IDM_TOGGLE_AUTOSTART,
+                i18n_tr(L"开机自启动", L"Start with Windows"));
     AppendMenuW(menu, MF_STRING | (registered ? MF_CHECKED : MF_UNCHECKED),
-                IDM_REGISTER_SCHEME, L"注册 aria2:// 协议");
+                IDM_REGISTER_SCHEME,
+                i18n_tr(L"注册 aria2:// 协议", L"Register aria2:// Protocol"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, i18n_tr(L"退出", L"Exit"));
 
     POINT pt;
     GetCursorPos(&pt);
