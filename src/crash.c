@@ -119,6 +119,11 @@ static void write_minidump(const WCHAR *path, EXCEPTION_POINTERS *ep) {
         return;
     }
 
+    /* The folder is created here, not at start-up: a portable program should not
+       leave an empty directory behind on every run. The parent (the app folder)
+       always exists, so a single call is enough. */
+    CreateDirectoryW(s_dir, NULL);
+
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, NULL);
     if (file != INVALID_HANDLE_VALUE) {
@@ -171,9 +176,6 @@ void crash_handler_install(const WCHAR *app_dir) {
 
     /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%. */
     if (!set_dir_from(app_dir, L"\\crashdumps")) return;
-
-    /* The parent (the app folder) exists; one call is enough for the child. */
-    CreateDirectoryW(s_dir, NULL);
 
     WIN32_FIND_DATAW fd;
     WCHAR pattern[MAX_PATH];
