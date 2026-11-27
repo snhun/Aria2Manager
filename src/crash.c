@@ -10,6 +10,9 @@
 #define CRASH_DUMPS_TO_KEEP 3
 #define CRASH_NAME_PREFIX   L"crash-"
 
+/* "crash-YYYYMMDD-HHMMSS.dmp" */
+#define CRASH_NAME_CHARS    25
+
 /* MiniDumpNormal | MiniDumpWithThreadInfo: small, but keeps every thread's stack. */
 #define CRASH_DUMP_TYPE     0x00001000
 
@@ -24,8 +27,8 @@ static bool   s_have_previous_dump = false;
 static volatile LONG s_in_filter = 0;
 
 /* ------------------------------------------------------------------------- */
-/* Path helpers - deliberately free of CRT formatting: this runs on a crashing */
-/* process, where the heap or the CRT may already be unusable.                */
+/* Path helpers - no CRT formatting on the crash path: the heap or the CRT may */
+/* already be unusable when the filter runs.                                  */
 /* ------------------------------------------------------------------------- */
 
 static WCHAR *append_wide(WCHAR *p, const WCHAR *s) {
@@ -41,7 +44,14 @@ static WCHAR *append_digits(WCHAR *p, unsigned value, int width) {
     return p + width;
 }
 
+/* `cap` is checked up front, so the writes below can never run past the buffer. */
 static void build_dump_path(WCHAR *out, size_t cap) {
+    size_t dir_len = wcslen(s_dir);
+    if (dir_len + 1 + CRASH_NAME_CHARS + 1 > cap) {
+        if (cap != 0) out[0] = L'\0';
+        return;
+    }
+
     SYSTEMTIME st;
     GetLocalTime(&st);
 
@@ -57,26 +67,6 @@ static void build_dump_path(WCHAR *out, size_t cap) {
     p = append_digits(p, st.wSecond, 2);
     p = append_wide(p, L".dmp");
     *p = L'\0';
-
-    if ((size_t)(p - out) >= cap) {
-        out[cap - 1] = L'\0';
-    }
-}
-
-static void make_dir(const WCHAR *path) {
-    WCHAR tmp[MAX_PATH];
-    size_t len = wcslen(path);
-    if (len == 0 || len >= MAX_PATH) return;
-    memcpy(tmp, path, (len + 1) * sizeof(WCHAR));
-
-    for (WCHAR *p = tmp + 3; *p; ++p) {
-        if (*p == L'\\') {
-            *p = L'\0';
-            CreateDirectoryW(tmp, NULL);
-            *p = L'\\';
-        }
-    }
-    CreateDirectoryW(tmp, NULL);
 }
 
 /* Keep the dump folder bounded: delete the oldest files (names sort by time). */
@@ -154,10 +144,12 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
         return EXCEPTION_EXECUTE_HANDLER;
     }
 
-    WCHAR path[MAX_PATH] = {0};
+    WCHAR path[MAX_PATH];
     build_dump_path(path, MAX_PATH);
-    write_minidump(path, ep);
-    prune_dumps();
+    if (path[0] != L'\0') {
+        write_minidump(path, ep);
+    }
+    /* Deliberately no directory scan here: the folder is pruned at start-up. */
 
     InterlockedExchange(&s_in_filter, 0);
     return EXCEPTION_EXECUTE_HANDLER;
@@ -167,27 +159,31 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
 /* Public API                                                                 */
 /* ------------------------------------------------------------------------- */
 
+static bool set_dir_from(const WCHAR *base, const WCHAR *suffix) {
+    int n = _snwprintf(s_dir, MAX_PATH, L"%ls%ls", base, suffix);
+    if (n < 0 || (size_t)n + 1 + CRASH_NAME_CHARS + 1 > MAX_PATH) {
+        s_dir[0] = L'\0';
+        return false;
+    }
+    s_dir[MAX_PATH - 1] = L'\0';
+    return true;
+}
+
 void crash_handler_install(const WCHAR *fallback_dir) {
     s_dir[0] = L'\0';
 
     WCHAR base[MAX_PATH];
     DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (len > 0 && len < MAX_PATH) {
-        if ((size_t)_snwprintf(s_dir, MAX_PATH, L"%ls\\Aria2Manager", base) >= MAX_PATH) {
-            s_dir[0] = L'\0';
-        }
+        set_dir_from(base, L"\\Aria2Manager");
     }
-    if (s_dir[0] == L'\0') {
-        if (fallback_dir && *fallback_dir) {
-            if ((size_t)_snwprintf(s_dir, MAX_PATH, L"%ls\\crashdumps", fallback_dir) >= MAX_PATH) {
-                s_dir[0] = L'\0';
-            }
-        }
+    if (s_dir[0] == L'\0' && fallback_dir && *fallback_dir) {
+        set_dir_from(fallback_dir, L"\\crashdumps");
     }
-    s_dir[MAX_PATH - 1] = L'\0';
     if (s_dir[0] == L'\0') return;
 
-    make_dir(s_dir);
+    /* The parent (LOCALAPPDATA / the app folder) always exists; one call is enough. */
+    CreateDirectoryW(s_dir, NULL);
 
     WIN32_FIND_DATAW fd;
     WCHAR pattern[MAX_PATH];

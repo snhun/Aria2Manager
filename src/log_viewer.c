@@ -430,6 +430,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 lv->last_mtime.dwHighDateTime = 0;
                 lv->tail_hash = 0;
                 lv->tail_hash_len = 0;
+                lv->have_creation = false;
                 lv->file_bytes = 0;
                 reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                               L"(aria2.log not found yet; make sure aria2c is running)"));
@@ -463,6 +464,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
             lv->last_mtime.dwHighDateTime = 0;
             lv->tail_hash = 0;
             lv->tail_hash_len = 0;
+            lv->have_creation = false;
             lv->file_bytes = 0;
         }
         return;
@@ -480,6 +482,15 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     fsize.LowPart = finfo.nFileSizeLow;
     lv->file_bytes = (uint64_t)fsize.QuadPart;
 
+    /* A rotated log is a different file with the same name: without this check a
+       replacement that is already larger than the old offset would be appended
+       mid-line and render a garbage fragment. */
+    bool recreated = lv->have_creation &&
+                     (finfo.ftCreationTime.dwLowDateTime != lv->last_creation.dwLowDateTime ||
+                      finfo.ftCreationTime.dwHighDateTime != lv->last_creation.dwHighDateTime);
+    lv->last_creation = finfo.ftCreationTime;
+    lv->have_creation = true;
+
     /* Guard against NTFS delayed mtime flush when file size & tail bytes did not change */
     if (!initial_load && mtime_changed_same_size && fsize.QuadPart == lv->last_offset.QuadPart) {
         if (fsize.QuadPart == 0 || verify_tail_unchanged(hfile, fsize.QuadPart, lv)) {
@@ -489,7 +500,8 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         }
     }
 
-    bool full_reload = initial_load || mtime_changed_same_size || (fsize.QuadPart < lv->last_offset.QuadPart);
+    bool full_reload = initial_load || mtime_changed_same_size || recreated ||
+                       (fsize.QuadPart < lv->last_offset.QuadPart);
     LARGE_INTEGER start_pos;
     if (full_reload) {
         start_pos.QuadPart = (fsize.QuadPart > LOG_TAIL_MAX_BYTES)
@@ -892,8 +904,9 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             lv->last_mtime.dwHighDateTime = 0;
             lv->tail_hash = 0;
             lv->tail_hash_len = 0;
+            lv->have_creation = false;
             lv->file_bytes = 0;
-                    lv->line_num = 1;
+            lv->line_num = 1;
             lv->at_line_start = true;
             lv->has_real_content = false;
             lv->was_minimized = false;
@@ -962,6 +975,7 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
     lv->last_mtime.dwHighDateTime = 0;
     lv->tail_hash = 0;
     lv->tail_hash_len = 0;
+    lv->have_creation = false;
     lv->line_num = 1;
     lv->at_line_start = true;
     lv->has_real_content = false;

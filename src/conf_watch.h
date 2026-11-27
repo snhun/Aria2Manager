@@ -7,11 +7,11 @@
 
 /*
  * Watches the folder that holds aria2.conf and posts WM_APP_CONF_CHANGED to
- * `notify_hwnd` whenever a file in it is written, renamed or resized. The message
- * handler re-reads only the cached conf metadata, so bursts from editors that
- * write-then-rename are cheap.
+ * `notify_hwnd` when `conf_path` itself is created, removed, resized or rewritten.
+ * Other files in the folder (aria2.log, aria2.session) are filtered out in the
+ * watcher thread, so the UI thread is woken only for real configuration changes.
  */
-bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir);
+bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path);
 void conf_watch_stop(void);
 
 #endif /* ARIA2_CONF_WATCH_H */

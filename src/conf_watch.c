@@ -1,14 +1,51 @@
 #include "conf_watch.h"
 #include "resource.h"
 
+#include <string.h>
+
 static HWND    s_notify_hwnd = NULL;
 static HANDLE  s_change = NULL;   /* FindFirstChangeNotification handle */
 static HANDLE  s_abort = NULL;    /* manual-reset event, set on stop */
 static HANDLE  s_thread = NULL;
 
+/* Last seen aria2.conf metadata, owned by the watcher thread. */
+static WCHAR    s_conf_path[MAX_PATH];
+static bool     s_conf_existed = false;
+static FILETIME s_conf_write;
+static DWORD    s_conf_size_lo = 0;
+static DWORD    s_conf_size_hi = 0;
+
 /*
- * One blocking wait per change event: no polling, no timer. The thread only
- * forwards a wake-up; all conf parsing stays on the UI thread.
+ * The folder watch fires for *any* file in the app folder - including aria2.log,
+ * which aria2 rewrites while downloading. Reporting all of them would flood the
+ * message queue (PostMessage stops at 10 000 pending messages and would then drop
+ * unrelated messages too), so a wake-up is only forwarded when aria2.conf itself
+ * actually changed.
+ */
+static bool conf_metadata_changed(void) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(s_conf_path, GetFileExInfoStandard, &fad)) {
+        bool was_present = s_conf_existed;
+        s_conf_existed = false;
+        return was_present; /* report the disappearance exactly once */
+    }
+
+    bool changed = !s_conf_existed ||
+                   fad.ftLastWriteTime.dwLowDateTime != s_conf_write.dwLowDateTime ||
+                   fad.ftLastWriteTime.dwHighDateTime != s_conf_write.dwHighDateTime ||
+                   fad.nFileSizeLow != s_conf_size_lo ||
+                   fad.nFileSizeHigh != s_conf_size_hi;
+
+    s_conf_existed = true;
+    s_conf_write = fad.ftLastWriteTime;
+    s_conf_size_lo = fad.nFileSizeLow;
+    s_conf_size_hi = fad.nFileSizeHigh;
+    return changed;
+}
+
+/*
+ * One blocking wait per change event: no polling, no timer. Everything that is
+ * expensive (parsing aria2.conf) still happens on the UI thread.
  */
 static DWORD WINAPI watch_proc(LPVOID param) {
     (void)param;
@@ -21,7 +58,7 @@ static DWORD WINAPI watch_proc(LPVOID param) {
         if (wait != WAIT_OBJECT_0) {
             break; /* abort signalled (or the handle was closed) */
         }
-        if (s_notify_hwnd && IsWindow(s_notify_hwnd)) {
+        if (conf_metadata_changed() && s_notify_hwnd && IsWindow(s_notify_hwnd)) {
             PostMessageW(s_notify_hwnd, WM_APP_CONF_CHANGED, 0, 0);
         }
         if (!FindNextChangeNotification(s_change)) {
@@ -31,9 +68,13 @@ static DWORD WINAPI watch_proc(LPVOID param) {
     return 0;
 }
 
-bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir) {
+bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path) {
     if (s_thread) return true;
-    if (!notify_hwnd || !dir || !*dir) return false;
+    if (!notify_hwnd || !dir || !*dir || !conf_path || !*conf_path) return false;
+    if (wcslen(conf_path) >= MAX_PATH) return false;
+
+    memcpy(s_conf_path, conf_path, (wcslen(conf_path) + 1) * sizeof(WCHAR));
+    (void)conf_metadata_changed(); /* baseline: only later changes are reported */
 
     s_change = FindFirstChangeNotificationW(
         dir, FALSE,

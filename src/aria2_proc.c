@@ -382,7 +382,8 @@ static void rotate_log_if_needed(const WCHAR *log_path) {
     if (n < 0 || n >= MAX_PATH + 8) return;
     backup[MAX_PATH + 7] = L'\0';
 
-    DeleteFileW(backup);
+    /* MOVEFILE_REPLACE_EXISTING replaces the old backup in one step; deleting it
+       first would lose the previous log if the rename then failed. */
     MoveFileExW(log_path, backup, MOVEFILE_REPLACE_EXISTING);
 }
 
@@ -558,8 +559,8 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
 
 static bool send_rpc_simple_method(const Aria2Proc *ctx, const char *method, DWORD timeout_ms) {
     char esc_secret[512] = "";
-    if (ctx->rpc_secret[0] != '\0') {
-        if (aria2_json_escape(ctx->rpc_secret, esc_secret, sizeof(esc_secret)) == (size_t)-1) {
+    if (ctx->running_rpc_secret[0] != '\0') {
+        if (aria2_json_escape(ctx->running_rpc_secret, esc_secret, sizeof(esc_secret)) == (size_t)-1) {
             return false;
         }
     }
@@ -578,7 +579,7 @@ static bool send_rpc_simple_method(const Aria2Proc *ctx, const char *method, DWO
             method);
     }
     if (body_len > 0 && body_len < (int)sizeof(body)) {
-        return send_local_rpc_ex(ctx->rpc_port, body, (size_t)body_len, timeout_ms);
+        return send_local_rpc_ex(ctx->running_rpc_port, body, (size_t)body_len, timeout_ms);
     }
     return false;
 }
@@ -712,6 +713,13 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     }
     cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
 
+    /* Freeze the settings this process is being launched with. */
+    ctx->running_rpc_enabled = ctx->rpc_enabled;
+    ctx->running_rpc_secure = ctx->rpc_secure;
+    ctx->running_rpc_port = ctx->rpc_port;
+    strncpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret) - 1);
+    ctx->running_rpc_secret[sizeof(ctx->running_rpc_secret) - 1] = '\0';
+
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -760,7 +768,7 @@ void aria2_proc_stop(Aria2Proc *ctx) {
     if (ctx->process_handle) {
         if (WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
             bool exited = false;
-            if (ctx->rpc_enabled && !ctx->rpc_secure &&
+            if (ctx->running_rpc_enabled && !ctx->running_rpc_secure &&
                 send_rpc_simple_method(ctx, "aria2.shutdown", ARIA2_RPC_TIMEOUT_MS)) {
                 exited = (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_OBJECT_0);
                 if (!exited && send_rpc_simple_method(ctx, "aria2.forceShutdown", ARIA2_RPC_TIMEOUT_MS)) {

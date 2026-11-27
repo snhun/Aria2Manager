@@ -16,6 +16,16 @@ typedef struct Aria2Proc {
     volatile LONG   run_gen;
     volatile LONG   shutting_down;
 
+    /*
+     * Snapshot of the RPC settings the *running* process was launched with.
+     * aria2 only reads aria2.conf at start-up, so after a hot reload these can
+     * differ from the cached values and must win when talking to the process.
+     */
+    bool            running_rpc_enabled;
+    bool            running_rpc_secure;
+    int             running_rpc_port;
+    char            running_rpc_secret[256];
+
     /* Single-pass cached aria2.conf values with mtime + size validation */
     bool            conf_exists;
     bool            conf_has_log;

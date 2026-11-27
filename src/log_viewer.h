@@ -33,6 +33,8 @@ typedef struct LogViewer {
     WCHAR           log_path[MAX_PATH];
     LARGE_INTEGER   last_offset;
     FILETIME        last_mtime;
+    FILETIME        last_creation;   /* detects a rotated/recreated log file */
+    bool            have_creation;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */

@@ -54,6 +54,21 @@ static void schedule_idle_mem_trim(HWND hwnd) {
     }
 }
 
+/* Retry with backoff after a failed start; report once the budget is exhausted. */
+static void schedule_start_retry_or_report(HWND hwnd) {
+    bool gave_up = false;
+    DWORD retry_ms = aria2_proc_on_start_failed(&g_app.proc, &gave_up);
+    if (retry_ms > 0) {
+        SetTimer(hwnd, IDT_RESTART_BACKOFF, retry_ms, NULL);
+    } else if (gave_up) {
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"Aria2 启动失败", L"Aria2 Failed to Start"),
+                          i18n_tr(L"无法启动同目录 aria2c.exe，已暂停自动重启。请检查文件与配置。",
+                                  L"Could not start aria2c.exe from the app folder; auto-restart paused. Check the file and config."),
+                          true);
+    }
+}
+
 static void set_efficiency_mode(bool enable) {
     HANDLE self = GetCurrentProcess();
     SetPriorityClass(self, enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
@@ -193,19 +208,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (wparam == IDT_RESTART_BACKOFF) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             if (!g_app.cleaned_up) {
-                bool gave_up = false;
                 if (!aria2_proc_start(&g_app.proc)) {
                     /* Keep the recovery loop alive instead of going silent forever. */
-                    DWORD retry_ms = aria2_proc_on_start_failed(&g_app.proc, &gave_up);
-                    if (retry_ms > 0) {
-                        SetTimer(hwnd, IDT_RESTART_BACKOFF, retry_ms, NULL);
-                    } else if (gave_up) {
-                        tray_show_balloon(&g_app.tray,
-                                          i18n_tr(L"Aria2 启动失败", L"Aria2 Failed to Start"),
-                                          i18n_tr(L"无法启动同目录 aria2c.exe，已暂停自动重启。",
-                                                  L"Could not start aria2c.exe from the app folder; auto-restart paused."),
-                                          true);
-                    }
+                    schedule_start_retry_or_report(hwnd);
                 }
                 tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
                 schedule_idle_mem_trim(hwnd);
@@ -276,7 +281,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_RESTART_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            aria2_proc_restart(&g_app.proc);
+            if (!aria2_proc_restart(&g_app.proc)) {
+                schedule_start_retry_or_report(hwnd);
+            }
             tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
             break;
 
@@ -453,14 +460,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
     }
 
-    conf_watch_start(hwnd, g_app.proc.base_dir);
+    conf_watch_start(hwnd, g_app.proc.base_dir, g_app.proc.conf_path);
 
     if (crash_handler_has_previous_dump()) {
+        WCHAR dump_dir[MAX_PATH];
+        WCHAR dump_msg[MAX_PATH + 64];
+        crash_handler_get_dir(dump_dir, MAX_PATH);
+        _snwprintf(dump_msg, sizeof(dump_msg) / sizeof(WCHAR),
+                   i18n_tr(L"已保存崩溃转储到 %ls，可用于定位问题。",
+                           L"A crash dump was saved to %ls for diagnosis."),
+                   dump_dir);
+        dump_msg[(sizeof(dump_msg) / sizeof(WCHAR)) - 1] = L'\0';
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
-                          i18n_tr(L"已保存崩溃转储到 %LOCALAPPDATA%\\Aria2Manager，可用于定位问题。",
-                                  L"A crash dump was saved to %LOCALAPPDATA%\\Aria2Manager for diagnosis."),
-                          true);
+                          dump_msg, true);
     }
 
     set_efficiency_mode(true);

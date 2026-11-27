@@ -429,9 +429,10 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     }
 
     job->notify_hwnd = notify_hwnd;
-    job->rpc_port = proc->rpc_port;
-    job->can_rpc = aria2_proc_is_running(proc) && proc->rpc_enabled && !proc->rpc_secure;
-    strncpy(job->rpc_secret, proc->rpc_secret, sizeof(job->rpc_secret) - 1);
+    /* The running process keeps the settings it was launched with. */
+    job->rpc_port = proc->running_rpc_port;
+    job->can_rpc = aria2_proc_is_running(proc) && proc->running_rpc_enabled && !proc->running_rpc_secure;
+    strncpy(job->rpc_secret, proc->running_rpc_secret, sizeof(job->rpc_secret) - 1);
     wcsncpy(job->conf_path, proc->conf_path, MAX_PATH - 1);
     job->conf_path[MAX_PATH - 1] = L'\0';
 
