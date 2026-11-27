@@ -26,7 +26,9 @@ max-overall-download-limit=0
 max-download-limit=0
 max-overall-upload-limit=0
 
-# ===== RPC 配置（供 Aria2 Explorer、优雅退出及 BT Tracker 热更新使用） =====
+# ===== RPC 配置 =====
+# enable-rpc 必须为 true：管理器靠它优雅退出并刷盘会话，BT Tracker 热更新也走它
+# （Aria2 Explorer 等浏览器前端同样连接这个端口）
 enable-rpc=true
 rpc-allow-origin-all=true
 rpc-listen-all=false
