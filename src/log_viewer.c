@@ -872,6 +872,32 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         }
         return 0;
 
+    case WM_SETTINGCHANGE:
+        /* Windows broadcasts "ImmersiveColorSet" when the user flips light/dark
+           mode; follow it live instead of waiting for the window to be reopened. */
+        if (lv && wparam == 0 && lparam && _wcsicmp((LPCWSTR)lparam, L"ImmersiveColorSet") == 0) {
+            theme_apply(lv);
+        }
+        break;
+
+    case WM_THEMECHANGED:
+        if (lv) {
+            theme_apply(lv);
+        }
+        return 0;
+
+    case WM_INITMENUPOPUP: {
+        /* Grey out the actions that cannot work instead of failing silently. */
+        if (!lv) return 0;
+        HMENU menu = (HMENU)wparam;
+        bool have_file = (lv->log_path[0] != L'\0' &&
+                          GetFileAttributesW(lv->log_path) != INVALID_FILE_ATTRIBUTES);
+        UINT state = MF_BYCOMMAND | (have_file ? MF_ENABLED : MF_GRAYED);
+        EnableMenuItem(menu, LOG_BTN_CLEAR_ID, state);
+        EnableMenuItem(menu, LOG_BTN_OPEN_ID, state);
+        return 0;
+    }
+
     case WM_COMMAND:
         if (!lv) return 0;
         if (HIWORD(wparam) == EN_VSCROLL) {
