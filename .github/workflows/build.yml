@@ -96,10 +96,12 @@ jobs:
 
           $lines = @(
             "- 启动自动加载同目录 ``aria2.conf`` 以无控制台模式运行 ``aria2c.exe``（零 ``conhost.exe`` 驻留），退出自动通过本机 JSON-RPC 优雅刷盘并配合 Job Object 彻底关闭子进程。",
-            "- 纯 C11 + Win32 API 零第三方依赖，启用 Windows 10/11 EcoQoS 效率模式、``winhttp.dll`` 按需动态加载/卸载及 ``ws2_32.dll`` / ``ole32.dll`` 延迟加载，空闲 CPU 0%。",
-            "- 双击托盘图标秒开/秒关 ``aria2.log`` 运行日志窗口，默认自动换行并带轻量行号 ``[0001]``，每 1 秒增量刷新，支持一键清空日志。",
+            "- 纯 C11 + Win32 API 零第三方依赖，启用 Windows 10/11 EcoQoS 效率模式、``winhttp.dll`` 按需动态加载/卸载及 ``ws2_32.dll`` 延迟加载，空闲 CPU 0%。",
+            "- 单文件绿色免安装：只读写程序自身目录；``aria2.log`` 超过 8 MB 时在下次启动前轮转为 ``aria2.log.1``。",
+            "- 双击托盘图标秒开/秒关 ``aria2.log``，浅色/深色主题跟随系统，状态条显示文件大小、行数与跟随状态，保留轻量行号 ``[0001]``，支持清空、复制全部与跳到最新。",
             "- 托盘右键支持一键异步拉取 ``cf.trackerslist.com/all_aria2.txt`` 更新 ``aria2.conf`` 中的 ``bt-tracker=`` 并通过 JSON-RPC 立即热生效。",
-            "- 内置运行/停止双状态文件与托盘图标、全中文菜单、开机自启及免管理员权限注册 ``aria2://`` 协议。"
+            "- ``aria2.conf`` 改动即时热加载；崩溃时在程序目录的 ``crashdumps\`` 内写 minidump（保留 2 份）便于定位问题。",
+            "- 内置运行/停止双状态托盘图标、全中文菜单与开机自启。"
           )
 
           if ($env:EXTRA_NOTES -and $env:EXTRA_NOTES.Trim().Length -gt 0) {
