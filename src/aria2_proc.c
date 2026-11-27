@@ -856,10 +856,13 @@ void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap)
 
     aria2_proc_refresh_conf_if_changed(ctx);
 
-    if (ctx->download_dir[0] != L'\0' &&
-        GetFileAttributesW(ctx->download_dir) != INVALID_FILE_ATTRIBUTES) {
+    DWORD attr = (ctx->download_dir[0] != L'\0')
+                     ? GetFileAttributesW(ctx->download_dir)
+                     : INVALID_FILE_ATTRIBUTES;
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
         wcsncpy(out_dir, ctx->download_dir, out_cap - 1);
     } else {
+        /* Missing or pointing at a plain file: fall back to the program folder. */
         wcsncpy(out_dir, ctx->base_dir, out_cap - 1);
     }
     out_dir[out_cap - 1] = L'\0';

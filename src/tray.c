@@ -119,11 +119,17 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     bool exe_exists = (proc->aria2_exe[0] != L'\0' &&
                        GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
 
-    const WCHAR *status_text = running
-        ? i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running")
-        : (exe_exists
+    const WCHAR *status_text;
+    if (!running) {
+        status_text = exe_exists
             ? i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped")
-            : i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found"));
+            : i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");
+    } else if (!proc->running_rpc_enabled) {
+        /* Degraded mode: no graceful shutdown, no tracker hot-apply. */
+        status_text = i18n_tr(L"状态：Aria2 运行中（未启用 RPC）", L"Status: Aria2 Running (RPC off)");
+    } else {
+        status_text = i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running");
+    }
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, status_text);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
