@@ -949,6 +949,13 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         KillTimer(hwnd, LOG_REFRESH_TIMER_ID);
         if (lv) {
             HWND owner = lv->owner_hwnd;
+            WINDOWPLACEMENT wp;
+            wp.length = sizeof(wp);
+            if (GetWindowPlacement(hwnd, &wp)) {
+                /* Kept in memory only: the program stays portable, nothing is written. */
+                lv->last_rect = wp.rcNormalPosition;
+                lv->has_rect = true;
+            }
             theme_release(lv);
             lv->edit_hwnd = NULL;
             lv->hwnd = NULL;
@@ -1039,12 +1046,28 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
     int dpi = query_window_dpi(NULL);
     int w = MulDiv(860, dpi, 96);
     int h = MulDiv(500, dpi, 96);
+    int x = CW_USEDEFAULT;
+    int y = CW_USEDEFAULT;
+
+    /* Reuse the geometry from the previous open of this session. */
+    if (lv->has_rect) {
+        RECT last = lv->last_rect;
+        int last_w = last.right - last.left;
+        int last_h = last.bottom - last.top;
+        if (last_w >= scale_du(LOG_MIN_W_DU, dpi) && last_h >= scale_du(LOG_MIN_H_DU, dpi) &&
+            MonitorFromRect(&last, MONITOR_DEFAULTTONULL) != NULL) {
+            x = last.left;
+            y = last.top;
+            w = last_w;
+            h = last_h;
+        }
+    }
 
     HWND hwnd = CreateWindowExW(
         0, LOG_VIEWER_CLASS,
         i18n_tr(L"Aria2 运行日志 · aria2.log", L"Aria2 Log · aria2.log"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, w, h,
+        x, y, w, h,
         NULL, NULL, hinst, lv);
     if (hwnd) {
         ShowWindow(hwnd, SW_SHOWNORMAL);

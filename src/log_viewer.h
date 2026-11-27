@@ -43,6 +43,8 @@ typedef struct LogViewer {
     bool            has_real_content;
     bool            was_minimized;
     bool            follow;      /* last rendered view was following the tail */
+    RECT            last_rect;   /* session-only window geometry (never persisted) */
+    bool            has_rect;
 } LogViewer;
 
 void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);
