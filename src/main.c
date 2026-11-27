@@ -168,6 +168,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                            count);
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
+            if (wparam == TRACKER_UPDATE_APPLIED) {
+                /* The rewrite came from us and was hot-applied: not a pending restart. */
+                aria2_proc_mark_conf_applied(&g_app.proc);
+            }
             tray_show_balloon(&g_app.tray,
                               i18n_tr(L"BT Tracker 更新成功", L"BT Trackers Updated"),
                               msg_buf, false);

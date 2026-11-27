@@ -276,6 +276,7 @@ static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {
 
 static void reload_conf_cache(Aria2Proc *ctx) {
     if (!ctx) return;
+    ctx->conf_generation++;
 
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
@@ -714,6 +715,7 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
 
     /* Freeze the settings this process is being launched with. */
+    ctx->launch_conf_generation = ctx->conf_generation;
     ctx->running_rpc_enabled = ctx->rpc_enabled;
     ctx->running_rpc_secure = ctx->rpc_secure;
     ctx->running_rpc_port = ctx->rpc_port;
@@ -783,6 +785,19 @@ void aria2_proc_stop(Aria2Proc *ctx) {
         CloseHandle(ctx->process_handle);
         ctx->process_handle = NULL;
     }
+}
+
+/* True when aria2.conf changed after the running process was launched. */
+bool aria2_proc_conf_stale(const Aria2Proc *ctx) {
+    if (!ctx || !aria2_proc_is_running(ctx)) return false;
+    return ctx->conf_generation != ctx->launch_conf_generation;
+}
+
+/* The tracker update rewrites bt-tracker and hot-applies it: that change is live,
+   so it must not keep nagging about a restart. */
+void aria2_proc_mark_conf_applied(Aria2Proc *ctx) {
+    if (!ctx) return;
+    ctx->launch_conf_generation = ctx->conf_generation;
 }
 
 bool aria2_proc_restart(Aria2Proc *ctx) {

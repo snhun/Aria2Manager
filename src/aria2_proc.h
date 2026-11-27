@@ -26,6 +26,11 @@ typedef struct Aria2Proc {
     int             running_rpc_port;
     char            running_rpc_secret[256];
 
+    /* Bumped on every aria2.conf reload; compared with the value captured at
+       launch to tell whether the running process predates the current config. */
+    unsigned int    conf_generation;
+    unsigned int    launch_conf_generation;
+
     /* Single-pass cached aria2.conf values with mtime + size validation */
     bool            conf_exists;
     bool            conf_has_log;
@@ -52,6 +57,8 @@ void  aria2_proc_reset_backoff(Aria2Proc *ctx);
 bool  aria2_proc_start(Aria2Proc *ctx);
 void  aria2_proc_stop(Aria2Proc *ctx);
 bool  aria2_proc_restart(Aria2Proc *ctx);
+bool  aria2_proc_conf_stale(const Aria2Proc *ctx);
+void  aria2_proc_mark_conf_applied(Aria2Proc *ctx);
 DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up);
 DWORD aria2_proc_on_start_failed(Aria2Proc *ctx, bool *out_gave_up);
 bool  aria2_proc_is_running(const Aria2Proc *ctx);

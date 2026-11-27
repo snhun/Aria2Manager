@@ -143,7 +143,9 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                     ? i18n_tr(L"正在更新 BT Tracker...", L"Updating BT Trackers...")
                     : i18n_tr(L"更新 BT Tracker", L"Update BT Trackers"));
     AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2,
-                i18n_tr(L"重启 Aria2", L"Restart Aria2"));
+                aria2_proc_conf_stale(proc)
+                    ? i18n_tr(L"重启 Aria2（应用新配置）", L"Restart Aria2 (apply new config)")
+                    : i18n_tr(L"重启 Aria2", L"Restart Aria2"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_TOGGLE_LOG_VIEWER,
