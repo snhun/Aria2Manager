@@ -1,5 +1,6 @@
 # Build artifacts (MSVC / MinGW / CMake / make)
 build/
+build-*/
 dist/
 *.exe
 *.obj

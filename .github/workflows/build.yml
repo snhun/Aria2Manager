@@ -27,11 +27,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Run C unit tests
-        run: make test
+      - name: Configure (portable part only)
+        run: cmake -B build-tests -DCMAKE_BUILD_TYPE=Debug
+      - name: Build & run C unit tests
+        run: |
+          cmake --build build-tests
+          ctest --test-dir build-tests --output-on-failure
+
+  static-analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y cppcheck
+      - name: cppcheck (warning / performance / portability)
+        run: |
+          cppcheck --version
+          cppcheck --enable=warning,performance,portability \
+                   --error-exitcode=1 --inline-suppr --quiet \
+                   --suppress=missingIncludeSystem --std=c11 \
+                   -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN \
+                   -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -D_CRT_SECURE_NO_WARNINGS \
+                   src/
 
   build-and-release:
-    needs: unit-test
+    needs: [unit-test, static-analysis]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6

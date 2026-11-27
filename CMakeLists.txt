@@ -18,55 +18,81 @@ project(Aria2Manager VERSION ${APP_VERSION_CLEAN} LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-add_executable(Aria2Manager WIN32
-    src/main.c
-    src/aria2_proc.c
-    src/log_viewer.c
-    src/tracker_updater.c
+# ---------------------------------------------------------------------------
+# The application itself (Windows only; the unit tests below build everywhere,
+# which is what lets the Linux CI job exercise the portable parsing code).
+# ---------------------------------------------------------------------------
+if(WIN32)
+    add_executable(Aria2Manager WIN32
+        src/main.c
+        src/aria2_proc.c
+        src/conf_watch.c
+        src/crash.c
+        src/log_viewer.c
+        src/tracker_updater.c
+        src/url_parse.c
+        src/url_scheme.c
+        src/tray.c
+        res/app.rc
+    )
+
+    target_compile_definitions(Aria2Manager PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        _WIN32_WINNT=0x0601
+        WINVER=0x0601
+        _CRT_SECURE_NO_WARNINGS
+        APP_VER_MAJOR=${APP_VER_MAJOR}
+        APP_VER_MINOR=${APP_VER_MINOR}
+        APP_VER_PATCH=${APP_VER_PATCH}
+    )
+
+    target_link_libraries(Aria2Manager PRIVATE
+        user32
+        gdi32
+        shell32
+        advapi32
+        ole32
+        ws2_32
+    )
+
+    if(MSVC)
+        target_link_libraries(Aria2Manager PRIVATE delayimp)
+        target_compile_options(Aria2Manager PRIVATE
+            /utf-8 /W4 /O1 /GL /Gy /Gw /GF /Zc:inline
+        )
+        target_link_options(Aria2Manager PRIVATE
+            /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
+            /DELAYLOAD:ws2_32.dll /DELAYLOAD:ole32.dll
+        )
+        set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
+    else()
+        target_compile_options(Aria2Manager PRIVATE
+            -finput-charset=UTF-8 -fexec-charset=UTF-8 -DNDEBUG -Wall -Wextra -Os
+            -ffunction-sections -fdata-sections
+        )
+        target_link_options(Aria2Manager PRIVATE
+            -municode -mwindows -s -Wl,--gc-sections
+        )
+        set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Unit tests: `cmake --build <dir> && ctest --test-dir <dir> --output-on-failure`
+# ---------------------------------------------------------------------------
+enable_testing()
+
+add_executable(test_url_parse
+    tests/test_url_parse.c
     src/url_parse.c
-    src/url_scheme.c
-    src/tray.c
-    res/app.rc
-)
-
-target_compile_definitions(Aria2Manager PRIVATE
-    UNICODE
-    _UNICODE
-    WIN32_LEAN_AND_MEAN
-    _WIN32_WINNT=0x0601
-    WINVER=0x0601
-    _CRT_SECURE_NO_WARNINGS
-    APP_VER_MAJOR=${APP_VER_MAJOR}
-    APP_VER_MINOR=${APP_VER_MINOR}
-    APP_VER_PATCH=${APP_VER_PATCH}
-)
-
-target_link_libraries(Aria2Manager PRIVATE
-    user32
-    gdi32
-    shell32
-    advapi32
-    ole32
-    ws2_32
 )
 
 if(MSVC)
-    target_link_libraries(Aria2Manager PRIVATE delayimp)
-    target_compile_options(Aria2Manager PRIVATE
-        /utf-8 /W4 /O1 /GL /Gy /Gw /GF /Zc:inline
-    )
-    target_link_options(Aria2Manager PRIVATE
-        /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
-        /DELAYLOAD:ws2_32.dll /DELAYLOAD:ole32.dll
-    )
-    set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
+    target_compile_options(test_url_parse PRIVATE /W4)
 else()
-    target_compile_options(Aria2Manager PRIVATE
-        -finput-charset=UTF-8 -fexec-charset=UTF-8 -DNDEBUG -Wall -Wextra -Os
-        -ffunction-sections -fdata-sections
-    )
-    target_link_options(Aria2Manager PRIVATE
-        -municode -mwindows -s -Wl,--gc-sections
-    )
-    set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
+    target_compile_options(test_url_parse PRIVATE -Wall -Wextra)
 endif()
+
+add_test(NAME url_parse COMMAND test_url_parse)

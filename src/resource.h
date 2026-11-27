@@ -21,6 +21,7 @@
 #define WM_APP_ENSURE_RUNNING   (WM_APP + 3)
 #define WM_APP_TRACKERS_DONE    (WM_APP + 4)
 #define WM_APP_LOG_CLOSED       (WM_APP + 5)
+#define WM_APP_CONF_CHANGED     (WM_APP + 6)
 
 /* Timer IDs */
 #define IDT_RESTART_BACKOFF     1

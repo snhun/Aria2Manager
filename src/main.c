@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include "aria2_proc.h"
+#include "conf_watch.h"
+#include "crash.h"
 #include "i18n.h"
 #include "log_viewer.h"
 #include "resource.h"
@@ -64,6 +66,7 @@ static void cleanup_once(void) {
 
     set_efficiency_mode(false);
     tracker_updater_cancel();
+    conf_watch_stop();
     log_viewer_close(&g_app.log_viewer);
     tray_cleanup(&g_app.tray);
     aria2_proc_cleanup(&g_app.proc);
@@ -105,6 +108,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_APP_LOG_CLOSED:
+        schedule_idle_mem_trim(hwnd);
+        return 0;
+
+    case WM_APP_CONF_CHANGED:
+        if (g_app.cleaned_up) return 0;
+        /* Re-stat only: the cache reloads itself when mtime/size actually moved. */
+        aria2_proc_refresh_conf_if_changed(&g_app.proc);
         schedule_idle_mem_trim(hwnd);
         return 0;
 
@@ -435,11 +445,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     }
 
     aria2_proc_init(&g_app.proc, hwnd);
+    crash_handler_install(g_app.proc.base_dir);
     bool started = aria2_proc_start(&g_app.proc);
 
     tray_init(&g_app.tray, hwnd, hinst);
     if (!tray_add_or_restore(&g_app.tray, started)) {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
+    }
+
+    conf_watch_start(hwnd, g_app.proc.base_dir);
+
+    if (crash_handler_has_previous_dump()) {
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
+                          i18n_tr(L"已保存崩溃转储到 %LOCALAPPDATA%\\Aria2Manager，可用于定位问题。",
+                                  L"A crash dump was saved to %LOCALAPPDATA%\\Aria2Manager for diagnosis."),
+                          true);
     }
 
     set_efficiency_mode(true);

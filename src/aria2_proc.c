@@ -17,6 +17,7 @@
 #define ARIA2_GRACEFUL_WAIT_MS          1500UL
 #define ARIA2_FORCE_SHUTDOWN_WAIT_MS    600UL
 #define ARIA2_CONF_CACHE_MAX_BYTES      (512 * 1024)
+#define ARIA2_LOG_ROTATE_BYTES          (8ULL * 1024 * 1024)
 
 #define LOCAL_PROCESS_POWER_THROTTLING  4
 #define LOCAL_POWER_THROTTLING_VER      1UL
@@ -362,6 +363,29 @@ static void ensure_input_session_file(const Aria2Proc *ctx) {
     }
 }
 
+/*
+ * Keep aria2.log bounded across restarts: once it passes the limit it is renamed
+ * to `aria2.log.1` (replacing the previous backup) right before aria2c starts.
+ * A long-running session can still grow the log; the next start rotates it.
+ */
+static void rotate_log_if_needed(const WCHAR *log_path) {
+    if (!log_path || log_path[0] == L'\0') return;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(log_path, GetFileExInfoStandard, &fad)) return;
+
+    ULONGLONG size = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
+    if (size < ARIA2_LOG_ROTATE_BYTES) return;
+
+    WCHAR backup[MAX_PATH + 8];
+    int n = _snwprintf(backup, MAX_PATH + 8, L"%ls.1", log_path);
+    if (n < 0 || n >= MAX_PATH + 8) return;
+    backup[MAX_PATH + 7] = L'\0';
+
+    DeleteFileW(backup);
+    MoveFileExW(log_path, backup, MOVEFILE_REPLACE_EXISTING);
+}
+
 static bool send_all(SOCKET sock, const char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -659,6 +683,7 @@ bool aria2_proc_start(Aria2Proc *ctx) {
 
     if (ctx->log_path[0] != L'\0') {
         ensure_parent_dir_exists(ctx->log_path);
+        rotate_log_if_needed(ctx->log_path);
     }
 
     WCHAR cmdline[MAX_PATH * 3 + 128];
