@@ -6,20 +6,41 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Palette resolved once per window from the per-user AppsUseLightTheme setting. */
+typedef struct LogTheme {
+    bool     dark;
+    COLORREF win_bg;
+    COLORREF edit_bg;
+    COLORREF edit_text;
+    COLORREF frame;
+    COLORREF bar_bg;
+    COLORREF bar_text;
+    COLORREF bar_dim;
+} LogTheme;
+
 typedef struct LogViewer {
     HWND            owner_hwnd;
     HWND            hwnd;
     HWND            edit_hwnd;
-    HFONT           font;
+    HFONT           font;        /* monospaced log font */
+    HFONT           font_ui;     /* status bar font */
+    HBRUSH          brush_edit;
+    HBRUSH          brush_win;
+    HBRUSH          brush_bar;
+    HBRUSH          brush_frame;
+    LogTheme        theme;
+    int             dpi;
     WCHAR           log_path[MAX_PATH];
     LARGE_INTEGER   last_offset;
     FILETIME        last_mtime;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
+    uint64_t        file_bytes;  /* last seen size, shown in the status bar */
     unsigned int    line_num;
     bool            at_line_start;
     bool            has_real_content;
     bool            was_minimized;
+    bool            follow;      /* last rendered view was following the tail */
 } LogViewer;
 
 void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);

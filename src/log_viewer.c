@@ -9,19 +9,150 @@
 
 #define LOG_VIEWER_CLASS        L"Aria2ManagerLogWnd"
 #define LOG_TAIL_MAX_BYTES      (64 * 1024)
-#define LOG_EDIT_LIMIT_BYTES    (512 * 1024)
+#define LOG_EDIT_LIMIT_BYTES    (256 * 1024)
 #define LOG_TRIM_THRESHOLD      (96 * 1024)
 #define LOG_TAIL_HASH_BYTES     64U
 #define LOG_REFRESH_TIMER_ID    101
 #define LOG_REFRESH_INTERVAL_MS 1000
 #define LOG_BTN_CLEAR_ID        3001
 #define LOG_BTN_OPEN_ID         3002
+#define LOG_BTN_END_ID          3003
+#define LOG_BTN_COPY_ID         3004
+
+/* Layout metrics expressed in 96-DPI units */
+#define LOG_PAD_DU              8
+#define LOG_BAR_DU              22
+#define LOG_GAP_DU              6
+#define LOG_MIN_W_DU            380
+#define LOG_MIN_H_DU            240
+#define LOG_TEXT_MARGIN_DU      6
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED           0x02E0
 #endif
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 static bool g_class_registered = false;
+
+static int scale_du(int value, int dpi) {
+    if (dpi <= 0) dpi = 96;
+    return MulDiv(value, dpi, 96);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Theme                                                                      */
+/* ------------------------------------------------------------------------- */
+
+static void theme_resolve(LogTheme *t) {
+    DWORD light = 1;
+    DWORD cb = sizeof(light);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &cb) != ERROR_SUCCESS) {
+        light = 1;
+    }
+    t->dark = (light == 0);
+
+    if (t->dark) {
+        t->win_bg    = RGB(0x0D, 0x11, 0x17);
+        t->edit_bg   = RGB(0x0D, 0x11, 0x17);
+        t->edit_text = RGB(0xC9, 0xD1, 0xD9);
+        t->frame     = RGB(0x30, 0x36, 0x3D);
+        t->bar_bg    = RGB(0x16, 0x1B, 0x22);
+        t->bar_text  = RGB(0x8B, 0x94, 0x9E);
+        t->bar_dim   = RGB(0x6E, 0x76, 0x81);
+    } else {
+        t->win_bg    = RGB(0xF6, 0xF8, 0xFA);
+        t->edit_bg   = RGB(0xFF, 0xFF, 0xFF);
+        t->edit_text = RGB(0x1F, 0x23, 0x28);
+        t->frame     = RGB(0xD0, 0xD7, 0xDE);
+        t->bar_bg    = RGB(0xF0, 0xF3, 0xF6);
+        t->bar_text  = RGB(0x57, 0x60, 0x6A);
+        t->bar_dim   = RGB(0x8C, 0x95, 0x9F);
+    }
+}
+
+static HFONT create_font(const WCHAR *face, int points, int weight, int dpi, bool mono) {
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = -MulDiv(points, dpi > 0 ? dpi : 96, 72);
+    lf.lfWeight = weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lf.lfPitchAndFamily = mono ? (FIXED_PITCH | FF_MODERN) : (VARIABLE_PITCH | FF_SWISS);
+    wcsncpy(lf.lfFaceName, face, LF_FACESIZE - 1);
+    return CreateFontIndirectW(&lf);
+}
+
+/* Best effort: ask DWM for a dark title bar (Win10 1809+ / Win11). */
+static void apply_title_theme(HWND hwnd, bool dark) {
+    HMODULE hdwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hdwm) hdwm = LoadLibraryW(L"dwmapi.dll");
+    if (!hdwm) return;
+
+    typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+    PFN_DwmSetWindowAttribute set_attr =
+        (PFN_DwmSetWindowAttribute)(ULONG_PTR)GetProcAddress(hdwm, "DwmSetWindowAttribute");
+    if (set_attr) {
+        BOOL on = dark ? TRUE : FALSE;
+        /* 20 = DWMWA_USE_IMMERSIVE_DARK_MODE, 19 = the pre-20H1 attribute id */
+        if (FAILED(set_attr(hwnd, 20, &on, sizeof(on)))) {
+            set_attr(hwnd, 19, &on, sizeof(on));
+        }
+    }
+    FreeLibrary(hdwm);
+}
+
+/* Best effort: themed scrollbar (uxtheme is already resident in most sessions). */
+static void apply_edit_theme(HWND edit, bool dark) {
+    HMODULE hux = LoadLibraryW(L"uxtheme.dll");
+    if (!hux) return;
+    typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
+    PFN_SetWindowTheme set_theme = (PFN_SetWindowTheme)(ULONG_PTR)GetProcAddress(hux, "SetWindowTheme");
+    if (set_theme) {
+        set_theme(edit, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    }
+    FreeLibrary(hux);
+}
+
+static void theme_release(LogViewer *lv) {
+    if (lv->brush_edit)  { DeleteObject(lv->brush_edit);  lv->brush_edit = NULL; }
+    if (lv->brush_win)   { DeleteObject(lv->brush_win);   lv->brush_win = NULL; }
+    if (lv->brush_bar)   { DeleteObject(lv->brush_bar);   lv->brush_bar = NULL; }
+    if (lv->brush_frame) { DeleteObject(lv->brush_frame); lv->brush_frame = NULL; }
+    if (lv->font)        { DeleteObject(lv->font);        lv->font = NULL; }
+    if (lv->font_ui)     { DeleteObject(lv->font_ui);     lv->font_ui = NULL; }
+}
+
+static void theme_apply(LogViewer *lv) {
+    theme_release(lv);
+    theme_resolve(&lv->theme);
+
+    lv->brush_edit  = CreateSolidBrush(lv->theme.edit_bg);
+    lv->brush_win   = CreateSolidBrush(lv->theme.win_bg);
+    lv->brush_bar   = CreateSolidBrush(lv->theme.bar_bg);
+    lv->brush_frame = CreateSolidBrush(lv->theme.frame);
+    lv->font        = create_font(L"Consolas", 10, FW_NORMAL, lv->dpi, true);
+    lv->font_ui     = create_font(L"Segoe UI", 9, FW_NORMAL, lv->dpi, false);
+
+    if (lv->edit_hwnd) {
+        if (lv->font) {
+            SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)lv->font, TRUE);
+        }
+        apply_edit_theme(lv->edit_hwnd, lv->theme.dark);
+    }
+    if (lv->hwnd) {
+        apply_title_theme(lv->hwnd, lv->theme.dark);
+        InvalidateRect(lv->hwnd, NULL, TRUE);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Small formatters (no CRT per line)                                         */
+/* ------------------------------------------------------------------------- */
 
 static uint64_t fnv1a_64(const char *data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
@@ -32,10 +163,54 @@ static uint64_t fnv1a_64(const char *data, size_t len) {
     return h;
 }
 
+/* "[0001] " - runs once per rendered line, so keep it allocation/CRT free. */
 static size_t format_line_prefix(WCHAR *dst, unsigned int line_num) {
-    int n = _snwprintf(dst, 16, L"[%04u] ", line_num);
-    return (n > 0) ? (size_t)n : 0;
+    WCHAR digits[10];
+    int n = 0;
+    unsigned int v = line_num;
+
+    do {
+        digits[n++] = (WCHAR)(L'0' + (v % 10U));
+        v /= 10U;
+    } while (v != 0U && n < 10);
+    while (n < 4) {
+        digits[n++] = L'0';
+    }
+
+    size_t o = 0;
+    dst[o++] = L'[';
+    while (n > 0) {
+        dst[o++] = digits[--n];
+    }
+    dst[o++] = L']';
+    dst[o++] = L' ';
+    dst[o] = L'\0';
+    return o;
 }
+
+static void format_bytes(WCHAR *buf, size_t cap, uint64_t bytes) {
+    if (!buf || cap == 0) return;
+    if (bytes < 1024ULL) {
+        _snwprintf(buf, cap, L"%llu B", (unsigned long long)bytes);
+    } else if (bytes < 1024ULL * 1024ULL) {
+        _snwprintf(buf, cap, L"%llu.%llu KB",
+                   (unsigned long long)(bytes / 1024ULL),
+                   (unsigned long long)((bytes % 1024ULL) * 10ULL / 1024ULL));
+    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        _snwprintf(buf, cap, L"%llu.%llu MB",
+                   (unsigned long long)(bytes / (1024ULL * 1024ULL)),
+                   (unsigned long long)((bytes >> 10) % 1024ULL * 10ULL / 1024ULL));
+    } else {
+        _snwprintf(buf, cap, L"%llu.%llu GB",
+                   (unsigned long long)(bytes / (1024ULL * 1024ULL * 1024ULL)),
+                   (unsigned long long)((bytes >> 20) % 1024ULL * 10ULL / 1024ULL));
+    }
+    buf[cap - 1] = L'\0';
+}
+
+/* ------------------------------------------------------------------------- */
+/* Log tail engine                                                            */
+/* ------------------------------------------------------------------------- */
 
 static size_t trim_incomplete_utf8_tail(const char *buf, size_t len) {
     if (len <= 3) return len;
@@ -64,6 +239,7 @@ static void reset_placeholder(LogViewer *lv, const WCHAR *placeholder) {
     lv->line_num = 1;
     lv->at_line_start = true;
     lv->has_real_content = false;
+    lv->follow = true;
     SetWindowTextW(lv->edit_hwnd, placeholder);
 }
 
@@ -81,11 +257,24 @@ static bool edit_is_at_bottom(HWND edit_hwnd) {
     return (si.nPos + (int)si.nPage >= si.nMax - 1);
 }
 
+static void invalidate_status(LogViewer *lv) {
+    if (!lv || !lv->hwnd) return;
+    RECT rc;
+    GetClientRect(lv->hwnd, &rc);
+    const int pad = scale_du(LOG_PAD_DU, lv->dpi);
+    const int bar = scale_du(LOG_BAR_DU, lv->dpi);
+    RECT r = { pad, rc.bottom - pad - bar, rc.right - pad, rc.bottom - pad };
+    if (r.bottom > r.top) {
+        InvalidateRect(lv->hwnd, &r, FALSE);
+    }
+}
+
 static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, bool append) {
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
         if (!append) {
             reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
+            invalidate_status(lv);
         }
         return;
     }
@@ -107,7 +296,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         if (wbuf[i] == L'\n') nl_count++;
     }
 
-    size_t norm_cap = (size_t)wlen + nl_count * 16 + 16;
+    size_t norm_cap = (size_t)wlen + nl_count * 20 + 32;
     bool heap_norm = (norm_cap > sizeof(stack_norm) / sizeof(WCHAR));
     WCHAR *norm = heap_norm ? (WCHAR *)malloc(norm_cap * sizeof(WCHAR)) : stack_norm;
 
@@ -138,12 +327,15 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         }
         norm[o] = L'\0';
 
-        SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
         if (!do_append) {
+            /* Full replacement: freeze, then let the control invalidate itself. */
+            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             SetWindowTextW(lv->edit_hwnd, norm);
             int end_len = GetWindowTextLengthW(lv->edit_hwnd);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
             SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
+            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+            lv->follow = true;
         } else {
             DWORD sel_start = 0, sel_end = 0;
             SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
@@ -153,10 +345,11 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
             int trimmed_chars = 0;
             int trimmed_lines = 0;
+            int cut_idx = 0;
             if (cur_len + (int)o > LOG_TRIM_THRESHOLD) {
                 int cut_target = cur_len / 2;
                 int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)cut_target, 0);
-                int cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
+                cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
                 if (cut_idx <= 0) {
                     cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)cut_line, 0);
                 }
@@ -165,6 +358,15 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                 }
                 trimmed_chars = cut_idx;
                 trimmed_lines = cut_line + 1;
+            }
+
+            /* Only freeze (and repaint in one go) when the view actually shifts. */
+            bool freeze = (cut_idx > 0) || !auto_follow;
+            if (freeze) {
+                SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
+            }
+
+            if (cut_idx > 0) {
                 SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
                 SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
                 cur_len = GetWindowTextLengthW(lv->edit_hwnd);
@@ -184,10 +386,14 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                     SendMessageW(lv->edit_hwnd, EM_LINESCROLL, 0, (LPARAM)(target_vis - cur_vis));
                 }
             }
+            if (freeze) {
+                SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+            }
+            lv->follow = auto_follow;
         }
+
         lv->has_real_content = true;
-        SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(lv->edit_hwnd, NULL, FALSE);
+        invalidate_status(lv);
 
         if (heap_norm) free(norm);
     }
@@ -224,14 +430,17 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 lv->last_mtime.dwHighDateTime = 0;
                 lv->tail_hash = 0;
                 lv->tail_hash_len = 0;
+                lv->file_bytes = 0;
                 reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                               L"(aria2.log not found yet; make sure aria2c is running)"));
+                invalidate_status(lv);
             }
             return;
         }
         LARGE_INTEGER meta_size;
         meta_size.HighPart = (LONG)fad.nFileSizeHigh;
         meta_size.LowPart = fad.nFileSizeLow;
+        lv->file_bytes = (uint64_t)meta_size.QuadPart;
         bool same_mtime = (fad.ftLastWriteTime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                            fad.ftLastWriteTime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
         if (meta_size.QuadPart == lv->last_offset.QuadPart) {
@@ -254,6 +463,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
             lv->last_mtime.dwHighDateTime = 0;
             lv->tail_hash = 0;
             lv->tail_hash_len = 0;
+            lv->file_bytes = 0;
         }
         return;
     }
@@ -268,6 +478,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     LARGE_INTEGER fsize;
     fsize.HighPart = (LONG)finfo.nFileSizeHigh;
     fsize.LowPart = finfo.nFileSizeLow;
+    lv->file_bytes = (uint64_t)fsize.QuadPart;
 
     /* Guard against NTFS delayed mtime flush when file size & tail bytes did not change */
     if (!initial_load && mtime_changed_same_size && fsize.QuadPart == lv->last_offset.QuadPart) {
@@ -307,6 +518,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         CloseHandle(hfile);
         if (full_reload) {
             reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
+            invalidate_status(lv);
         }
         return;
     }
@@ -363,6 +575,106 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     CloseHandle(hfile);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Painting & layout                                                          */
+/* ------------------------------------------------------------------------- */
+
+static void paint_status_text(LogViewer *lv, HDC hdc, const RECT *bar) {
+    WCHAR left[MAX_PATH + 1];
+    WCHAR right[128];
+
+    const WCHAR *name = (lv->log_path[0] != L'\0')
+                            ? lv->log_path
+                            : i18n_tr(L"（未打开日志文件）", L"(no log file)");
+    wcsncpy(left, name, MAX_PATH);
+    left[MAX_PATH] = L'\0';
+
+    WCHAR size_txt[32];
+    format_bytes(size_txt, 32, lv->file_bytes);
+
+    unsigned int lines = lv->has_real_content ? (lv->line_num - 1U) : 0U;
+    const WCHAR *follow = lv->follow ? i18n_tr(L"跟随中", L"following")
+                                     : i18n_tr(L"已暂停", L"paused");
+    _snwprintf(right, 128, L"%ls · %u %ls · %ls",
+               size_txt, lines, i18n_tr(L"行", L"lines"), follow);
+    right[127] = L'\0';
+
+    int old_mode = SetBkMode(hdc, TRANSPARENT);
+    HFONT old_font = (HFONT)SelectObject(hdc, lv->font_ui ? lv->font_ui : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+
+    RECT r = *bar;
+    r.left += scale_du(8, lv->dpi);
+    r.right -= scale_du(8, lv->dpi);
+
+    RECT calc = r;
+    DrawTextW(hdc, right, -1, &calc, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+    int right_w = calc.right - calc.left;
+
+    RECT right_rc = r;
+    right_rc.left = r.right - right_w;
+    if (right_rc.left < r.left) right_rc.left = r.left;
+    SetTextColor(hdc, lv->theme.bar_text);
+    DrawTextW(hdc, right, -1, &right_rc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+
+    RECT left_rc = r;
+    left_rc.right = right_rc.left - scale_du(12, lv->dpi);
+    if (left_rc.right > left_rc.left) {
+        SetTextColor(hdc, lv->theme.bar_dim);
+        DrawTextW(hdc, left, -1, &left_rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    SelectObject(hdc, old_font);
+    SetBkMode(hdc, old_mode);
+}
+
+static void paint_frame(LogViewer *lv, HDC hdc) {
+    RECT rc;
+    GetClientRect(lv->hwnd, &rc);
+
+    FillRect(hdc, &rc, lv->brush_win);
+
+    const int pad = scale_du(LOG_PAD_DU, lv->dpi);
+    const int bar = scale_du(LOG_BAR_DU, lv->dpi);
+
+    const int gap = scale_du(LOG_GAP_DU, lv->dpi);
+    const int edit_bottom = rc.bottom - pad - bar - gap;
+
+    RECT border = { pad - 1, pad - 1, rc.right - pad + 1, edit_bottom + 1 };
+    if (border.right > border.left && border.bottom > border.top) {
+        FrameRect(hdc, &border, lv->brush_frame);
+    }
+
+    RECT bar_rc = { pad, rc.bottom - pad - bar, rc.right - pad, rc.bottom - pad };
+    if (bar_rc.bottom > bar_rc.top && bar_rc.right > bar_rc.left) {
+        RECT sep = { bar_rc.left, bar_rc.top - gap / 2, bar_rc.right, bar_rc.top - gap / 2 + 1 };
+        FillRect(hdc, &sep, lv->brush_frame);
+        FillRect(hdc, &bar_rc, lv->brush_bar);
+        paint_status_text(lv, hdc, &bar_rc);
+    }
+}
+
+static void layout_children(LogViewer *lv) {
+    if (!lv || !lv->hwnd || !lv->edit_hwnd) return;
+
+    RECT rc;
+    GetClientRect(lv->hwnd, &rc);
+    const int pad = scale_du(LOG_PAD_DU, lv->dpi);
+    const int bar = scale_du(LOG_BAR_DU, lv->dpi);
+    const int gap = scale_du(LOG_GAP_DU, lv->dpi);
+
+    int w = rc.right - 2 * pad;
+    int h = rc.bottom - 2 * pad - bar - gap;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+
+    MoveWindow(lv->edit_hwnd, pad, pad, w, h, TRUE);
+    InvalidateRect(lv->hwnd, NULL, TRUE);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Window procedure                                                           */
+/* ------------------------------------------------------------------------- */
+
 static int query_window_dpi(HWND hwnd) {
     typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
     HMODULE huser = GetModuleHandleW(L"user32.dll");
@@ -385,14 +697,6 @@ static int query_window_dpi(HWND hwnd) {
     return dpi;
 }
 
-static HFONT create_dpi_font(int dpi) {
-    if (dpi <= 0) dpi = 96;
-    int height = -MulDiv(10, dpi, 72);
-    return CreateFontW(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-}
-
 static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     LogViewer *lv = (LogViewer *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
@@ -401,19 +705,30 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lparam;
         lv = (LogViewer *)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)lv);
+        lv->hwnd = hwnd;
+        lv->dpi = query_window_dpi(hwnd);
 
         HMENU menubar = CreateMenu();
+        HMENU extra = CreatePopupMenu();
         bool menu_attached = false;
         if (menubar) {
             AppendMenuW(menubar, MF_STRING, LOG_BTN_CLEAR_ID,
                         i18n_tr(L"清空日志", L"Clear Log"));
             AppendMenuW(menubar, MF_STRING, LOG_BTN_OPEN_ID,
                         i18n_tr(L"用外部编辑器打开", L"Open in External Editor"));
+            if (extra) {
+                AppendMenuW(extra, MF_STRING, LOG_BTN_END_ID,
+                            i18n_tr(L"跳到最新", L"Jump to Latest"));
+                AppendMenuW(extra, MF_STRING, LOG_BTN_COPY_ID,
+                            i18n_tr(L"复制全部", L"Copy All"));
+                AppendMenuW(menubar, MF_POPUP, (UINT_PTR)extra, i18n_tr(L"编辑", L"Edit"));
+            }
             if (SetMenu(hwnd, menubar)) {
                 menu_attached = true;
             } else {
                 DestroyMenu(menubar);
                 menubar = NULL;
+                extra = NULL;
             }
         }
 
@@ -432,30 +747,59 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             return -1;
         }
 
-        lv->font = create_dpi_font(query_window_dpi(hwnd));
-        if (lv->font) {
-            SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)lv->font, TRUE);
-        }
         SendMessageW(lv->edit_hwnd, EM_SETLIMITTEXT, LOG_EDIT_LIMIT_BYTES, 0);
+        SendMessageW(lv->edit_hwnd, EM_SETMARGINS,
+                     EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(scale_du(LOG_TEXT_MARGIN_DU, lv->dpi),
+                                scale_du(LOG_TEXT_MARGIN_DU, lv->dpi)));
 
-        lv->hwnd = hwnd;
+        theme_apply(lv);
+        layout_children(lv);
+
         lv->line_num = 1;
         lv->at_line_start = true;
         lv->has_real_content = false;
         lv->was_minimized = false;
+        lv->file_bytes = 0;
+        lv->follow = true;
         refresh_log_content(lv, true);
         SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
         return 0;
     }
 
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mmi = (MINMAXINFO *)lparam;
+        int dpi = (lv && lv->dpi > 0) ? lv->dpi : 96;
+        mmi->ptMinTrackSize.x = scale_du(LOG_MIN_W_DU, dpi);
+        mmi->ptMinTrackSize.y = scale_du(LOG_MIN_H_DU, dpi);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (lv) paint_frame(lv, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_CTLCOLORSTATIC:
+        if (lv && (HWND)lparam == lv->edit_hwnd) {
+            HDC hdc = (HDC)wparam;
+            SetTextColor(hdc, lv->theme.edit_text);
+            SetBkColor(hdc, lv->theme.edit_bg);
+            return (LRESULT)(lv->brush_edit ? lv->brush_edit : (HBRUSH)GetStockObject(WHITE_BRUSH));
+        }
+        break;
+
     case WM_DPICHANGED:
-        if (lv && lv->edit_hwnd) {
-            HFONT new_font = create_dpi_font((int)HIWORD(wparam));
-            if (new_font) {
-                SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)new_font, TRUE);
-                if (lv->font) DeleteObject(lv->font);
-                lv->font = new_font;
-            }
+        if (lv) {
+            lv->dpi = (int)HIWORD(wparam);
+            theme_apply(lv);
+            layout_children(lv);
             const RECT *suggested = (const RECT *)lparam;
             if (suggested) {
                 SetWindowPos(hwnd, NULL,
@@ -473,9 +817,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                 lv->was_minimized = true;
                 KillTimer(hwnd, LOG_REFRESH_TIMER_ID);
             } else {
-                if (lv->edit_hwnd) {
-                    MoveWindow(lv->edit_hwnd, 0, 0, LOWORD(lparam), HIWORD(lparam), TRUE);
-                }
+                layout_children(lv);
                 if (lv->was_minimized) {
                     lv->was_minimized = false;
                     refresh_log_content(lv, false);
@@ -486,19 +828,52 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         return 0;
 
     case WM_TIMER:
-        if (wparam == LOG_REFRESH_TIMER_ID && lv && !IsIconic(hwnd)) {
+        if (wparam == LOG_REFRESH_TIMER_ID && lv && !IsIconic(hwnd) && IsWindowVisible(hwnd)) {
             refresh_log_content(lv, false);
         }
         return 0;
 
     case WM_COMMAND:
-        if (lv && LOWORD(wparam) == LOG_BTN_CLEAR_ID) {
+        if (!lv) return 0;
+        if (HIWORD(wparam) == EN_VSCROLL) {
+            /* Keep the "following / paused" indicator in sync with the scrollbar. */
+            bool at_bottom = edit_is_at_bottom(lv->edit_hwnd);
+            if (at_bottom != lv->follow) {
+                lv->follow = at_bottom;
+                invalidate_status(lv);
+            }
+            return 0;
+        }
+        switch (LOWORD(wparam)) {
+        case LOG_BTN_CLEAR_ID:
             log_viewer_clear_file(lv, lv->log_path);
-        } else if (lv && LOWORD(wparam) == LOG_BTN_OPEN_ID) {
+            break;
+        case LOG_BTN_OPEN_ID:
             if (GetFileAttributesW(lv->log_path) != INVALID_FILE_ATTRIBUTES) {
                 url_scheme_open_path(lv->log_path);
             }
+            break;
+        case LOG_BTN_END_ID: {
+            int end_len = GetWindowTextLengthW(lv->edit_hwnd);
+            SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
+            SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
+            SetFocus(lv->edit_hwnd);
+            lv->follow = true;
+            invalidate_status(lv);
+            break;
         }
+        case LOG_BTN_COPY_ID:
+            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
+            SendMessageW(lv->edit_hwnd, WM_COPY, 0, 0);
+            SendMessageW(lv->edit_hwnd, EM_SETSEL, -1, 0);
+            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+            break;
+        }
+        return 0;
+
+    case WM_SETFOCUS:
+        if (lv && lv->edit_hwnd) SetFocus(lv->edit_hwnd);
         return 0;
 
     case WM_CLOSE:
@@ -509,10 +884,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         KillTimer(hwnd, LOG_REFRESH_TIMER_ID);
         if (lv) {
             HWND owner = lv->owner_hwnd;
-            if (lv->font) {
-                DeleteObject(lv->font);
-                lv->font = NULL;
-            }
+            theme_release(lv);
             lv->edit_hwnd = NULL;
             lv->hwnd = NULL;
             lv->last_offset.QuadPart = 0;
@@ -520,10 +892,12 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             lv->last_mtime.dwHighDateTime = 0;
             lv->tail_hash = 0;
             lv->tail_hash_len = 0;
-            lv->line_num = 1;
+            lv->file_bytes = 0;
+                    lv->line_num = 1;
             lv->at_line_start = true;
             lv->has_real_content = false;
             lv->was_minimized = false;
+            lv->follow = true;
             if (owner && IsWindow(owner)) {
                 PostMessageW(owner, WM_APP_LOG_CLOSED, 0, 0);
             }
@@ -533,6 +907,10 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
+
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                 */
+/* ------------------------------------------------------------------------- */
 
 void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (!lv || !log_path) return;
@@ -572,7 +950,7 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
                                        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
                                        LR_SHARED);
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hbrBackground = NULL; /* painted in WM_PAINT */
         wc.lpszClassName = LOG_VIEWER_CLASS;
         if (RegisterClassExW(&wc)) {
             g_class_registered = true;
@@ -588,15 +966,17 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->was_minimized = false;
+    lv->file_bytes = 0;
+    lv->follow = true;
 
     int dpi = query_window_dpi(NULL);
-    int w = MulDiv(820, dpi, 96);
-    int h = MulDiv(480, dpi, 96);
+    int w = MulDiv(860, dpi, 96);
+    int h = MulDiv(500, dpi, 96);
 
     HWND hwnd = CreateWindowExW(
         0, LOG_VIEWER_CLASS,
-        i18n_tr(L"Aria2 运行日志 (aria2.log)", L"Aria2 Log (aria2.log)"),
-        WS_OVERLAPPEDWINDOW,
+        i18n_tr(L"Aria2 运行日志 · aria2.log", L"Aria2 Log · aria2.log"),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, w, h,
         NULL, NULL, hinst, lv);
     if (hwnd) {
@@ -636,12 +1016,16 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
     }
     CloseHandle(hfile);
 
-    if (ok && lv && lv->edit_hwnd) {
-        lv->last_offset.QuadPart = 0;
-        lv->last_mtime = cleared_mtime;
-        lv->tail_hash = 0;
-        lv->tail_hash_len = 0;
-        reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
+    if (ok) {
+        if (lv && lv->edit_hwnd) {
+            lv->last_offset.QuadPart = 0;
+            lv->last_mtime = cleared_mtime;
+            lv->tail_hash = 0;
+            lv->tail_hash_len = 0;
+            lv->file_bytes = 0;
+            reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
+        }
+        if (lv) invalidate_status(lv);
     }
     return ok;
 }

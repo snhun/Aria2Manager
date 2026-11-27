@@ -11,8 +11,9 @@ IDI_APP_ICON         ICON "app.ico"
 IDI_APP_STOPPED_ICON ICON "app_stopped.ico"
 
 /* Single manifest source of truth for every build path (CMake, make, .bat).
-   The assemblyIdentity version stays static on purpose: the VERSIONINFO block
-   below carries the real, build-time version. */
+   It is stored minified (no indentation/comments) because it is embedded byte for
+   byte into the executable; the real version lives in the VERSIONINFO block below,
+   while the assemblyIdentity version is intentionally static. */
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
