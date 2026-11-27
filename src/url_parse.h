@@ -29,7 +29,15 @@ size_t aria2_percent_decode(const char *src, size_t src_len, char *dst, size_t d
 /* Normalize a decoded Windows path (slashes, drive prefix, quotes, UNC). */
 void aria2_normalize_win_path(char *path);
 
-/* Parse a key=value line from aria2.conf. */
+/*
+ * Split one aria2.conf line into its trimmed key and value.
+ * Skips a UTF-8 BOM, surrounding blanks, a trailing CR/LF and one pair of
+ * wrapping double quotes. Returns false for blank/comment/malformed lines.
+ */
+bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
+                           char *out_val, size_t val_cap);
+
+/* Parse a key=value line from aria2.conf and copy the value of `target_key`. */
 bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_val, size_t out_cap);
 
 /* Sanitize a raw tracker list into a clean comma-separated string. */

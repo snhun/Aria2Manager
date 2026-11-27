@@ -1,3 +1,6 @@
+/* Aria2Manager resources (UTF-8; every string below is Chinese + ASCII).
+   Keep a comment above #pragma code_page so the input/output code pages stay in
+   sync (rc.exe/llvm-rc both warn when the pragma is the very first thing). */
 #pragma code_page(65001)
 #include <winresrc.h>
 #include "../src/resource.h"
@@ -7,11 +10,10 @@
 IDI_APP_ICON         ICON "app.ico"
 IDI_APP_STOPPED_ICON ICON "app_stopped.ico"
 
-#ifdef USE_GENERATED_MANIFEST
-1 24 "generated_app.manifest"
-#else
+/* Single manifest source of truth for every build path (CMake, make, .bat).
+   The assemblyIdentity version stays static on purpose: the VERSIONINFO block
+   below carries the real, build-time version. */
 1 24 "app.manifest"
-#endif
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION APP_VER_MAJOR,APP_VER_MINOR,APP_VER_PATCH,0

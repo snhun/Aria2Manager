@@ -40,6 +40,9 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ inputs.version }}".Trim().TrimStart('v')
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$ver' (expected MAJOR.MINOR.PATCH, e.g. 1.0.0)"
+          }
           "CLEAN_VER=$ver" >> $env:GITHUB_ENV
           cmake -B build -A x64 -DAPP_VERSION="$ver"
           cmake --build build --config Release --verbose

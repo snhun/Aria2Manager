@@ -41,7 +41,8 @@ bool i18n_is_zh(void) {
 }
 
 static void reclaim_idle_memory(void) {
-    HeapCompact(GetProcessHeap(), 0);
+    /* Trim resident pages only: HeapCompact() cannot return memory to the OS and
+       costs a full heap walk, so it is deliberately not used here. */
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
@@ -128,8 +129,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (g_app.cleaned_up) return 0;
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
         aria2_proc_reset_backoff(&g_app.proc);
-        if (!aria2_proc_is_running(&g_app.proc)) {
-            aria2_proc_start(&g_app.proc);
+        if (!aria2_proc_is_running(&g_app.proc) && !aria2_proc_start(&g_app.proc)) {
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"Aria2 启动失败", L"Aria2 Failed to Start"),
+                              i18n_tr(L"无法启动同目录 aria2c.exe，请确认文件存在且配置正确。",
+                                      L"Could not start aria2c.exe from the app folder. Check the file and its config."),
+                              true);
         }
         tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
         schedule_idle_mem_trim(hwnd);
@@ -157,6 +162,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             tray_show_balloon(&g_app.tray,
                               i18n_tr(L"BT Tracker 更新成功", L"BT Trackers Updated"),
                               msg_buf, false);
+        } else if (wparam == TRACKER_UPDATE_NO_CONF) {
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"未找到配置文件", L"Config File Not Found"),
+                              i18n_tr(L"同目录下不存在 aria2.conf，BT Tracker 列表未写入。",
+                                      L"aria2.conf was not found in the app folder; the tracker list was not written."),
+                              true);
         } else {
             tray_show_balloon(&g_app.tray,
                               i18n_tr(L"BT Tracker 更新失败", L"BT Tracker Update Failed"),
@@ -172,7 +183,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (wparam == IDT_RESTART_BACKOFF) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             if (!g_app.cleaned_up) {
-                aria2_proc_start(&g_app.proc);
+                bool gave_up = false;
+                if (!aria2_proc_start(&g_app.proc)) {
+                    /* Keep the recovery loop alive instead of going silent forever. */
+                    DWORD retry_ms = aria2_proc_on_start_failed(&g_app.proc, &gave_up);
+                    if (retry_ms > 0) {
+                        SetTimer(hwnd, IDT_RESTART_BACKOFF, retry_ms, NULL);
+                    } else if (gave_up) {
+                        tray_show_balloon(&g_app.tray,
+                                          i18n_tr(L"Aria2 启动失败", L"Aria2 Failed to Start"),
+                                          i18n_tr(L"无法启动同目录 aria2c.exe，已暂停自动重启。",
+                                                  L"Could not start aria2c.exe from the app folder; auto-restart paused."),
+                                          true);
+                    }
+                }
                 tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
                 schedule_idle_mem_trim(hwnd);
             }
@@ -215,6 +239,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_UPDATE_TRACKERS:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
+            if (!g_app.proc.conf_exists) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"未找到配置文件", L"Config File Not Found"),
+                                  i18n_tr(L"同目录下不存在 aria2.conf，无法写入 BT Tracker 列表。",
+                                          L"aria2.conf was not found in the app folder, so the tracker list cannot be written."),
+                                  true);
+                break;
+            }
+            if (tracker_updater_is_busy()) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"BT Tracker 更新", L"Updating BT Trackers"),
+                                  i18n_tr(L"上一次更新尚未完成，请稍候。",
+                                          L"The previous update is still running, please wait."),
+                                  false);
+                break;
+            }
             if (tracker_updater_start_async(hwnd, &g_app.proc)) {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"BT Tracker 更新", L"Updating BT Trackers"),
@@ -242,20 +282,43 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                   i18n_tr(L"日志已清空", L"Log Cleared"),
                                   i18n_tr(L"aria2.log 已成功清空。", L"aria2.log has been cleared."),
                                   false);
-            }
-            break;
-
-        case IDM_TOGGLE_AUTOSTART:
-            autostart_set_enabled(!autostart_is_enabled());
-            break;
-
-        case IDM_REGISTER_SCHEME:
-            if (url_scheme_is_registered()) {
-                url_scheme_unregister();
             } else {
-                url_scheme_register();
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"无法清空日志", L"Could Not Clear Log"),
+                                  i18n_tr(L"aria2.log 不存在、正被占用或没有写入权限。",
+                                          L"aria2.log does not exist, is in use, or is not writable."),
+                                  true);
             }
             break;
+
+        case IDM_TOGGLE_AUTOSTART: {
+            bool enable = !autostart_is_enabled();
+            if (!autostart_set_enabled(enable)) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"开机自启动设置失败", L"Auto-Start Could Not Be Changed"),
+                                  i18n_tr(L"无法写入当前用户的注册表启动项（HKCU\\...\\Run）。",
+                                          L"Could not write the per-user Run registry value (HKCU\\...\\Run)."),
+                                  true);
+            }
+            break;
+        }
+
+        case IDM_REGISTER_SCHEME: {
+            bool ok;
+            if (url_scheme_is_registered()) {
+                ok = url_scheme_unregister();
+            } else {
+                ok = url_scheme_register();
+            }
+            if (!ok) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"aria2:// 协议注册失败", L"aria2:// Registration Failed"),
+                                  i18n_tr(L"无法写入 HKCU\\Software\\Classes\\aria2 注册表项。",
+                                          L"Could not write the HKCU\\Software\\Classes\\aria2 registry key."),
+                                  true);
+            }
+            break;
+        }
 
         case IDM_EXIT:
             shutdown_and_exit(hwnd);

@@ -8,7 +8,7 @@
 - **开箱即用与自动清理**：启动自动加载同目录 `aria2.conf`（自动补建缺失的 `input-file` 会话文件）并以无控制台模式运行 `aria2c.exe`；退出时先通过本机 JSON-RPC 优雅刷盘 `aria2.session`，再结合 Win32 Job Object 确保无残留进程。
 - **极致性能与低占用**：纯 C11 + Win32 API（零第三方依赖），启用 Windows 10/11 EcoQoS 效率模式与共享图标句柄，`winhttp.dll` 按需动态加载并即时卸载，MSVC 延迟加载 `ws2_32.dll` / `ole32.dll`，常驻内存约 0.5–1.5 MB、空闲 CPU 0%。
 - **极速日志查看器 (`aria2.log`)**：双击托盘图标或点击菜单秒开/秒关（不重启 Aria2、无 `conhost.exe`），默认自动换行并内嵌零开销逻辑行号 `[0001]`，每 1 秒元数据预检增量读取末尾 64 KB，关闭即释放内存，支持一键清空日志。
-- **一键更新 BT Tracker**：托盘右键手动从 [cf.trackerslist.com/all_aria2.txt](https://cf.trackerslist.com/all_aria2.txt) 异步拉取最新列表，原子写入 `aria2.conf` 的 `bt-tracker=` 字段并通过本机 JSON-RPC 立即热生效。
+- **一键更新 BT Tracker**：托盘右键手动从 [cf.trackerslist.com/all_aria2.txt](https://cf.trackerslist.com/all_aria2.txt) 异步拉取最新列表，原子写入 `aria2.conf` 的 `bt-tracker=` 字段并通过本机 JSON-RPC 立即热生效（会拒绝在缺少 `aria2.conf` 时凭空新建配置）。
 - **全中文托盘与免管理员注册**：提供运行/停止双状态文件与托盘图标，支持开机自启动、打开下载目录、编辑配置及免管理员权限注册 `aria2://` 协议。
 
 ### 编译与使用
@@ -24,7 +24,7 @@
 - **Automatic Startup & Clean Shutdown**: Launches `aria2c.exe` silently (`CREATE_NO_WINDOW`, zero `conhost.exe`) using the same-directory `aria2.conf` (auto-creating a missing `input-file` session file). On exit, flushes `aria2.session` gracefully via local JSON-RPC and guarantees zero orphan processes via Win32 Job Objects.
 - **Minimal Footprint & EcoQoS**: Pure C11 + Win32 API with zero third-party dependencies, Windows 10/11 EcoQoS Efficiency Mode, `LR_SHARED` icon handles, on-demand `winhttp.dll` load/unload, and MSVC `/DELAYLOAD` for `ws2_32.dll` and `ole32.dll` (~0.5–1.5 MB idle working set, 0% idle CPU).
 - **Instant `aria2.log` Viewer**: Double-click the tray icon to open/close in milliseconds without restarting Aria2. Features default word-wrap, zero-overhead inline logical line numbers (`[0001]`), 1-second metadata pre-check incremental 64 KB tailing, immediate memory reclaim on close, and one-click log clearing.
-- **One-Click BT Tracker Update**: Asynchronously fetches [cf.trackerslist.com/all_aria2.txt](https://cf.trackerslist.com/all_aria2.txt) via WinHTTP, atomically updates `bt-tracker=` in `aria2.conf`, and hot-applies it live via local JSON-RPC.
+- **One-Click BT Tracker Update**: Asynchronously fetches [cf.trackerslist.com/all_aria2.txt](https://cf.trackerslist.com/all_aria2.txt) via WinHTTP, atomically updates `bt-tracker=` in `aria2.conf`, and hot-applies it live via local JSON-RPC (refuses to create a config file from scratch when `aria2.conf` is missing).
 - **Tray Controls & No-Admin Registration**: Dual running/stopped icons, Chinese tray menu, boot auto-start (`HKCU`), download folder shortcut, config editor, and per-user `aria2://` URL scheme registration without UAC elevation.
 
 ### Build & Usage

@@ -1,0 +1,18 @@
+# Build artifacts (MSVC / MinGW / CMake / make)
+build/
+dist/
+*.exe
+*.obj
+*.res
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+test_url_parse
+
+# Local runtime files
+aria2.conf
+aria2.log
+aria2.session
+aria2.conf.tmp

@@ -157,7 +157,12 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                 int cut_target = cur_len / 2;
                 int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)cut_target, 0);
                 int cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
-                if (cut_idx <= 0) cut_idx = cut_target;
+                if (cut_idx <= 0) {
+                    cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)cut_line, 0);
+                }
+                if (cut_idx <= 0) {
+                    cut_idx = cut_target;
+                }
                 trimmed_chars = cut_idx;
                 trimmed_lines = cut_line + 1;
                 SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
@@ -398,13 +403,17 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)lv);
 
         HMENU menubar = CreateMenu();
+        bool menu_attached = false;
         if (menubar) {
             AppendMenuW(menubar, MF_STRING, LOG_BTN_CLEAR_ID,
                         i18n_tr(L"清空日志", L"Clear Log"));
             AppendMenuW(menubar, MF_STRING, LOG_BTN_OPEN_ID,
                         i18n_tr(L"用外部编辑器打开", L"Open in External Editor"));
-            if (!SetMenu(hwnd, menubar)) {
+            if (SetMenu(hwnd, menubar)) {
+                menu_attached = true;
+            } else {
                 DestroyMenu(menubar);
+                menubar = NULL;
             }
         }
 
@@ -416,6 +425,10 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
             0, 0, rc.right - rc.left, rc.bottom - rc.top, hwnd, NULL, cs->hInstance, NULL);
         if (!lv->edit_hwnd) {
+            if (menu_attached) {
+                SetMenu(hwnd, NULL);
+                DestroyMenu(menubar);
+            }
             return -1;
         }
 

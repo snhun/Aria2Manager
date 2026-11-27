@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!-- Single manifest for every build path (CMake / make / .bat).
+       The identity version is intentionally static; the real version lives in
+       the VERSIONINFO resource generated from src/version.h. -->
   <assemblyIdentity
       version="1.0.0.0"
       processorArchitecture="*"

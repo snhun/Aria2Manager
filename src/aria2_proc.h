@@ -10,7 +10,6 @@ typedef struct Aria2Proc {
     HANDLE          job_handle;
     HANDLE          process_handle;
     HANDLE          wait_handle;
-    DWORD           process_id;
     ULONGLONG       last_start_tick;
     DWORD           backoff_ms;
     unsigned int    consecutive_failures;
@@ -38,13 +37,13 @@ typedef struct Aria2Proc {
 
 void  aria2_set_process_ecoqos(HANDLE hproc, bool enable);
 bool  aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd);
-void  aria2_proc_reload_conf_cache(Aria2Proc *ctx);
 void  aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
 void  aria2_proc_reset_backoff(Aria2Proc *ctx);
 bool  aria2_proc_start(Aria2Proc *ctx);
 void  aria2_proc_stop(Aria2Proc *ctx);
 bool  aria2_proc_restart(Aria2Proc *ctx);
 DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up);
+DWORD aria2_proc_on_start_failed(Aria2Proc *ctx, bool *out_gave_up);
 bool  aria2_proc_is_running(const Aria2Proc *ctx);
 void  aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap);
 bool  aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv);

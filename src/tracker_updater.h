@@ -10,6 +10,7 @@
 #define TRACKER_UPDATE_FAILED       0
 #define TRACKER_UPDATE_CONF_ONLY    1
 #define TRACKER_UPDATE_APPLIED      2
+#define TRACKER_UPDATE_NO_CONF      3
 
 /*
  * Asynchronously fetch https://cf.trackerslist.com/all_aria2.txt via WinHTTP,

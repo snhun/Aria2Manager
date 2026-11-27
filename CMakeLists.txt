@@ -18,12 +18,6 @@ project(Aria2Manager VERSION ${APP_VERSION_CLEAN} LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/res/app.manifest.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated_app.manifest"
-    @ONLY
-)
-
 add_executable(Aria2Manager WIN32
     src/main.c
     src/aria2_proc.c
@@ -33,10 +27,6 @@ add_executable(Aria2Manager WIN32
     src/url_scheme.c
     src/tray.c
     res/app.rc
-)
-
-target_include_directories(Aria2Manager PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
 target_compile_definitions(Aria2Manager PRIVATE
@@ -49,7 +39,6 @@ target_compile_definitions(Aria2Manager PRIVATE
     APP_VER_MAJOR=${APP_VER_MAJOR}
     APP_VER_MINOR=${APP_VER_MINOR}
     APP_VER_PATCH=${APP_VER_PATCH}
-    USE_GENERATED_MANIFEST
 )
 
 target_link_libraries(Aria2Manager PRIVATE

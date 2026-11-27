@@ -268,8 +268,9 @@ bool aria2_parse_url_utf8(const char *url, Aria2UrlCommand *out_cmd) {
     return true;
 }
 
-bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_val, size_t out_cap) {
-    if (!line || !target_key || !out_val || out_cap == 0) return false;
+bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
+                           char *out_val, size_t val_cap) {
+    if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return false;
 
     if (has_utf8_bom_cstr(line)) {
         line += 3;
@@ -285,12 +286,10 @@ bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_v
     while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
 
     size_t key_len = (size_t)(key_end - line);
-    if (key_len != strlen(target_key)) return false;
-    for (size_t i = 0; i < key_len; ++i) {
-        if (tolower((unsigned char)line[i]) != tolower((unsigned char)target_key[i])) {
-            return false;
-        }
-    }
+    if (key_len == 0 || key_len + 1 > key_cap) return false;
+
+    memcpy(out_key, line, key_len);
+    out_key[key_len] = '\0';
 
     const char *val = eq + 1;
     while (*val == ' ' || *val == '\t') val++;
@@ -306,10 +305,33 @@ bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_v
     }
 
     size_t val_len = (size_t)(val_end - val);
-    if (val_len + 1 > out_cap) return false;
+    if (val_len + 1 > val_cap) return false;
 
     memcpy(out_val, val, val_len);
     out_val[val_len] = '\0';
+    return true;
+}
+
+bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_val, size_t out_cap) {
+    if (!line || !target_key || !out_val || out_cap == 0) return false;
+
+    char key[96];
+    char val[1024];
+    if (!aria2_conf_split_line(line, key, sizeof(key), val, sizeof(val))) {
+        return false;
+    }
+
+    size_t key_len = strlen(key);
+    if (key_len != strlen(target_key)) return false;
+    for (size_t i = 0; i < key_len; ++i) {
+        if (tolower((unsigned char)key[i]) != tolower((unsigned char)target_key[i])) {
+            return false;
+        }
+    }
+
+    size_t val_len = strlen(val);
+    if (val_len + 1 > out_cap) return false;
+    memcpy(out_val, val, val_len + 1);
     return true;
 }
 

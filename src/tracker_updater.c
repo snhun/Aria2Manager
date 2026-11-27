@@ -274,7 +274,14 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     return ok;
 }
 
-static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *trackers) {
+/*
+ * Rewrite `bt-tracker=` in aria2.conf atomically. Returns false without touching
+ * the disk when the file does not exist: writing a fresh conf that only contains
+ * bt-tracker would silently drop --enable-rpc (and every other user setting) on
+ * the next start.
+ */
+static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *trackers, bool *out_no_conf) {
+    if (out_no_conf) *out_no_conf = false;
     if (is_aborted()) return false;
 
     char *old_conf = NULL;
@@ -304,7 +311,12 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
             old_conf[old_len] = '\0';
         }
         CloseHandle(hfile);
-    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+    } else {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            if (out_no_conf) *out_no_conf = true;
+            return false;
+        }
         return false;
     }
 
@@ -374,19 +386,25 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
 
     char *raw = NULL;
     size_t raw_len = 0;
-    if (fetch_https_text(&raw, &raw_len) && !is_aborted()) {
+    bool fetched = fetch_https_text(&raw, &raw_len);
+    if (fetched && !is_aborted()) {
         char *clean = (char *)malloc(raw_len + 1);
         if (clean) {
             tracker_count = aria2_sanitize_trackers(raw, raw_len, clean, raw_len + 1);
-            if (tracker_count > 0 && write_updated_conf_atomic(job->conf_path, clean) && !is_aborted()) {
-                bool rpc_ok = job->can_rpc &&
-                              aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
-                status = rpc_ok ? TRACKER_UPDATE_APPLIED : TRACKER_UPDATE_CONF_ONLY;
+            if (tracker_count > 0 && !is_aborted()) {
+                bool no_conf = false;
+                if (write_updated_conf_atomic(job->conf_path, clean, &no_conf) && !is_aborted()) {
+                    bool rpc_ok = job->can_rpc &&
+                                  aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
+                    status = rpc_ok ? TRACKER_UPDATE_APPLIED : TRACKER_UPDATE_CONF_ONLY;
+                } else if (no_conf) {
+                    status = TRACKER_UPDATE_NO_CONF;
+                }
             }
             free(clean);
         }
-        free(raw);
     }
+    free(raw);
 
     HWND hwnd = job->notify_hwnd;
     free(job);
@@ -399,7 +417,7 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
 }
 
 bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
-    if (!notify_hwnd || !proc || is_aborted()) return false;
+    if (!notify_hwnd || !proc || proc->conf_path[0] == L'\0' || is_aborted()) return false;
     if (InterlockedCompareExchange(&g_updating, 1, 0) != 0) {
         return false;
     }
