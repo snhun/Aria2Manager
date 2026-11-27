@@ -19,8 +19,8 @@ void aria2_normalize_win_path(char *path);
 bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
                            char *out_val, size_t val_cap);
 
-/* Parse a key=value line from aria2.conf and copy the value of `target_key`. */
-bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_val, size_t out_cap);
+/* Case-insensitive, exact-length comparison of two aria2.conf keys. */
+bool aria2_conf_key_equals(const char *key, const char *name);
 
 /* Sanitize a raw tracker list into a clean comma-separated string. */
 size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, size_t out_cap);

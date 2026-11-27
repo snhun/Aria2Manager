@@ -211,7 +211,7 @@ static void reset_conf_derived(Aria2Proc *ctx, bool has_conf) {
 }
 
 static bool key_is(const char *key, const char *name) {
-    return _stricmp(key, name) == 0;
+    return aria2_conf_key_equals(key, name);
 }
 
 static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {

@@ -119,27 +119,16 @@ bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
     return true;
 }
 
-bool aria2_parse_conf_line(const char *line, const char *target_key, char *out_val, size_t out_cap) {
-    if (!line || !target_key || !out_val || out_cap == 0) return false;
-
-    char key[96];
-    char val[1024];
-    if (!aria2_conf_split_line(line, key, sizeof(key), val, sizeof(val))) {
-        return false;
-    }
-
-    size_t key_len = strlen(key);
-    if (key_len != strlen(target_key)) return false;
-    for (size_t i = 0; i < key_len; ++i) {
-        if (tolower((unsigned char)key[i]) != tolower((unsigned char)target_key[i])) {
+bool aria2_conf_key_equals(const char *key, const char *name) {
+    if (!key || !name) return false;
+    while (*key != '\0' && *name != '\0') {
+        if (tolower((unsigned char)*key) != tolower((unsigned char)*name)) {
             return false;
         }
+        ++key;
+        ++name;
     }
-
-    size_t val_len = strlen(val);
-    if (val_len + 1 > out_cap) return false;
-    memcpy(out_val, val, val_len + 1);
-    return true;
+    return *key == '\0' && *name == '\0';
 }
 
 static bool is_valid_tracker_token(const char *tok, size_t tok_len) {

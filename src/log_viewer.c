@@ -118,6 +118,18 @@ static void apply_edit_theme(HWND edit, bool dark) {
     FreeLibrary(hux);
 }
 
+static void iswap_brush(HBRUSH *slot, HBRUSH fresh) {
+    if (!fresh) return;              /* keep the working brush if GDI failed */
+    if (*slot) DeleteObject(*slot);
+    *slot = fresh;
+}
+
+static void iswap_font(HFONT *slot, HFONT fresh) {
+    if (!fresh) return;
+    if (*slot) DeleteObject(*slot);
+    *slot = fresh;
+}
+
 static void theme_release(LogViewer *lv) {
     if (lv->brush_edit)  { DeleteObject(lv->brush_edit);  lv->brush_edit = NULL; }
     if (lv->brush_win)   { DeleteObject(lv->brush_win);   lv->brush_win = NULL; }
@@ -127,23 +139,35 @@ static void theme_release(LogViewer *lv) {
     if (lv->font_ui)     { DeleteObject(lv->font_ui);     lv->font_ui = NULL; }
 }
 
+/*
+ * Build the new GDI objects first, install them, and only then delete the old
+ * ones: the edit control keeps using lv->font until WM_SETFONT is processed, so
+ * deleting it up front would leave a dangling handle for that window.
+ */
 static void theme_apply(LogViewer *lv) {
-    theme_release(lv);
     theme_resolve(&lv->theme);
 
-    lv->brush_edit  = CreateSolidBrush(lv->theme.edit_bg);
-    lv->brush_win   = CreateSolidBrush(lv->theme.win_bg);
-    lv->brush_bar   = CreateSolidBrush(lv->theme.bar_bg);
-    lv->brush_frame = CreateSolidBrush(lv->theme.frame);
-    lv->font        = create_font(L"Consolas", 10, FW_NORMAL, lv->dpi, true);
-    lv->font_ui     = create_font(L"Segoe UI", 9, FW_NORMAL, lv->dpi, false);
+    HBRUSH new_edit  = CreateSolidBrush(lv->theme.edit_bg);
+    HBRUSH new_win   = CreateSolidBrush(lv->theme.win_bg);
+    HBRUSH new_bar   = CreateSolidBrush(lv->theme.bar_bg);
+    HBRUSH new_frame = CreateSolidBrush(lv->theme.frame);
+    HFONT  new_font  = create_font(L"Consolas", 10, FW_NORMAL, lv->dpi, true);
+    HFONT  new_ui    = create_font(L"Segoe UI", 9, FW_NORMAL, lv->dpi, false);
 
+    if (lv->edit_hwnd && new_font) {
+        SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)new_font, TRUE);
+    }
     if (lv->edit_hwnd) {
-        if (lv->font) {
-            SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)lv->font, TRUE);
-        }
         apply_edit_theme(lv->edit_hwnd, lv->theme.dark);
     }
+
+    iswap_brush(&lv->brush_edit, new_edit);
+    iswap_brush(&lv->brush_win, new_win);
+    iswap_brush(&lv->brush_bar, new_bar);
+    iswap_brush(&lv->brush_frame, new_frame);
+    iswap_font(&lv->font, new_font);
+    iswap_font(&lv->font_ui, new_ui);
+
     if (lv->hwnd) {
         apply_title_theme(lv->hwnd, lv->theme.dark);
         InvalidateRect(lv->hwnd, NULL, TRUE);
@@ -665,6 +689,15 @@ static void paint_frame(LogViewer *lv, HDC hdc) {
     }
 }
 
+/* Text inset inside the edit control; depends on DPI, so re-applied on changes. */
+static void apply_text_margins(LogViewer *lv) {
+    if (!lv || !lv->edit_hwnd) return;
+    int margin = scale_du(LOG_TEXT_MARGIN_DU, lv->dpi);
+    SendMessageW(lv->edit_hwnd, EM_SETMARGINS,
+                 EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELPARAM(margin, margin));
+}
+
 static void layout_children(LogViewer *lv) {
     if (!lv || !lv->hwnd || !lv->edit_hwnd) return;
 
@@ -760,10 +793,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         }
 
         SendMessageW(lv->edit_hwnd, EM_SETLIMITTEXT, LOG_EDIT_LIMIT_BYTES, 0);
-        SendMessageW(lv->edit_hwnd, EM_SETMARGINS,
-                     EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                     MAKELPARAM(scale_du(LOG_TEXT_MARGIN_DU, lv->dpi),
-                                scale_du(LOG_TEXT_MARGIN_DU, lv->dpi)));
+        apply_text_margins(lv);
 
         theme_apply(lv);
         layout_children(lv);
@@ -811,6 +841,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         if (lv) {
             lv->dpi = (int)HIWORD(wparam);
             theme_apply(lv);
+            apply_text_margins(lv);
             layout_children(lv);
             const RECT *suggested = (const RECT *)lparam;
             if (suggested) {

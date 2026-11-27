@@ -7,31 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void test_conf_parser(void) {
-    char val[256];
-
-    assert(aria2_parse_conf_line("dir=D:/Downloads/Aria2\r\n", "dir", val, sizeof(val)));
-    assert(strcmp(val, "D:/Downloads/Aria2") == 0);
-
-    assert(aria2_parse_conf_line("  DIR = \"C:\\My Downloads\"  \n", "dir", val, sizeof(val)));
-    assert(strcmp(val, "C:\\My Downloads") == 0);
-
-    assert(aria2_parse_conf_line("\xEF\xBB\xBF" "rpc-listen-port=6801\r\n", "rpc-listen-port", val, sizeof(val)));
-    assert(strcmp(val, "6801") == 0);
-
-    assert(!aria2_parse_conf_line("# dir=C:/Ignored", "dir", val, sizeof(val)));
-    assert(!aria2_parse_conf_line("max-concurrent-downloads=5", "dir", val, sizeof(val)));
-
-    /* Keys are matched case-insensitively but never by prefix. */
-    assert(!aria2_parse_conf_line("directory=C:/Other", "dir", val, sizeof(val)));
-    assert(!aria2_parse_conf_line("dir-extra=C:/Other", "dir", val, sizeof(val)));
-
-    /* Too-small output buffer must be refused instead of truncated. */
-    char tiny[8];
-    assert(!aria2_parse_conf_line("dir=C:/Downloads/Aria2", "dir", tiny, sizeof(tiny)));
-    assert(aria2_parse_conf_line("dir=C:/a", "dir", tiny, sizeof(tiny)));
-    assert(strcmp(tiny, "C:/a") == 0);
-}
 
 static void test_conf_splitter(void) {
     char key[64];
@@ -50,6 +25,11 @@ static void test_conf_splitter(void) {
     assert(strcmp(key, "bt-tracker") == 0);
     assert(val[0] == '\0');
 
+    /* A UTF-8 BOM at the start of a line is skipped, values keep their case. */
+    assert(aria2_conf_split_line("\xEF\xBB\xBF" "rpc-listen-port=6801\r\n", key, sizeof(key), val, sizeof(val)));
+    assert(strcmp(key, "rpc-listen-port") == 0);
+    assert(strcmp(val, "6801") == 0);
+
     assert(!aria2_conf_split_line("   \t\r\n", key, sizeof(key), val, sizeof(val)));
     assert(!aria2_conf_split_line("   # dir=C:/x", key, sizeof(key), val, sizeof(val)));
     assert(!aria2_conf_split_line("no-equals-sign", key, sizeof(key), val, sizeof(val)));
@@ -66,6 +46,22 @@ static void test_conf_splitter(void) {
     assert(strcmp(val, "C:/a b") == 0);
     assert(aria2_conf_split_line("dir=\"\"quoted\"\"", key, sizeof(key), val, sizeof(val)));
     assert(strcmp(val, "\"quoted\"") == 0);
+}
+
+static void test_conf_key_equals(void) {
+    assert(aria2_conf_key_equals("dir", "dir"));
+    assert(aria2_conf_key_equals("DIR", "dir"));
+    assert(aria2_conf_key_equals("Rpc-Listen-Port", "rpc-listen-port"));
+
+    /* Length must match exactly: no prefix or suffix matches. */
+    assert(!aria2_conf_key_equals("directory", "dir"));
+    assert(!aria2_conf_key_equals("dir-extra", "dir"));
+    assert(!aria2_conf_key_equals("di", "dir"));
+    assert(!aria2_conf_key_equals("", "dir"));
+    assert(!aria2_conf_key_equals("dir", ""));
+    assert(aria2_conf_key_equals("", ""));
+    assert(!aria2_conf_key_equals(NULL, "dir"));
+    assert(!aria2_conf_key_equals("dir", NULL));
 }
 
 static void test_tracker_sanitizer_and_conf_updater(void) {
@@ -213,8 +209,8 @@ static void test_json_escape(void) {
 
 int main(void) {
     test_path_normalization();
-    test_conf_parser();
     test_conf_splitter();
+    test_conf_key_equals();
     test_tracker_sanitizer_and_conf_updater();
     test_tracker_edge_cases();
     test_conf_updater_edge_cases();
