@@ -1,6 +1,7 @@
 #include "tray.h"
 #include "i18n.h"
 #include "resource.h"
+#include "version.h"
 
 #include <shellapi.h>
 #include <stdio.h>
@@ -152,6 +153,7 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                 i18n_tr(L"开机自启动", L"Start with Windows"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"Aria2Manager v" APP_VERSION_WSTR);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, i18n_tr(L"退出", L"Exit"));
 
     POINT pt;

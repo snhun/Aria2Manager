@@ -1,4 +1,4 @@
-#include "url_parse.h"
+#include "conf_text.h"
 
 #include <ctype.h>
 #include <stdint.h>
@@ -7,8 +7,6 @@
 #define TRACKER_HASH_SLOTS      1024U
 #define TRACKER_HASH_MASK       (TRACKER_HASH_SLOTS - 1U)
 #define TRACKER_HASH_MAX_LOAD   768U
-
-
 
 static bool has_utf8_bom_len(const char *s, size_t len) {
     return len >= 3 &&
@@ -22,7 +20,6 @@ static bool has_utf8_bom_cstr(const char *s) {
            (unsigned char)s[1] == 0xBB &&
            (unsigned char)s[2] == 0xBF;
 }
-
 
 void aria2_normalize_win_path(char *path) {
     if (!path || !*path) return;
@@ -77,9 +74,6 @@ void aria2_normalize_win_path(char *path) {
         path[--write_idx] = '\0';
     }
 }
-
-
-
 
 bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
                            char *out_val, size_t val_cap) {

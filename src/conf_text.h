@@ -1,5 +1,5 @@
-#ifndef ARIA2_URL_PARSE_H
-#define ARIA2_URL_PARSE_H
+#ifndef ARIA2_CONF_TEXT_H
+#define ARIA2_CONF_TEXT_H
 
 #include <stddef.h>
 #include <stdbool.h>
@@ -36,4 +36,4 @@ size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap);
 }
 #endif
 
-#endif /* ARIA2_URL_PARSE_H */
+#endif /* ARIA2_CONF_TEXT_H */

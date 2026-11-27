@@ -1,6 +1,6 @@
 #include "tracker_updater.h"
 #include "resource.h"
-#include "url_parse.h"
+#include "conf_text.h"
 #include "version.h"
 
 #include <winhttp.h>

@@ -3,7 +3,7 @@
 
 #include "aria2_proc.h"
 #include "resource.h"
-#include "url_parse.h"
+#include "conf_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>

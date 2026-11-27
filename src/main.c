@@ -10,9 +10,9 @@
 #include "i18n.h"
 #include "log_viewer.h"
 #include "resource.h"
+#include "shell_open.h"
 #include "tracker_updater.h"
 #include "tray.h"
-#include "shell_open.h"
 
 #define IDLE_MEM_TRIM_DELAY_MS  5000UL
 #define TRAY_RETRY_INTERVAL_MS  1500UL
@@ -406,6 +406,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
                           dump_msg, true);
+    } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
+        /* Without RPC the process can only be killed on exit, which may lose the
+           unsaved part of aria2.session - worth saying once per run. */
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"aria2.conf 未启用 enable-rpc", L"enable-rpc Is Off in aria2.conf"),
+                          i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
+                                  L"aria2c will be terminated on exit; unsaved session progress may be lost."),
+                          true);
     }
 
     set_efficiency_mode(true);

@@ -1,4 +1,4 @@
-#include "../src/url_parse.h"
+#include "../src/conf_text.h"
 
 /* Keep assert() active even when the compiler is invoked with -DNDEBUG. */
 #undef NDEBUG
@@ -6,9 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-
-
 
 static void test_conf_parser(void) {
     char val[256];

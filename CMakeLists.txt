@@ -30,7 +30,7 @@ if(WIN32)
         src/crash.c
         src/log_viewer.c
         src/tracker_updater.c
-        src/url_parse.c
+        src/conf_text.c
         src/shell_open.c
         src/tray.c
         res/app.rc
@@ -83,15 +83,15 @@ endif()
 # ---------------------------------------------------------------------------
 enable_testing()
 
-add_executable(test_url_parse
-    tests/test_url_parse.c
-    src/url_parse.c
+add_executable(test_conf_text
+    tests/test_conf_text.c
+    src/conf_text.c
 )
 
 if(MSVC)
-    target_compile_options(test_url_parse PRIVATE /W4)
+    target_compile_options(test_conf_text PRIVATE /W4)
 else()
-    target_compile_options(test_url_parse PRIVATE -Wall -Wextra)
+    target_compile_options(test_conf_text PRIVATE -Wall -Wextra)
 endif()
 
-add_test(NAME url_parse COMMAND test_url_parse)
+add_test(NAME conf_text COMMAND test_conf_text)
