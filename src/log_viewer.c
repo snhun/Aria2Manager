@@ -1,7 +1,7 @@
 #include "log_viewer.h"
 #include "i18n.h"
 #include "resource.h"
-#include "url_scheme.h"
+#include "shell_open.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -862,7 +862,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             break;
         case LOG_BTN_OPEN_ID:
             if (GetFileAttributesW(lv->log_path) != INVALID_FILE_ATTRIBUTES) {
-                url_scheme_open_path(lv->log_path);
+                shell_open_path(lv->log_path);
             }
             break;
         case LOG_BTN_END_ID: {

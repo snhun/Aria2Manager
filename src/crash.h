@@ -7,10 +7,11 @@
 
 /*
  * Installs a top-level exception filter that writes a minidump before the
- * process dies. `fallback_dir` is used only when %LOCALAPPDATA% is unavailable.
+ * process dies. Dumps live in `<app_dir>\crashdumps` so the program stays
+ * portable: nothing is ever written outside its own folder.
  * Also remembers whether a dump from an earlier run is already present.
  */
-void crash_handler_install(const WCHAR *fallback_dir);
+void crash_handler_install(const WCHAR *app_dir);
 
 /* True when at least one dump from a previous run exists in the dump folder. */
 bool crash_handler_has_previous_dump(void);

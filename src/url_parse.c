@@ -8,23 +8,7 @@
 #define TRACKER_HASH_MASK       (TRACKER_HASH_SLOTS - 1U)
 #define TRACKER_HASH_MAX_LOAD   768U
 
-static int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
 
-static bool starts_with_ci(const char *str, const char *prefix) {
-    while (*prefix) {
-        if (tolower((unsigned char)*str) != tolower((unsigned char)*prefix)) {
-            return false;
-        }
-        str++;
-        prefix++;
-    }
-    return true;
-}
 
 static bool has_utf8_bom_len(const char *s, size_t len) {
     return len >= 3 &&
@@ -39,36 +23,6 @@ static bool has_utf8_bom_cstr(const char *s) {
            (unsigned char)s[2] == 0xBF;
 }
 
-size_t aria2_percent_decode(const char *src, size_t src_len, char *dst, size_t dst_cap, bool query_mode) {
-    if (!src || !dst || dst_cap == 0) {
-        return (size_t)-1;
-    }
-
-    size_t out = 0;
-    for (size_t i = 0; i < src_len; ++i) {
-        if (out + 1 >= dst_cap) {
-            dst[out] = '\0';
-            return (size_t)-1;
-        }
-        if (src[i] == '%' && i + 2 < src_len) {
-            int hi = hex_val(src[i + 1]);
-            int lo = hex_val(src[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                unsigned char decoded = (unsigned char)((hi << 4) | lo);
-                if (decoded == 0) {
-                    dst[out] = '\0';
-                    return (size_t)-1;
-                }
-                dst[out++] = (char)decoded;
-                i += 2;
-                continue;
-            }
-        }
-        dst[out++] = (query_mode && src[i] == '+') ? ' ' : src[i];
-    }
-    dst[out] = '\0';
-    return out;
-}
 
 void aria2_normalize_win_path(char *path) {
     if (!path || !*path) return;
@@ -124,149 +78,8 @@ void aria2_normalize_win_path(char *path) {
     }
 }
 
-static bool is_safe_absolute_win_path(const char *path) {
-    if (!path || !*path) return false;
 
-    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
-        if (*p < 0x20 || *p == 0x7F) return false;
-    }
 
-    const char *scan = NULL;
-    if (isalpha((unsigned char)path[0]) && path[1] == ':' && path[2] == '\\') {
-        scan = path + 3;
-    } else if (path[0] == '\\' && path[1] == '\\') {
-        const char *host = path + 2;
-        if (*host == '\0' || *host == '\\') return false;
-        const char *slash = strchr(host, '\\');
-        if (!slash) return false;
-        size_t host_len = (size_t)(slash - host);
-        if ((host_len == 1 && (host[0] == '?' || host[0] == '.')) ||
-            (host_len == 2 && host[0] == '.' && host[1] == '.')) {
-            return false;
-        }
-        const char *share = slash + 1;
-        if (*share == '\0') return false;
-        const char *next = strchr(share, '\\');
-        size_t share_len = next ? (size_t)(next - share) : strlen(share);
-        if (share_len == 0 ||
-            (share_len == 1 && share[0] == '.') ||
-            (share_len == 2 && share[0] == '.' && share[1] == '.')) {
-            return false;
-        }
-        scan = next ? (next + 1) : (share + share_len);
-    } else {
-        return false;
-    }
-
-    const char *comp = scan;
-    while (*comp) {
-        const char *sep = strchr(comp, '\\');
-        size_t clen = sep ? (size_t)(sep - comp) : strlen(comp);
-        if (clen == 2 && comp[0] == '.' && comp[1] == '.') return false;
-        if (!sep) break;
-        comp = sep + 1;
-    }
-    return true;
-}
-
-static const char *find_query_param(const char *query, size_t query_len, const char *key, size_t *out_val_len) {
-    size_t key_len = strlen(key);
-    const char *p = query;
-    const char *end = query + query_len;
-
-    while (p < end) {
-        const char *amp = (const char *)memchr(p, '&', (size_t)(end - p));
-        size_t seg_len = amp ? (size_t)(amp - p) : (size_t)(end - p);
-        if (seg_len > key_len && starts_with_ci(p, key) && p[key_len] == '=') {
-            *out_val_len = seg_len - key_len - 1;
-            return p + key_len + 1;
-        }
-        if (!amp) break;
-        p = amp + 1;
-    }
-    return NULL;
-}
-
-bool aria2_parse_url_utf8(const char *url, Aria2UrlCommand *out_cmd) {
-    if (!url || !out_cmd) return false;
-    memset(out_cmd, 0, sizeof(*out_cmd));
-
-    while (*url && (isspace((unsigned char)*url) || *url == '"')) url++;
-
-    if (!starts_with_ci(url, "aria2://")) {
-        return false;
-    }
-    const char *p = url + 8;
-
-    Aria2UrlAction action = ARIA2_ACTION_NONE;
-    if (starts_with_ci(p, "start") &&
-        (p[5] == '\0' || p[5] == '/' || p[5] == '?' || p[5] == '#' ||
-         p[5] == '"' || isspace((unsigned char)p[5]))) {
-        out_cmd->action = ARIA2_ACTION_START;
-        return true;
-    } else if (starts_with_ci(p, "browse") && (p[6] == '/' || p[6] == '?')) {
-        action = ARIA2_ACTION_BROWSE;
-        p += 6;
-    } else if (starts_with_ci(p, "open") && (p[4] == '/' || p[4] == '?')) {
-        action = ARIA2_ACTION_OPEN;
-        p += 4;
-    } else {
-        return false;
-    }
-
-    size_t raw_len = strlen(p);
-    while (raw_len > 0 && (isspace((unsigned char)p[raw_len - 1]) || p[raw_len - 1] == '"')) {
-        raw_len--;
-    }
-
-    const char *hash = (const char *)memchr(p, '#', raw_len);
-    if (hash) {
-        raw_len = (size_t)(hash - p);
-    }
-
-    const char *payload = NULL;
-    size_t payload_len = 0;
-    bool query_mode = false;
-
-    if (raw_len > 0 && *p == '?') {
-        payload = find_query_param(p + 1, raw_len - 1, "path", &payload_len);
-        query_mode = true;
-    } else if (raw_len > 0 && *p == '/') {
-        if (raw_len >= 2 && p[1] == '?') {
-            payload = find_query_param(p + 2, raw_len - 2, "path", &payload_len);
-            query_mode = true;
-        } else {
-            payload = p + 1;
-            payload_len = raw_len - 1;
-            const char *q = (const char *)memchr(payload, '?', payload_len);
-            if (q) payload_len = (size_t)(q - payload);
-        }
-    }
-
-    if (!payload || payload_len == 0) {
-        return false;
-    }
-
-    while (payload_len > 0 && (isspace((unsigned char)payload[payload_len - 1]) || payload[payload_len - 1] == '"')) {
-        payload_len--;
-    }
-    if (payload_len == 0) {
-        return false;
-    }
-
-    if (aria2_percent_decode(payload, payload_len, out_cmd->target_utf8, sizeof(out_cmd->target_utf8), query_mode) == (size_t)-1) {
-        return false;
-    }
-
-    aria2_normalize_win_path(out_cmd->target_utf8);
-    if (!is_safe_absolute_win_path(out_cmd->target_utf8)) {
-        out_cmd->target_utf8[0] = '\0';
-        return false;
-    }
-
-    out_cmd->action = action;
-    return true;
-}
 
 bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
                            char *out_val, size_t val_cap) {

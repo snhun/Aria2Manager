@@ -7,7 +7,7 @@
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
 
-#define CRASH_DUMPS_TO_KEEP 3
+#define CRASH_DUMPS_TO_KEEP 2
 #define CRASH_NAME_PREFIX   L"crash-"
 
 /* "crash-YYYYMMDD-HHMMSS.dmp" */
@@ -169,20 +169,14 @@ static bool set_dir_from(const WCHAR *base, const WCHAR *suffix) {
     return true;
 }
 
-void crash_handler_install(const WCHAR *fallback_dir) {
+void crash_handler_install(const WCHAR *app_dir) {
     s_dir[0] = L'\0';
+    if (!app_dir || !*app_dir) return;
 
-    WCHAR base[MAX_PATH];
-    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        set_dir_from(base, L"\\Aria2Manager");
-    }
-    if (s_dir[0] == L'\0' && fallback_dir && *fallback_dir) {
-        set_dir_from(fallback_dir, L"\\crashdumps");
-    }
-    if (s_dir[0] == L'\0') return;
+    /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%. */
+    if (!set_dir_from(app_dir, L"\\crashdumps")) return;
 
-    /* The parent (LOCALAPPDATA / the app folder) always exists; one call is enough. */
+    /* The parent (the app folder) exists; one call is enough for the child. */
     CreateDirectoryW(s_dir, NULL);
 
     WIN32_FIND_DATAW fd;

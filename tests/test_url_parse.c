@@ -7,86 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void test_start_urls(void) {
-    Aria2UrlCommand cmd;
 
-    assert(aria2_parse_url_utf8("aria2://start", &cmd));
-    assert(cmd.action == ARIA2_ACTION_START);
 
-    assert(aria2_parse_url_utf8("ARIA2://START/", &cmd));
-    assert(cmd.action == ARIA2_ACTION_START);
-
-    assert(aria2_parse_url_utf8("\"aria2://start\"", &cmd));
-    assert(cmd.action == ARIA2_ACTION_START);
-
-    assert(aria2_parse_url_utf8("  aria2://start  ", &cmd));
-    assert(cmd.action == ARIA2_ACTION_START);
-
-    assert(aria2_parse_url_utf8("aria2://start#top", &cmd));
-    assert(cmd.action == ARIA2_ACTION_START);
-}
-
-static void test_browse_urls(void) {
-    Aria2UrlCommand cmd;
-
-    assert(aria2_parse_url_utf8(
-        "aria2://browse/D:/Downloads/My%20Folder/%E6%B5%8B%E8%AF%95%E6%96%87%E4%BB%B6.zip",
-        &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strcmp(cmd.target_utf8, "D:\\Downloads\\My Folder\\\xE6\xB5\x8B\xE8\xAF\x95\xE6\x96\x87\xE4\xBB\xB6.zip") == 0);
-
-    assert(aria2_parse_url_utf8("aria2://browse//C%3A/Users/Test/a+b.iso", &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strcmp(cmd.target_utf8, "C:\\Users\\Test\\a+b.iso") == 0);
-
-    assert(aria2_parse_url_utf8("aria2://browse///C:/Users/Test/file.iso#section", &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strcmp(cmd.target_utf8, "C:\\Users\\Test\\file.iso") == 0);
-
-    assert(aria2_parse_url_utf8("aria2://browse?path=E%3A%5CVideo%20Files%5Cclip.mp4#frag", &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strcmp(cmd.target_utf8, "E:\\Video Files\\clip.mp4") == 0);
-
-    assert(aria2_parse_url_utf8("aria2://browse/%5C%5CNAS%5CShare%5Cmovie.mkv", &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strcmp(cmd.target_utf8, "\\\\NAS\\Share\\movie.mkv") == 0);
-
-    /* Triple leading backslash UNC must fold cleanly to \\NAS\Share\file */
-    assert(aria2_parse_url_utf8("aria2://browse/%5C%5C%5CNAS%5CShare%5Cmovie.mkv", &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strcmp(cmd.target_utf8, "\\\\NAS\\Share\\movie.mkv") == 0);
-
-    char long_url[1024];
-    strcpy(long_url, "aria2://browse/C:/");
-    for (int i = 0; i < 30; ++i) {
-        strcat(long_url, "subdir_12345/");
-    }
-    strcat(long_url, "final.bin");
-    assert(aria2_parse_url_utf8(long_url, &cmd));
-    assert(cmd.action == ARIA2_ACTION_BROWSE);
-    assert(strlen(cmd.target_utf8) > 300);
-}
-
-static void test_open_and_security_rejection(void) {
-    Aria2UrlCommand cmd;
-
-    assert(aria2_parse_url_utf8("aria2://open/C:/Downloads/readme.pdf", &cmd));
-    assert(cmd.action == ARIA2_ACTION_OPEN);
-    assert(strcmp(cmd.target_utf8, "C:\\Downloads\\readme.pdf") == 0);
-
-    assert(!aria2_parse_url_utf8("http://example.com", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://browse/", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://unknown/test", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://open/C:/evil.exe%00.txt", &cmd));
-    /* Reject relative paths, drive-relative paths, traversal, device namespaces, control chars */
-    assert(!aria2_parse_url_utf8("aria2://open/aria2c.exe", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://open/C:relative.exe", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://open/C:/Downloads/../../Windows/System32/calc.exe", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://browse/%5C%5C.%5CPhysicalDrive0", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://browse/%5C%5C%3F%5CC%3A%5CWindows", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://browse/%5C%5CNAS", &cmd));
-    assert(!aria2_parse_url_utf8("aria2://open/C:/Downloads/bad%0Aname.txt", &cmd));
-}
 
 static void test_conf_parser(void) {
     char val[256];
@@ -293,9 +215,6 @@ static void test_json_escape(void) {
 }
 
 int main(void) {
-    test_start_urls();
-    test_browse_urls();
-    test_open_and_security_rejection();
     test_path_normalization();
     test_conf_parser();
     test_conf_splitter();

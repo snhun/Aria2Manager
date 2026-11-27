@@ -1,7 +1,6 @@
 #include "tray.h"
 #include "i18n.h"
 #include "resource.h"
-#include "url_scheme.h"
 
 #include <shellapi.h>
 #include <stdio.h>
@@ -115,7 +114,6 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
 
     bool running = aria2_proc_is_running(proc);
     tray_update_status(tray, running);
-    bool registered = url_scheme_is_registered();
     bool autostart = autostart_is_enabled();
     bool exe_exists = (proc->aria2_exe[0] != L'\0' &&
                        GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
@@ -152,9 +150,6 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),
                 IDM_TOGGLE_AUTOSTART,
                 i18n_tr(L"开机自启动", L"Start with Windows"));
-    AppendMenuW(menu, MF_STRING | (registered ? MF_CHECKED : MF_UNCHECKED),
-                IDM_REGISTER_SCHEME,
-                i18n_tr(L"注册 aria2:// 协议", L"Register aria2:// Protocol"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, i18n_tr(L"退出", L"Exit"));

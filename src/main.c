@@ -1,6 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shellapi.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,7 +12,7 @@
 #include "resource.h"
 #include "tracker_updater.h"
 #include "tray.h"
-#include "url_scheme.h"
+#include "shell_open.h"
 
 #define IDLE_MEM_TRIM_DELAY_MS  5000UL
 #define TRAY_RETRY_INTERVAL_MS  1500UL
@@ -150,21 +149,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
     }
 
-    case WM_APP_ENSURE_RUNNING:
-        if (g_app.cleaned_up) return 0;
-        KillTimer(hwnd, IDT_RESTART_BACKOFF);
-        aria2_proc_reset_backoff(&g_app.proc);
-        if (!aria2_proc_is_running(&g_app.proc) && !aria2_proc_start(&g_app.proc)) {
-            tray_show_balloon(&g_app.tray,
-                              i18n_tr(L"Aria2 启动失败", L"Aria2 Failed to Start"),
-                              i18n_tr(L"无法启动同目录 aria2c.exe，请确认文件存在且配置正确。",
-                                      L"Could not start aria2c.exe from the app folder. Check the file and its config."),
-                              true);
-        }
-        tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
-        schedule_idle_mem_trim(hwnd);
-        return 0;
-
     case WM_APP_TRACKERS_DONE: {
         if (g_app.cleaned_up) return 0;
         tracker_updater_reap_thread();
@@ -236,13 +220,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_OPEN_DOWNLOAD_DIR: {
             WCHAR dl_dir[MAX_PATH];
             aria2_proc_get_download_dir(&g_app.proc, dl_dir, MAX_PATH);
-            url_scheme_open_path(dl_dir);
+            shell_open_path(dl_dir);
             break;
         }
         case IDM_EDIT_CONFIG:
             if (g_app.proc.conf_path[0] != L'\0' &&
                 GetFileAttributesW(g_app.proc.conf_path) != INVALID_FILE_ATTRIBUTES) {
-                url_scheme_open_path(g_app.proc.conf_path);
+                shell_open_path(g_app.proc.conf_path);
             } else {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"未找到配置文件", L"Config File Not Found"),
@@ -320,23 +304,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             break;
         }
 
-        case IDM_REGISTER_SCHEME: {
-            bool ok;
-            if (url_scheme_is_registered()) {
-                ok = url_scheme_unregister();
-            } else {
-                ok = url_scheme_register();
-            }
-            if (!ok) {
-                tray_show_balloon(&g_app.tray,
-                                  i18n_tr(L"aria2:// 协议注册失败", L"aria2:// Registration Failed"),
-                                  i18n_tr(L"无法写入 HKCU\\Software\\Classes\\aria2 注册表项。",
-                                          L"Could not write the HKCU\\Software\\Classes\\aria2 registry key."),
-                                  true);
-            }
-            break;
-        }
-
         case IDM_EXIT:
             shutdown_and_exit(hwnd);
             return 0;
@@ -376,51 +343,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     (void)hprev;
     (void)show;
-
-    bool launched_by_start_url = false;
-
-    if (cmdline && cmdline[0] != L'\0') {
-        int argc = 0;
-        LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-        if (argv) {
-            for (int i = 1; i < argc; ++i) {
-                if (_wcsicmp(argv[i], L"--register") == 0) {
-                    bool ok = url_scheme_register();
-                    LocalFree(argv);
-                    return ok ? 0 : 1;
-                } else if (_wcsicmp(argv[i], L"--unregister") == 0) {
-                    bool ok = url_scheme_unregister();
-                    LocalFree(argv);
-                    return ok ? 0 : 1;
-                } else if (_wcsnicmp(argv[i], L"aria2://", 8) == 0) {
-                    bool is_start = false;
-                    if (url_scheme_handle_cmdline(argv[i], &is_start)) {
-                        LocalFree(argv);
-                        return 0;
-                    }
-                    if (is_start) {
-                        launched_by_start_url = true;
-                    } else {
-                        LocalFree(argv);
-                        return 1;
-                    }
-                }
-            }
-            LocalFree(argv);
-        }
-    }
+    (void)cmdline;
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, kMutexName);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (launched_by_start_url) {
-            HWND existing = FindWindowW(kWindowClass, NULL);
-            if (existing) {
-                PostMessageW(existing, WM_APP_ENSURE_RUNNING, 0, 0);
-            }
-        }
         CloseHandle(mutex);
         return 0;
     }
+
+    /* A previous version registered a private aria2:// handler; drop it. */
+    shell_open_remove_legacy_scheme();
 
     SetProcessShutdownParameters(0x280, 0);
 

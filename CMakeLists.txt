@@ -31,7 +31,7 @@ if(WIN32)
         src/log_viewer.c
         src/tracker_updater.c
         src/url_parse.c
-        src/url_scheme.c
+        src/shell_open.c
         src/tray.c
         res/app.rc
     )
@@ -53,7 +53,6 @@ if(WIN32)
         gdi32
         shell32
         advapi32
-        ole32
         ws2_32
     )
 
@@ -64,7 +63,7 @@ if(WIN32)
         )
         target_link_options(Aria2Manager PRIVATE
             /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
-            /DELAYLOAD:ws2_32.dll /DELAYLOAD:ole32.dll
+            /DELAYLOAD:ws2_32.dll
         )
         set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
     else()

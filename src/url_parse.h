@@ -8,24 +8,6 @@
 extern "C" {
 #endif
 
-typedef enum Aria2UrlAction {
-    ARIA2_ACTION_NONE = 0,
-    ARIA2_ACTION_START,
-    ARIA2_ACTION_BROWSE,
-    ARIA2_ACTION_OPEN
-} Aria2UrlAction;
-
-typedef struct Aria2UrlCommand {
-    Aria2UrlAction action;
-    char target_utf8[4096]; /* Decoded, normalized Windows path (UTF-8) */
-} Aria2UrlCommand;
-
-/* Parse an aria2:// URL (UTF-8) into an Aria2UrlCommand. */
-bool aria2_parse_url_utf8(const char *url, Aria2UrlCommand *out_cmd);
-
-/* Decode percent-encoded UTF-8 string into dst (NUL-terminated). */
-size_t aria2_percent_decode(const char *src, size_t src_len, char *dst, size_t dst_cap, bool query_mode);
-
 /* Normalize a decoded Windows path (slashes, drive prefix, quotes, UNC). */
 void aria2_normalize_win_path(char *path);
 
