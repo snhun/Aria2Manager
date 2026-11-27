@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 
 set(APP_VERSION "1.0.0" CACHE STRING "Release version (MAJOR.MINOR.PATCH)")
 string(REGEX MATCH "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)" _ver_match "${APP_VERSION}")
@@ -87,6 +87,8 @@ add_executable(test_conf_text
     tests/test_conf_text.c
     src/conf_text.c
 )
+
+target_compile_definitions(test_conf_text PRIVATE _CRT_SECURE_NO_WARNINGS)
 
 if(MSVC)
     target_compile_options(test_conf_text PRIVATE /W4)
