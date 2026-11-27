@@ -12,7 +12,8 @@
 #define IDM_TOGGLE_LOG_VIEWER   2005
 #define IDM_CLEAR_LOG           2006
 #define IDM_TOGGLE_AUTOSTART    2007
-#define IDM_EXIT                2008
+#define IDM_OPEN_APP_DIR        2008
+#define IDM_EXIT                2009
 
 /* Custom Window Messages */
 #define WM_APP_TRAYICON         (WM_APP + 1)

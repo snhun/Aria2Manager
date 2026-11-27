@@ -292,6 +292,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             }
             break;
 
+        case IDM_OPEN_APP_DIR:
+            /* conf, log and crashdumps all live next to the executable */
+            shell_open_path(g_app.proc.base_dir);
+            break;
+
         case IDM_TOGGLE_AUTOSTART: {
             bool enable = !autostart_is_enabled();
             if (!autostart_set_enabled(enable)) {
@@ -350,9 +355,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         CloseHandle(mutex);
         return 0;
     }
-
-    /* A previous version registered a private aria2:// handler; drop it. */
-    shell_open_remove_legacy_scheme();
 
     SetProcessShutdownParameters(0x280, 0);
 

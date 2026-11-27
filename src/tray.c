@@ -146,6 +146,8 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                     : i18n_tr(L"查看运行日志 (aria2.log)", L"View Log (aria2.log)"));
     AppendMenuW(menu, MF_STRING, IDM_CLEAR_LOG,
                 i18n_tr(L"清空日志 (aria2.log)", L"Clear Log (aria2.log)"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_APP_DIR,
+                i18n_tr(L"打开程序目录", L"Open Program Folder"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),

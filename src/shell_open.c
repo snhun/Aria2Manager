@@ -3,9 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define LEGACY_SCHEME_KEY   L"Software\\Classes\\aria2"
-#define LEGACY_COMMAND_KEY  L"Software\\Classes\\aria2\\shell\\open\\command"
-
 void shell_open_path(const WCHAR *path) {
     if (!path || !*path) return;
 
@@ -49,28 +46,4 @@ void shell_open_path(const WCHAR *path) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
-}
-
-bool shell_open_remove_legacy_scheme(void) {
-    WCHAR exe_path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return false;
-
-    WCHAR expected[MAX_PATH + 32];
-    int n = _snwprintf(expected, sizeof(expected) / sizeof(WCHAR), L"\"%ls\" \"%%1\"", exe_path);
-    if (n < 0 || (size_t)n >= sizeof(expected) / sizeof(WCHAR)) return false;
-    expected[(sizeof(expected) / sizeof(WCHAR)) - 1] = L'\0';
-
-    WCHAR actual[MAX_PATH + 64] = {0};
-    DWORD cb = sizeof(actual);
-    if (RegGetValueW(HKEY_CURRENT_USER, LEGACY_COMMAND_KEY, NULL, RRF_RT_REG_SZ,
-                     NULL, actual, &cb) != ERROR_SUCCESS) {
-        return false;
-    }
-    if (_wcsicmp(actual, expected) != 0) {
-        return false; /* registered to some other tool - leave it alone */
-    }
-
-    LSTATUS st = RegDeleteTreeW(HKEY_CURRENT_USER, LEGACY_SCHEME_KEY);
-    return st == ERROR_SUCCESS;
 }

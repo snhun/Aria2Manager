@@ -11,12 +11,4 @@
  */
 void shell_open_path(const WCHAR *path);
 
-/*
- * Older versions registered a private `aria2://` protocol handler under HKCU.
- * That scheme is not an IANA-registered protocol and the feature is gone, so the
- * leftover key is removed when it still points at this executable.
- * Returns true when something was deleted.
- */
-bool shell_open_remove_legacy_scheme(void);
-
 #endif /* ARIA2_SHELL_OPEN_H */
