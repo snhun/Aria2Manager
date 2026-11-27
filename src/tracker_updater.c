@@ -1,5 +1,6 @@
 #include "tracker_updater.h"
 #include "resource.h"
+#include "sys_dll.h"
 #include "conf_text.h"
 #include "version.h"
 
@@ -7,10 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#define LOAD_LIBRARY_SEARCH_SYSTEM32        0x00000800
-#endif
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -118,10 +115,7 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
 
     if (is_aborted()) return false;
 
-    HMODULE hmod = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!hmod) {
-        hmod = LoadLibraryW(L"winhttp.dll");
-    }
+    HMODULE hmod = aria2_load_system_dll(L"winhttp.dll");
     if (!hmod) return false;
 
     PFN_WinHttpOpen               pOpen     = (PFN_WinHttpOpen)(ULONG_PTR)GetProcAddress(hmod, "WinHttpOpen");

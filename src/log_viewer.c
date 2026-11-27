@@ -2,6 +2,7 @@
 #include "i18n.h"
 #include "resource.h"
 #include "shell_open.h"
+#include "sys_dll.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,10 +30,6 @@
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED           0x02E0
-#endif
-
-#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
 
 static bool g_class_registered = false;
@@ -89,8 +86,7 @@ static HFONT create_font(const WCHAR *face, int points, int weight, int dpi, boo
 
 /* Best effort: ask DWM for a dark title bar (Win10 1809+ / Win11). */
 static void apply_title_theme(HWND hwnd, bool dark) {
-    HMODULE hdwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!hdwm) hdwm = LoadLibraryW(L"dwmapi.dll");
+    HMODULE hdwm = aria2_load_system_dll(L"dwmapi.dll");
     if (!hdwm) return;
 
     typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
@@ -108,7 +104,7 @@ static void apply_title_theme(HWND hwnd, bool dark) {
 
 /* Best effort: themed scrollbar (uxtheme is already resident in most sessions). */
 static void apply_edit_theme(HWND edit, bool dark) {
-    HMODULE hux = LoadLibraryW(L"uxtheme.dll");
+    HMODULE hux = aria2_load_system_dll(L"uxtheme.dll");
     if (!hux) return;
     typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
     PFN_SetWindowTheme set_theme = (PFN_SetWindowTheme)(ULONG_PTR)GetProcAddress(hux, "SetWindowTheme");

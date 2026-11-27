@@ -1,11 +1,8 @@
 #include "crash.h"
+#include "sys_dll.h"
 
 #include <stdio.h>
 #include <string.h>
-
-#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
-#endif
 
 #define CRASH_DUMPS_TO_KEEP 2
 #define CRASH_NAME_PREFIX   L"crash-"
@@ -111,8 +108,7 @@ static void prune_dumps(void) {
 /* ------------------------------------------------------------------------- */
 
 static void write_minidump(const WCHAR *path, EXCEPTION_POINTERS *ep) {
-    HMODULE hdbg = LoadLibraryExW(L"dbghelp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!hdbg) hdbg = LoadLibraryW(L"dbghelp.dll");
+    HMODULE hdbg = aria2_load_system_dll(L"dbghelp.dll");
     if (!hdbg) return;
 
     typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, int, void *, void *, void *);
