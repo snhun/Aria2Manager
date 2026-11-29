@@ -10,8 +10,18 @@
 
 #define LOG_VIEWER_CLASS        L"Aria2ManagerLogWnd"
 #define LOG_TAIL_MAX_BYTES      (64 * 1024)
-#define LOG_EDIT_LIMIT_BYTES    (256 * 1024)
+/* The edit control's limit counts characters (WCHARs), not bytes, so the
+   buffer is sized in characters: 256 K chars is 256 KB of ASCII text. */
+#define LOG_EDIT_LIMIT_CHARS    (256 * 1024)
 #define LOG_TRIM_THRESHOLD      (96 * 1024)
+/*
+ * Worst-case per-line growth when a chunk is rendered. format_line_prefix
+ * emits '[' + at most LOG_PREFIX_MAX_DIGITS digits + ']' + ' ', and a bare LF
+ * becomes CRLF for one more character. The static assertion below keeps the two
+ * constants in step: under-sizing this would let the render buffer overflow.
+ */
+#define LOG_PREFIX_MAX_DIGITS   10
+#define LOG_LINE_OVERHEAD_W     (LOG_PREFIX_MAX_DIGITS + 4)
 #define LOG_TAIL_HASH_BYTES     64U
 #define LOG_REFRESH_TIMER_ID    101
 #define LOG_REFRESH_INTERVAL_MS 1000
@@ -185,14 +195,14 @@ static uint64_t fnv1a_64(const char *data, size_t len) {
 
 /* "[0001] " - runs once per rendered line, so keep it allocation/CRT free. */
 static size_t format_line_prefix(WCHAR *dst, unsigned int line_num) {
-    WCHAR digits[10];
+    WCHAR digits[LOG_PREFIX_MAX_DIGITS];
     int n = 0;
     unsigned int v = line_num;
 
     do {
         digits[n++] = (WCHAR)(L'0' + (v % 10U));
         v /= 10U;
-    } while (v != 0U && n < 10);
+    } while (v != 0U && n < LOG_PREFIX_MAX_DIGITS);
     while (n < 4) {
         digits[n++] = L'0';
     }
@@ -289,6 +299,39 @@ static void invalidate_status(LogViewer *lv) {
     }
 }
 
+/*
+ * Drop whole leading lines until the text plus its per-line decoration fits
+ * `budget` characters. Callers pass a text that starts at a line boundary, so
+ * the result never splits a codepoint or a line.
+ */
+static void trim_head_to_budget(const WCHAR **text, size_t *len, size_t budget) {
+    size_t lines = 1;
+    for (size_t i = 0; i < *len; ++i) {
+        if ((*text)[i] == L'\n') lines++;
+    }
+
+    while (*len > 0) {
+        if (*len + lines * LOG_LINE_OVERHEAD_W + 1 <= budget) break;
+
+        const WCHAR *nl = NULL;
+        for (size_t i = 0; i < *len; ++i) {
+            if ((*text)[i] == L'\n') {
+                nl = *text + i + 1;
+                break;
+            }
+        }
+        if (!nl) {
+            /* One over-long line with no break: nothing whole can be kept. */
+            *text += *len;
+            *len = 0;
+            break;
+        }
+        *len -= (size_t)(nl - *text);
+        *text = nl;
+        lines--;
+    }
+}
+
 static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, bool append) {
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
@@ -311,37 +354,114 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, wbuf, wlen);
     wbuf[wlen] = L'\0';
 
-    size_t nl_count = 1;
-    for (int i = 0; i < wlen; ++i) {
-        if (wbuf[i] == L'\n') nl_count++;
+    bool do_append = append && lv->has_real_content;
+
+    /*
+     * Make room first, then decide how much of the new chunk to keep. The other
+     * order is subtly wrong: budgeting against the *untrimmed* control leaves
+     * only a few characters of room, so almost the entire chunk is dropped even
+     * though trimming the old text would have made space for all of it. The
+     * newest lines are the ones worth keeping, so old text gives way first.
+     */
+    DWORD sel_start = 0;
+    DWORD sel_end = 0;
+    int first_vis = 0;
+    bool auto_follow = false;
+    int trimmed_chars = 0;
+    int trimmed_lines = 0;
+    bool frozen = false;
+    if (do_append) {
+        /*
+         * EM_GETSEL takes a pointer to the start in wParam and a pointer to the
+         * end in lParam; its 16-bit packed return value is unusable past 65,535
+         * characters, which a 256 K buffer exceeds.
+         */
+        SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
+        first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+        auto_follow = (sel_start == sel_end) && edit_is_at_bottom(lv->edit_hwnd);
+
+        int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
+        if ((long long)cur_len + (long long)wlen > LOG_TRIM_THRESHOLD) {
+            /* Redraw stays off until the append below finishes: re-enabling it
+               here would repaint the half-updated control and then repaint again
+               once the new lines land. */
+            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
+            frozen = true;
+            while (cur_len > 0 && ((long long)cur_len + (long long)wlen) > LOG_TRIM_THRESHOLD) {
+                int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)(cur_len / 2), 0);
+                int cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
+                int cut_lines = cut_line + 1;
+                if (cut_idx <= 0) {
+                    cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)cut_line, 0);
+                    cut_lines = cut_line;
+                }
+                if (cut_idx <= 0) {
+                    /* One unbreakable line: fall back to a character cut so the
+                       control stays bounded instead of dropping the new lines. */
+                    cut_idx = cur_len / 2;
+                    cut_lines = 0;
+                    if (cut_idx <= 0) break;
+                }
+                SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
+                SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
+                cur_len = GetWindowTextLengthW(lv->edit_hwnd);
+                trimmed_chars += cut_idx;
+                trimmed_lines += cut_lines;
+            }
+        }
     }
 
-    size_t norm_cap = (size_t)wlen + nl_count * 20 + 32;
+    /* Never hand the control more than it will keep: it drops the overflow. */
+    size_t budget = LOG_EDIT_LIMIT_CHARS - 1;
+    if (do_append) {
+        int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
+        budget = ((size_t)cur_len < budget) ? (budget - (size_t)cur_len) : 0;
+    }
+
+    const WCHAR *head = wbuf;
+    size_t head_len = (size_t)wlen;
+    trim_head_to_budget(&head, &head_len, budget);
+
+    size_t nl_count = 1;
+    for (size_t i = 0; i < head_len; ++i) {
+        if (head[i] == L'\n') nl_count++;
+    }
+
+    size_t norm_cap = head_len + nl_count * LOG_LINE_OVERHEAD_W + 32;
     bool heap_norm = (norm_cap > sizeof(stack_norm) / sizeof(WCHAR));
     WCHAR *norm = heap_norm ? (WCHAR *)malloc(norm_cap * sizeof(WCHAR)) : stack_norm;
 
     if (norm) {
-        bool do_append = append && lv->has_real_content;
         if (!do_append) {
+            /* The prefix is a display counter, not a file offset: dropped lines
+               were never shown, so the first visible one is line 1 again. */
             lv->line_num = 1;
             lv->at_line_start = true;
         }
 
+        /*
+         * norm_cap is sized from a worst-case constant, but the loop below also
+         * stops on the real capacity: a future change to the prefix format must
+         * not be able to turn this into a heap overflow.
+         */
         size_t o = 0;
-        for (int i = 0; i < wlen; ++i) {
-            WCHAR ch = wbuf[i];
+        for (size_t i = 0; i < head_len; ++i) {
+            WCHAR ch = head[i];
             if (ch == L'\r') {
                 continue;
             }
             if (ch == L'\n') {
+                if (o + 2 >= norm_cap) break;
                 norm[o++] = L'\r';
                 norm[o++] = L'\n';
                 lv->at_line_start = true;
             } else {
                 if (lv->at_line_start) {
+                    if (o + LOG_LINE_OVERHEAD_W + 1 >= norm_cap) break;
                     o += format_line_prefix(norm + o, lv->line_num++);
                     lv->at_line_start = false;
                 }
+                if (o + 1 >= norm_cap) break;
                 norm[o++] = ch;
             }
         }
@@ -357,42 +477,18 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
             lv->follow = true;
         } else {
-            DWORD sel_start = 0, sel_end = 0;
-            SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
-            int first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
-            bool auto_follow = (sel_start == sel_end) && edit_is_at_bottom(lv->edit_hwnd);
-
             int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
-            int trimmed_chars = 0;
-            int trimmed_lines = 0;
-            int cut_idx = 0;
-            if (cur_len + (int)o > LOG_TRIM_THRESHOLD) {
-                int cut_target = cur_len / 2;
-                int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)cut_target, 0);
-                cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
-                if (cut_idx <= 0) {
-                    cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)cut_line, 0);
-                }
-                if (cut_idx <= 0) {
-                    cut_idx = cut_target;
-                }
-                trimmed_chars = cut_idx;
-                trimmed_lines = cut_line + 1;
-            }
 
             /* Only freeze (and repaint in one go) when the view actually shifts. */
-            bool freeze = (cut_idx > 0) || !auto_follow;
-            if (freeze) {
+            if (!auto_follow && !frozen) {
                 SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
+                frozen = true;
             }
 
-            if (cut_idx > 0) {
-                SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
-                SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
-                cur_len = GetWindowTextLengthW(lv->edit_hwnd);
-            }
             SendMessageW(lv->edit_hwnd, EM_SETSEL, cur_len, cur_len);
-            SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)norm);
+            if (o > 0) {
+                SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)norm);
+            }
 
             if (auto_follow) {
                 SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
@@ -406,7 +502,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                     SendMessageW(lv->edit_hwnd, EM_LINESCROLL, 0, (LPARAM)(target_vis - cur_vis));
                 }
             }
-            if (freeze) {
+            if (frozen) {
                 SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
             }
             lv->follow = auto_follow;
@@ -416,6 +512,12 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         invalidate_status(lv);
 
         if (heap_norm) free(norm);
+    } else if (frozen) {
+        /* Allocation failed after the control was frozen: never leave redraw
+           switched off, or the window would stop painting for the rest of the
+           session. */
+        SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(lv->edit_hwnd, NULL, TRUE);
     }
 
     if (heap_wbuf) free(wbuf);
@@ -788,7 +890,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             return -1;
         }
 
-        SendMessageW(lv->edit_hwnd, EM_SETLIMITTEXT, LOG_EDIT_LIMIT_BYTES, 0);
+        SendMessageW(lv->edit_hwnd, EM_SETLIMITTEXT, LOG_EDIT_LIMIT_CHARS, 0);
         apply_text_margins(lv);
 
         theme_apply(lv);
@@ -995,11 +1097,18 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
 
     if (lv->hwnd && IsWindow(lv->hwnd)) {
         if (path_changed) {
+            /* A different file may share the same size and mtime as the old one,
+               so every piece of cached identity has to go, including the creation
+               time used to detect rotation. */
             lv->last_offset.QuadPart = 0;
             lv->last_mtime.dwLowDateTime = 0;
             lv->last_mtime.dwHighDateTime = 0;
+            lv->last_creation.dwLowDateTime = 0;
+            lv->last_creation.dwHighDateTime = 0;
+            lv->have_creation = false;
             lv->tail_hash = 0;
             lv->tail_hash_len = 0;
+            lv->file_bytes = 0;
         }
         bool was_min = lv->was_minimized;
         ShowWindow(lv->hwnd, IsIconic(lv->hwnd) ? SW_RESTORE : SW_SHOW);
