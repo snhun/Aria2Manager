@@ -1,4 +1,6 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 
 #include "aria2_proc.h"
@@ -276,18 +278,22 @@ static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {
 
 static void reload_conf_cache(Aria2Proc *ctx) {
     if (!ctx) return;
-    ctx->conf_generation++;
 
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
+        ctx->conf_generation++;
         reset_conf_derived(ctx, false);
         return;
     }
 
-    reset_conf_derived(ctx, true);
-
     ULONGLONG fsize = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
+
+    /* An empty or oversized conf is accepted without parsing: the launch mode
+       only needs "a conf exists", and slurping >512 KB is not worth the memory.
+       The timestamps are recorded so the next refresh does not retry forever. */
     if (fsize == 0 || fsize > ARIA2_CONF_CACHE_MAX_BYTES) {
+        ctx->conf_generation++;
+        reset_conf_derived(ctx, true);
         ctx->conf_mtime = fad.ftLastWriteTime;
         ctx->conf_size_low = fad.nFileSizeLow;
         ctx->conf_size_high = fad.nFileSizeHigh;
@@ -298,8 +304,10 @@ static void reload_conf_cache(Aria2Proc *ctx) {
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile == INVALID_HANDLE_VALUE) {
-        /* Keep conf_exists (launch with --conf-path) and leave the timestamps at
-           zero so the next refresh retries instead of caching a failed read. */
+        /* Transient failure (sharing violation during an atomic rewrite, AV
+           scan, ...). Keep the previous cache *and* its timestamps untouched so
+           the next refresh retries, instead of wiping rpc-* and silently
+           downgrading the exit path to TerminateProcess. */
         return;
     }
 
@@ -315,12 +323,23 @@ static void reload_conf_cache(Aria2Proc *ctx) {
     bool read_ok = read_file_exact(hfile, buf, (DWORD)fsize, &bytes_read);
     CloseHandle(hfile);
 
-    if (read_ok && bytes_read > 0) {
-        parse_conf_text(ctx, buf, bytes_read);
-        ctx->conf_mtime = fad.ftLastWriteTime;
-        ctx->conf_size_low = fad.nFileSizeLow;
-        ctx->conf_size_high = fad.nFileSizeHigh;
+    /*
+     * Only a complete read is authoritative. A short read means the file shrank
+     * or the volume hiccuped; parsing the prefix would cache a half config
+     * (possibly losing enable-rpc / rpc-secret) and then pin those timestamps,
+     * so the damage would never be corrected. Leave the cache and retry.
+     */
+    if (!read_ok || bytes_read != (DWORD)fsize) {
+        if (use_heap) free(buf);
+        return;
     }
+
+    ctx->conf_generation++;
+    reset_conf_derived(ctx, true);
+    parse_conf_text(ctx, buf, bytes_read);
+    ctx->conf_mtime = fad.ftLastWriteTime;
+    ctx->conf_size_low = fad.nFileSizeLow;
+    ctx->conf_size_high = fad.nFileSizeHigh;
 
     if (use_heap) free(buf);
 }
@@ -347,7 +366,7 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
     }
 }
 
-void aria2_proc_reset_backoff(Aria2Proc *ctx) {
+static void aria2_proc_reset_backoff(Aria2Proc *ctx) {
     if (!ctx) return;
     ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
     ctx->consecutive_failures = 0;

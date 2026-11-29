@@ -1,7 +1,9 @@
 #ifndef ARIA2_PROC_H
 #define ARIA2_PROC_H
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <stdbool.h>
 
@@ -53,7 +55,6 @@ typedef struct Aria2Proc {
 void  aria2_set_process_ecoqos(HANDLE hproc, bool enable);
 bool  aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd);
 void  aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
-void  aria2_proc_reset_backoff(Aria2Proc *ctx);
 bool  aria2_proc_start(Aria2Proc *ctx);
 void  aria2_proc_stop(Aria2Proc *ctx);
 bool  aria2_proc_restart(Aria2Proc *ctx);
