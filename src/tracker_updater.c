@@ -21,6 +21,10 @@
 #define TRACKER_PATH                        L"/all_aria2.txt"
 #define MAX_TRACKER_BYTES                   (256 * 1024)
 #define MAX_CONF_BYTES                      (512 * 1024)
+/* Shutdown budget: the worker's own WinHTTP timeouts total 10 s, but the UI
+   thread must not block that long on exit. Whatever is still running then is
+   left to the process teardown. */
+#define TRACKER_CANCEL_WAIT_MS              2000UL
 
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpSetTimeouts)(HINTERNET, int, int, int, int);
@@ -57,12 +61,21 @@ bool tracker_updater_is_busy(void) {
     return InterlockedCompareExchange(&g_updating, 0, 0) != 0;
 }
 
+/*
+ * The worker thread closes its own handle contract here: the UI thread only
+ * ever closes a handle after the thread has signalled, and it NULLs the slot
+ * under g_cancel_lock first so cancel and reap can never both close it.
+ */
 void tracker_updater_reap_thread(void) {
-    if (g_worker_thread && !tracker_updater_is_busy() &&
-        WaitForSingleObject(g_worker_thread, 0) == WAIT_OBJECT_0) {
-        CloseHandle(g_worker_thread);
-        g_worker_thread = NULL;
-    }
+    if (!g_worker_thread || tracker_updater_is_busy()) return;
+    if (WaitForSingleObject(g_worker_thread, 0) != WAIT_OBJECT_0) return;
+
+    AcquireSRWLockExclusive(&g_cancel_lock);
+    HANDLE done = g_worker_thread;
+    g_worker_thread = NULL;
+    ReleaseSRWLockExclusive(&g_cancel_lock);
+
+    if (done) CloseHandle(done);
 }
 
 void tracker_updater_cancel(void) {
@@ -78,10 +91,24 @@ void tracker_updater_cancel(void) {
     }
     ReleaseSRWLockExclusive(&g_cancel_lock);
 
-    if (g_worker_thread) {
-        WaitForSingleObject(g_worker_thread, 2000);
-        CloseHandle(g_worker_thread);
-        g_worker_thread = NULL;
+    /*
+     * Wait *outside* the lock: the worker needs it to clear g_active_req on its
+     * way out, so holding it here would deadlock against the very thread we are
+     * waiting for. A timed-out worker is still owned by the process; leaking one
+     * handle during shutdown is strictly better than closing a live thread's
+     * handle and letting a later reap close the recycled one.
+     */
+    HANDLE thread = g_worker_thread;
+    if (thread) {
+        bool exited = (WaitForSingleObject(thread, TRACKER_CANCEL_WAIT_MS) == WAIT_OBJECT_0);
+        AcquireSRWLockExclusive(&g_cancel_lock);
+        if (g_worker_thread == thread) {
+            g_worker_thread = NULL;
+        } else {
+            exited = false; /* already reaped by the UI thread */
+        }
+        ReleaseSRWLockExclusive(&g_cancel_lock);
+        if (exited) CloseHandle(thread);
     }
 }
 
@@ -253,14 +280,26 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
+    /*
+     * Exactly one side closes hreq.
+     *  - Never published (already_aborted): cancel() cannot know about it, so
+     *    this side owns it.
+     *  - Published and still ours: unpublish and close.
+     *  - Published but cancel() already cleared the slot: cancel() closed it.
+     */
+    bool we_own_req = false;
     AcquireSRWLockExclusive(&g_cancel_lock);
-    HINTERNET req_to_close = already_aborted ? hreq : g_active_req;
-    g_active_req = NULL;
-    g_active_close = NULL;
+    if (already_aborted) {
+        we_own_req = true;
+    } else if (g_active_req == hreq) {
+        g_active_req = NULL;
+        g_active_close = NULL;
+        we_own_req = true;
+    }
     ReleaseSRWLockExclusive(&g_cancel_lock);
 
-    if (req_to_close) {
-        pClose(req_to_close);
+    if (we_own_req) {
+        pClose(hreq);
     }
     pClose(hconnect);
     pClose(hsession);
