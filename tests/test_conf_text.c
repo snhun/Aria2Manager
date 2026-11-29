@@ -207,6 +207,47 @@ static void test_json_escape(void) {
     assert(tiny[3] == '\0');
 }
 
+static void test_bom_short_buffers(void) {
+    char out[512];
+    char key[64];
+    char val[256];
+
+    /*
+     * Every BOM-aware entry point must tolerate inputs shorter than a BOM
+     * without reading past the buffer. The C-string callers rely on the
+     * short-circuited length test, the raw-buffer caller gets the real length.
+     */
+    char empty[1] = { '\0' };
+    assert(aria2_update_conf_key_in_memory(empty, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
+    assert(strcmp(out, "bt-tracker=udp://a:80\r\n") == 0);
+
+    char one_byte[2] = { (char)0xEF, '\0' };
+    assert(aria2_update_conf_key_in_memory(one_byte, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
+    assert((unsigned char)out[0] == 0xEF);
+    assert(strstr(out, "bt-tracker=udp://a:80") != NULL);
+
+    char two_bytes[3] = { (char)0xEF, (char)0xBB, '\0' };
+    assert(aria2_update_conf_key_in_memory(two_bytes, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
+    assert((unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBB);
+
+    /* A complete BOM is still recognised and preserved exactly once. */
+    assert(aria2_update_conf_key_in_memory("\xEF\xBB\xBF" "dir=D:/x\r\n", "bt-tracker", "udp://a:80",
+                                           out, sizeof(out)) != (size_t)-1);
+    assert(strcmp(out, "\xEF\xBB\xBF" "dir=D:/x\r\nbt-tracker=udp://a:80\r\n") == 0);
+
+    /* The per-line splitter follows the same rule. */
+    assert(!aria2_conf_split_line("", key, sizeof(key), val, sizeof(val)));
+    assert(!aria2_conf_split_line("\xEF", key, sizeof(key), val, sizeof(val)));
+    assert(!aria2_conf_split_line("\xEF\xBB", key, sizeof(key), val, sizeof(val)));
+    assert(aria2_conf_split_line("\xEF\xBB\xBF" "dir=D:/x", key, sizeof(key), val, sizeof(val)));
+    assert(strcmp(key, "dir") == 0 && strcmp(val, "D:/x") == 0);
+
+    /* And the tracker sanitiser, which is the only length-based caller. */
+    assert(aria2_sanitize_trackers("\xEF", 1, out, sizeof(out)) == 0);
+    assert(aria2_sanitize_trackers("\xEF\xBB", 2, out, sizeof(out)) == 0);
+    assert(aria2_sanitize_trackers("\xEF\xBB\xBF" "udp://a.example:80/x", 22, out, sizeof(out)) == 1);
+}
+
 int main(void) {
     test_path_normalization();
     test_conf_splitter();
@@ -215,6 +256,7 @@ int main(void) {
     test_tracker_edge_cases();
     test_conf_updater_edge_cases();
     test_json_escape();
+    test_bom_short_buffers();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;
 }

@@ -8,15 +8,15 @@
 #define TRACKER_HASH_MASK       (TRACKER_HASH_SLOTS - 1U)
 #define TRACKER_HASH_MAX_LOAD   768U
 
-static bool has_utf8_bom_len(const char *s, size_t len) {
+/*
+ * One BOM test for every caller, always bounded by an explicit length. Callers
+ * that only have a C string pass strlen(): the check is short-circuited, so the
+ * reads stay inside the buffer, but making the length explicit keeps every call
+ * site uniform and lets the raw-buffer paths reuse it unchanged.
+ */
+static bool has_utf8_bom(const char *s, size_t len) {
     return len >= 3 &&
            (unsigned char)s[0] == 0xEF &&
-           (unsigned char)s[1] == 0xBB &&
-           (unsigned char)s[2] == 0xBF;
-}
-
-static bool has_utf8_bom_cstr(const char *s) {
-    return (unsigned char)s[0] == 0xEF &&
            (unsigned char)s[1] == 0xBB &&
            (unsigned char)s[2] == 0xBF;
 }
@@ -79,7 +79,7 @@ bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
                            char *out_val, size_t val_cap) {
     if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return false;
 
-    if (has_utf8_bom_cstr(line)) {
+    if (has_utf8_bom(line, strlen(line))) {
         line += 3;
     }
 
@@ -189,7 +189,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
 
     size_t out_len = 0;
     size_t count = 0;
-    size_t i = has_utf8_bom_len(raw, raw_len) ? 3 : 0;
+    size_t i = has_utf8_bom(raw, raw_len) ? 3 : 0;
     bool at_line_start = true;
 
     while (i < raw_len) {
@@ -316,7 +316,7 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     size_t eol_len = strlen(eol);
 
     const char *p = conf_text;
-    if (has_utf8_bom_cstr(p)) {
+    if (has_utf8_bom(p, strlen(p))) {
         if (!append_bytes(out_buf, &out_pos, out_cap, p, 3)) return (size_t)-1;
         bom_len = 3;
         p += 3;

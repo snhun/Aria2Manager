@@ -1,7 +1,9 @@
 #ifndef ARIA2_SHELL_OPEN_H
 #define ARIA2_SHELL_OPEN_H
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <stdbool.h>
 
