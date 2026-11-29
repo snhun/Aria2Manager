@@ -1,4 +1,6 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -28,6 +30,7 @@ typedef struct AppContext {
     LogViewer    log_viewer;
     unsigned int tray_retry_count;
     bool         cleaned_up;
+    bool         shutdown_reason_set;
 } AppContext;
 
 static AppContext g_app;
@@ -325,9 +328,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_QUERYENDSESSION:
-        if (aria2_proc_is_running(&g_app.proc)) {
+        /*
+         * Only ask Windows to wait when we will actually block it. The reason
+         * string must also be destroyed on the "session is not ending" path
+         * (WM_ENDSESSION with FALSE), otherwise it stays registered on the
+         * window and keeps blocking later logoffs with a stale message.
+         */
+        if (!g_app.cleaned_up && aria2_proc_is_running(&g_app.proc)) {
             ShutdownBlockReasonCreate(hwnd, i18n_tr(L"正在保存 Aria2 下载会话...",
                                                     L"Saving Aria2 download session..."));
+            g_app.shutdown_reason_set = true;
         }
         return TRUE;
 
@@ -338,7 +348,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_TRAY_RETRY);
             cleanup_once();
         }
-        ShutdownBlockReasonDestroy(hwnd);
+        if (g_app.shutdown_reason_set) {
+            ShutdownBlockReasonDestroy(hwnd);
+            g_app.shutdown_reason_set = false;
+        }
         return 0;
 
     case WM_DESTROY:
@@ -391,9 +404,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     aria2_proc_init(&g_app.proc, hwnd);
     crash_handler_install(g_app.proc.base_dir);
-    bool started = aria2_proc_start(&g_app.proc);
 
     tray_init(&g_app.tray, hwnd, hinst);
+
+    /*
+     * Start aria2 before the icon so the icon reflects the real state, but do
+     * not let a first failure be permanent: the retry timer is what keeps a
+     * transient start-up problem (AV scan holding aria2c.exe, a slow network
+     * share, a session file still locked by the previous instance) from
+     * leaving the manager sitting in the tray with aria2 dead until the user
+     * happens to click Restart.
+     */
+    bool started = aria2_proc_start(&g_app.proc);
+    if (!started) {
+        schedule_start_retry_or_report(hwnd);
+    }
+
     if (!tray_add_or_restore(&g_app.tray, started)) {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
     }
