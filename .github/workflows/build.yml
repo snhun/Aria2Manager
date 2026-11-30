@@ -77,7 +77,9 @@ jobs:
                    src/
 
   build-and-release:
-    needs: [unit-test, static-analysis]
+    # cross-compile 是纯 Win32 文件在 Linux 上唯一的零警告闸门；不把它列进
+    # 依赖，这条闸门失败了发布作业照样会跑，等于没有。
+    needs: [unit-test, cross-compile, static-analysis]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6

@@ -395,10 +395,6 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
             SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
-            /* Redraw is back on; leaving `frozen` set would make the failure
-               path below turn it on a second time for a control that is not
-               actually frozen, and would mis-report state to the append path. */
-            frozen = false;
             lv->follow = true;
         } else {
             int cur_len = GetWindowTextLengthW(lv->edit_hwnd);

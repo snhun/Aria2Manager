@@ -10,10 +10,11 @@ dist/
 *.ilk
 *.exp
 *.lib
-test_url_parse
 
-# Local runtime files
+# Local runtime files produced next to the executable
 aria2.conf
 aria2.log
+aria2.log.1
 aria2.session
 aria2.conf.tmp
+crashdumps/

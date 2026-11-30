@@ -203,6 +203,10 @@ bool aria2_conf_split_line_n(const char *line, size_t line_len,
     while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
 
     size_t key_len = (size_t)(key_end - line);
+    /* cppcheck claims this is always true; it is not - "=value" reaches here
+       with key_end == line, and that must be rejected. Pinned by the edge-case
+       test in tests/test_conf_text.c. */
+    // cppcheck-suppress knownConditionTrueFalse
     if (key_len == 0 || key_len + 1 > key_cap) return false;
 
     memcpy(out_key, line, key_len);
@@ -217,6 +221,9 @@ bool aria2_conf_split_line_n(const char *line, size_t line_len,
         val_end--;
     }
 
+    /* Same false positive: a bare `dir="` (one quote character) must keep its
+       quote, which is exactly what the >= 2 test decides. */
+    // cppcheck-suppress knownConditionTrueFalse
     if (val_end - val >= 2 && val[0] == '"' && val_end[-1] == '"') {
         val++;
         val_end--;

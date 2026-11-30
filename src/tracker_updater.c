@@ -433,7 +433,26 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     /* The running process keeps the settings it was launched with. */
     job->rpc_port = proc->running_rpc_port;
     job->can_rpc = aria2_proc_is_running(proc) && proc->running_rpc_enabled && !proc->running_rpc_secure;
-    strncpy(job->rpc_secret, proc->running_rpc_secret, sizeof(job->rpc_secret) - 1);
+    /*
+     * Copy with an explicit length instead of strncpy: the source is the same
+     * size as the destination, so strncpy could copy every byte without ever
+     * writing the terminator (the calloc above happens to cover that case, but
+     * relying on it makes the safety invisible - and the compiler warns about
+     * exactly this truncation).
+     *
+     * The bound is found by scanning rather than with strnlen(): that function
+     * only reached the MSVC CRT in VS2015, while this program still targets
+     * Windows 7 builds.
+     */
+    {
+        size_t secret_len = 0;
+        while (secret_len + 1 < sizeof(job->rpc_secret) &&
+               proc->running_rpc_secret[secret_len] != '\0') {
+            secret_len++;
+        }
+        memcpy(job->rpc_secret, proc->running_rpc_secret, secret_len);
+        job->rpc_secret[secret_len] = '\0';
+    }
     wcsncpy(job->conf_path, proc->conf_path, MAX_PATH - 1);
     job->conf_path[MAX_PATH - 1] = L'\0';
 

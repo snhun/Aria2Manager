@@ -109,9 +109,18 @@ void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bo
 
 void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool tracker_busy) {
     if (!tray || !tray->hwnd || !proc) return;
+    /*
+     * TrackPopupMenuEx runs a nested modal loop, so this window keeps receiving
+     * messages while the menu is displayed - including further tray clicks.
+     * Without this guard a second click opens a second menu on top of the first,
+     * and the two frames then both post WM_COMMAND, so a single "Exit" can be
+     * handled twice against a window that is already being destroyed.
+     */
+    if (tray->menu_open) return;
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
+    tray->menu_open = true;
 
     bool running = aria2_proc_is_running(proc);
     tray_update_status(tray, running);
@@ -186,6 +195,7 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     UINT cmd = TrackPopupMenuEx(menu,
                                 TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
                                 pt.x, pt.y, tray->hwnd, NULL);
+    tray->menu_open = false;
 
     /* Required by the shell so the menu closes when the user clicks elsewhere. */
     PostMessageW(tray->hwnd, WM_NULL, 0, 0);

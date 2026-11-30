@@ -13,6 +13,12 @@ typedef struct TrayState {
     UINT            taskbar_created_msg;
     bool            icon_added;
     bool            last_running;
+    /*
+     * True while TrackPopupMenuEx is running. That call dispatches a nested
+     * modal message loop, so the window keeps receiving messages - including
+     * another tray click - while the menu is up.
+     */
+    bool            menu_open;
     HICON           icon_running;
     HICON           icon_stopped;
 } TrayState;
