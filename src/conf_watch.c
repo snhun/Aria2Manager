@@ -3,6 +3,10 @@
 
 #include <string.h>
 
+/* The watcher blocks in WaitForMultipleObjects, so it reacts to the abort event
+   immediately; this budget only guards against a pathologically slow teardown. */
+#define CONF_WATCH_STOP_WAIT_MS 2000UL
+
 static HWND    s_notify_hwnd = NULL;
 static HANDLE  s_change = NULL;   /* FindFirstChangeNotification handle */
 static HANDLE  s_abort = NULL;    /* manual-reset event, set on stop */
@@ -108,11 +112,26 @@ void conf_watch_stop(void) {
     if (s_abort) {
         SetEvent(s_abort);
     }
+
+    /*
+     * Only tear the shared handles down once the watcher has really stopped.
+     * The wait used to be unconditional and its result ignored: if the thread
+     * was still inside WaitForMultipleObjects (or between the wait and the next
+     * FindNextChangeNotification), closing s_change/s_abort underneath it would
+     * make it act on recycled handles. A watcher that outlives this call is left
+     * to process teardown instead - a leaked handle is harmless there, whereas
+     * closing one a live thread still uses is not.
+     */
     if (s_thread) {
-        WaitForSingleObject(s_thread, 2000);
+        bool exited = (WaitForSingleObject(s_thread, CONF_WATCH_STOP_WAIT_MS) == WAIT_OBJECT_0);
         CloseHandle(s_thread);
         s_thread = NULL;
+        if (!exited) {
+            s_notify_hwnd = NULL;
+            return;
+        }
     }
+
     if (s_change) {
         FindCloseChangeNotification(s_change);
         s_change = NULL;

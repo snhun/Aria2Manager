@@ -273,6 +273,24 @@ static void reset_placeholder(LogViewer *lv, const WCHAR *placeholder) {
     SetWindowTextW(lv->edit_hwnd, placeholder);
 }
 
+/*
+ * Every "start over from the beginning of the file" path must clear the same
+ * fields. They used to be spelled out at five call sites, and one of them was
+ * already missing last_creation/have_creation, which silently disabled the
+ * rotation check after switching files. Keep them in one place.
+ */
+static void reset_read_cache(LogViewer *lv) {
+    lv->last_offset.QuadPart = 0;
+    lv->last_mtime.dwLowDateTime = 0;
+    lv->last_mtime.dwHighDateTime = 0;
+    lv->last_creation.dwLowDateTime = 0;
+    lv->last_creation.dwHighDateTime = 0;
+    lv->have_creation = false;
+    lv->tail_hash = 0;
+    lv->tail_hash_len = 0;
+    lv->file_bytes = 0;
+}
+
 static bool edit_is_at_bottom(HWND edit_hwnd) {
     SCROLLINFO si;
     memset(&si, 0, sizeof(si));
@@ -547,13 +565,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (!GetFileAttributesExW(lv->log_path, GetFileExInfoStandard, &fad)) {
             DWORD err = GetLastError();
             if (lv->has_real_content && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
-                lv->last_offset.QuadPart = 0;
-                lv->last_mtime.dwLowDateTime = 0;
-                lv->last_mtime.dwHighDateTime = 0;
-                lv->tail_hash = 0;
-                lv->tail_hash_len = 0;
-                lv->have_creation = false;
-                lv->file_bytes = 0;
+                reset_read_cache(lv);
                 reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                               L"(aria2.log not found yet; make sure aria2c is running)"));
                 invalidate_status(lv);
@@ -581,13 +593,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (initial_load) {
             reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                           L"(aria2.log not found yet; make sure aria2c is running)"));
-            lv->last_offset.QuadPart = 0;
-            lv->last_mtime.dwLowDateTime = 0;
-            lv->last_mtime.dwHighDateTime = 0;
-            lv->tail_hash = 0;
-            lv->tail_hash_len = 0;
-            lv->have_creation = false;
-            lv->file_bytes = 0;
+            reset_read_cache(lv);
         }
         return;
     }
@@ -1061,13 +1067,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             theme_release(lv);
             lv->edit_hwnd = NULL;
             lv->hwnd = NULL;
-            lv->last_offset.QuadPart = 0;
-            lv->last_mtime.dwLowDateTime = 0;
-            lv->last_mtime.dwHighDateTime = 0;
-            lv->tail_hash = 0;
-            lv->tail_hash_len = 0;
-            lv->have_creation = false;
-            lv->file_bytes = 0;
+            reset_read_cache(lv);
             lv->line_num = 1;
             lv->at_line_start = true;
             lv->has_real_content = false;
@@ -1100,15 +1100,7 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
             /* A different file may share the same size and mtime as the old one,
                so every piece of cached identity has to go, including the creation
                time used to detect rotation. */
-            lv->last_offset.QuadPart = 0;
-            lv->last_mtime.dwLowDateTime = 0;
-            lv->last_mtime.dwHighDateTime = 0;
-            lv->last_creation.dwLowDateTime = 0;
-            lv->last_creation.dwHighDateTime = 0;
-            lv->have_creation = false;
-            lv->tail_hash = 0;
-            lv->tail_hash_len = 0;
-            lv->file_bytes = 0;
+            reset_read_cache(lv);
         }
         bool was_min = lv->was_minimized;
         ShowWindow(lv->hwnd, IsIconic(lv->hwnd) ? SW_RESTORE : SW_SHOW);
@@ -1139,17 +1131,11 @@ void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHA
         }
     }
 
-    lv->last_offset.QuadPart = 0;
-    lv->last_mtime.dwLowDateTime = 0;
-    lv->last_mtime.dwHighDateTime = 0;
-    lv->tail_hash = 0;
-    lv->tail_hash_len = 0;
-    lv->have_creation = false;
+    reset_read_cache(lv);
     lv->line_num = 1;
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->was_minimized = false;
-    lv->file_bytes = 0;
     lv->follow = true;
 
     int dpi = query_window_dpi(NULL);
@@ -1218,7 +1204,10 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
     if (ok) {
         if (lv && lv->edit_hwnd) {
             lv->last_offset.QuadPart = 0;
-            lv->last_mtime = cleared_mtime;
+            lv->last_mtime = cleared_mtime;   /* keep: the file still exists */
+            lv->last_creation.dwLowDateTime = 0;
+            lv->last_creation.dwHighDateTime = 0;
+            lv->have_creation = false;
             lv->tail_hash = 0;
             lv->tail_hash_len = 0;
             lv->file_bytes = 0;
