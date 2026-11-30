@@ -141,6 +141,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (g_app.cleaned_up) return 0;
         /* Re-stat only: the cache reloads itself when mtime/size actually moved. */
         aria2_proc_refresh_conf_if_changed(&g_app.proc);
+        /*
+         * A repaired config is exactly the case the give-up latch must not
+         * block. After ARIA2_RETRY_MAX_FAILURES failed starts the manager
+         * stops retrying until something re-arms it; editing aria2.conf is that
+         * something. Without this the user fixes the file and aria2 stays dead
+         * until they notice and click Restart - the retry loop was supposed to
+         * cover this.
+         */
+        if (!aria2_proc_is_running(&g_app.proc)) {
+            bool rearmed = aria2_proc_rearm_if_gave_up(&g_app.proc);
+            if (rearmed && aria2_proc_start(&g_app.proc)) {
+                tray_update_status(&g_app.tray, true);
+            }
+        }
         schedule_idle_mem_trim(hwnd);
         return 0;
 

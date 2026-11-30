@@ -187,7 +187,15 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
     }
 
     WCHAR tmp[MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, 0, rel, -1, tmp, MAX_PATH) <= 0) {
+    /*
+     * MultiByteToWideChar returns the required length including the NUL, so a
+     * value at or above MAX_PATH means the conversion was truncated. Treating
+     * that as success would hand back a path that points somewhere else - the
+     * same class of silent degradation the relative branch below already
+     * refuses, so both must reject it.
+     */
+    int need = MultiByteToWideChar(CP_UTF8, 0, rel, -1, tmp, MAX_PATH);
+    if (need <= 0 || need > MAX_PATH) {
         out_w[0] = L'\0';
         return;
     }
