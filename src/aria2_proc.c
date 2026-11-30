@@ -124,6 +124,18 @@ static void ensure_parent_dir_exists(const WCHAR *file_path) {
     CreateDirectoryW(dir, NULL);
 }
 
+/*
+ * The program folder ends with a separator only when the executable lives at a
+ * drive root (see resolve_base_paths). Every join against it has to respect
+ * that: producing "E:\\aria2.log" is not just cosmetic, because the value is
+ * handed to aria2c as --log= and resolved by its own path handling rather than
+ * by the Win32 parser that collapses duplicate separators.
+ */
+static const WCHAR *base_dir_sep(const WCHAR *base_dir) {
+    size_t len = wcslen(base_dir);
+    return (len > 0 && base_dir[len - 1] == L'\\') ? L"" : L"\\";
+}
+
 static void resolve_base_paths(Aria2Proc *ctx) {
     DWORD len = GetModuleFileNameW(NULL, ctx->base_dir, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
@@ -148,10 +160,7 @@ static void resolve_base_paths(Aria2Proc *ctx) {
         }
     }
 
-    /* base_dir already ends with a separator when it is a drive root, so the
-       join must not add a second one. */
-    const WCHAR *sep = (ctx->base_dir[0] != L'\0' &&
-                        ctx->base_dir[wcslen(ctx->base_dir) - 1] == L'\\') ? L"" : L"\\";
+    const WCHAR *sep = base_dir_sep(ctx->base_dir);
 
     int n1 = _snwprintf(ctx->aria2_exe, MAX_PATH, L"%ls%lsaria2c.exe", ctx->base_dir, sep);
     if (n1 < 0 || n1 >= MAX_PATH) ctx->aria2_exe[0] = L'\0';
@@ -205,7 +214,7 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
         }
         memcpy(out_w, tmp, (need_w + 1) * sizeof(WCHAR));
     } else {
-        int n = _snwprintf(out_w, out_cap, L"%ls\\%ls", base_dir, tmp);
+        int n = _snwprintf(out_w, out_cap, L"%ls%ls%ls", base_dir, base_dir_sep(base_dir), tmp);
         if (n < 0 || (size_t)n >= out_cap) {
             out_w[0] = L'\0';
         } else {
@@ -234,7 +243,8 @@ static void reset_conf_derived(Aria2Proc *ctx, bool has_conf) {
     ctx->rpc_secret[0] = '\0';
     ctx->input_file[0] = L'\0';
 
-    int nlog = _snwprintf(ctx->log_path, MAX_PATH, L"%ls\\aria2.log", ctx->base_dir);
+    int nlog = _snwprintf(ctx->log_path, MAX_PATH, L"%ls%lsaria2.log", ctx->base_dir,
+                          base_dir_sep(ctx->base_dir));
     if (nlog < 0 || nlog >= MAX_PATH) ctx->log_path[0] = L'\0';
     else ctx->log_path[MAX_PATH - 1] = L'\0';
 
@@ -278,17 +288,29 @@ static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
     }
 }
 
-static void reload_conf_cache(Aria2Proc *ctx) {
+/*
+ * `known` lets a caller that has just stat'ed the file hand its observation
+ * over instead of making this function stat it a second time. Two back-to-back
+ * stats can disagree (the file may be rewritten in between), and then the
+ * decision to reload and the metadata recorded for that reload would describe
+ * two different versions of the file - the cache would be pinned to a mtime
+ * that never matches again. NULL means "stat it here".
+ */
+static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *known) {
     if (!ctx) return;
 
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
-        ctx->conf_generation++;
-        reset_conf_derived(ctx, false);
-        return;
+    WIN32_FILE_ATTRIBUTE_DATA local;
+    const WIN32_FILE_ATTRIBUTE_DATA *fad = known;
+    if (!fad) {
+        if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &local)) {
+            ctx->conf_generation++;
+            reset_conf_derived(ctx, false);
+            return;
+        }
+        fad = &local;
     }
 
-    ULONGLONG fsize = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
+    ULONGLONG fsize = ((ULONGLONG)fad->nFileSizeHigh << 32) | (ULONGLONG)fad->nFileSizeLow;
 
     /* An empty or oversized conf is accepted without parsing: the launch mode
        only needs "a conf exists", and slurping >512 KB is not worth the memory.
@@ -296,9 +318,9 @@ static void reload_conf_cache(Aria2Proc *ctx) {
     if (fsize == 0 || fsize > ARIA2_CONF_CACHE_MAX_BYTES) {
         ctx->conf_generation++;
         reset_conf_derived(ctx, true);
-        ctx->conf_mtime = fad.ftLastWriteTime;
-        ctx->conf_size_low = fad.nFileSizeLow;
-        ctx->conf_size_high = fad.nFileSizeHigh;
+        ctx->conf_mtime = fad->ftLastWriteTime;
+        ctx->conf_size_low = fad->nFileSizeLow;
+        ctx->conf_size_high = fad->nFileSizeHigh;
         return;
     }
 
@@ -343,9 +365,9 @@ static void reload_conf_cache(Aria2Proc *ctx) {
         aria2_conf_parse_settings(buf, bytes_read, true, &st);
         apply_conf_settings(ctx, &st);
     }
-    ctx->conf_mtime = fad.ftLastWriteTime;
-    ctx->conf_size_low = fad.nFileSizeLow;
-    ctx->conf_size_high = fad.nFileSizeHigh;
+    ctx->conf_mtime = fad->ftLastWriteTime;
+    ctx->conf_size_low = fad->nFileSizeLow;
+    ctx->conf_size_high = fad->nFileSizeHigh;
 
     if (use_heap) free(buf);
 }
@@ -358,7 +380,7 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
         DWORD err = GetLastError();
         /* Only a definitive "gone" resets the cache; transient failures keep it. */
         if (ctx->conf_exists && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
-            reload_conf_cache(ctx);
+            reload_conf_cache(ctx, NULL);
         }
         return;
     }
@@ -368,7 +390,7 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
         fad.ftLastWriteTime.dwHighDateTime != ctx->conf_mtime.dwHighDateTime ||
         fad.nFileSizeLow != ctx->conf_size_low ||
         fad.nFileSizeHigh != ctx->conf_size_high) {
-        reload_conf_cache(ctx);
+        reload_conf_cache(ctx, &fad);
     }
 }
 
@@ -675,13 +697,13 @@ static VOID CALLBACK on_process_exit_cb(PVOID lpParameter, BOOLEAN TimerOrWaitFi
     }
 }
 
-bool aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
+void aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->notify_hwnd = notify_hwnd;
     aria2_retry_init(&ctx->retry);
 
     resolve_base_paths(ctx);
-    reload_conf_cache(ctx);
+    reload_conf_cache(ctx, NULL);
 
     ctx->job_handle = CreateJobObjectW(NULL, NULL);
     if (ctx->job_handle) {
@@ -690,7 +712,6 @@ bool aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
         jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         SetInformationJobObject(ctx->job_handle, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
-    return true;
 }
 
 bool aria2_proc_start(Aria2Proc *ctx) {
@@ -711,7 +732,7 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     const bool has_conf = (ctx->conf_path[0] != L'\0' &&
                            GetFileAttributesW(ctx->conf_path) != INVALID_FILE_ATTRIBUTES);
     if (has_conf != ctx->conf_exists) {
-        reload_conf_cache(ctx);
+        reload_conf_cache(ctx, NULL);
     }
 
     if (ctx->log_path[0] != L'\0') {
@@ -834,7 +855,7 @@ void aria2_proc_mark_conf_applied(Aria2Proc *ctx) {
 bool aria2_proc_restart(Aria2Proc *ctx) {
     if (!ctx) return false;
     aria2_proc_stop(ctx);
-    reload_conf_cache(ctx);
+    reload_conf_cache(ctx, NULL);
     aria2_retry_reset(&ctx->retry);
     return aria2_proc_start(ctx);
 }

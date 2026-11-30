@@ -180,6 +180,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             bool rearmed = aria2_proc_rearm_if_gave_up(&g_app.proc);
             if (rearmed && aria2_proc_start(&g_app.proc)) {
                 tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+                /*
+                 * This start site used to be the only one without the poll
+                 * fallback. If RegisterWaitForSingleObject failed for this
+                 * child, nothing would ever notice it exiting: the manager
+                 * would sit in the tray reporting "running" and the restart
+                 * loop - the point of the program - would stay dead for the
+                 * rest of the session.
+                 */
+                ensure_child_supervision(hwnd);
             } else if (rearmed) {
                 /* Re-armed but still failing: keep the backoff loop alive
                    instead of dropping back to silence after one attempt. */
@@ -423,6 +432,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_TRAY_RETRY);
             KillTimer(hwnd, IDT_CHILD_POLL);
             cleanup_once();
+            /*
+             * The session really is over: aria2 is stopped, its session file is
+             * flushed and every helper thread is joined, so there is nothing
+             * left to do but leave. Without this the process stayed in the
+             * message loop with no child, no icon and no timer until Windows
+             * forcibly killed it.
+             *
+             * WM_QUIT rather than DestroyWindow: this handler can be running
+             * inside the nested message loop TrackPopupMenuEx opened, and
+             * destroying the window from under it is exactly what the
+             * TPM_RETURNCMD handling was written to avoid.
+             */
+            PostQuitMessage(0);
         }
         if (g_app.shutdown_reason_set) {
             ShutdownBlockReasonDestroy(hwnd);
@@ -497,7 +519,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     }
     ensure_child_supervision(hwnd);
 
-    if (!tray_add_or_restore(&g_app.tray, started)) {
+    /* Ask again rather than trusting the start result: aria2 may already have
+       failed, and the icon should not claim more than the process handle does. */
+    if (!tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
     }
 

@@ -1,6 +1,5 @@
 #include "text_util.h"
 
-#include <string.h>
 #include <stdio.h>
 
 /*
@@ -44,8 +43,23 @@ void log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget) {
         const size_t kept = total - cut;
         if (kept + lines * LOG_LINE_OVERHEAD_W + 1 <= budget) break;
 
-        const wchar_t *nl = (const wchar_t *)memchr(base + cut, L'\n',
-                                                    (total - cut) * sizeof(wchar_t));
+        /*
+         * Scanned as wide characters on purpose. memchr() matches the single
+         * byte 0x0A, which on little-endian also occurs inside every UTF-16
+         * unit of the form 0x??0A - U+4E0A '上' and U+300A '《' are two that
+         * appear all over a Chinese log. A hit there cut the text in the middle
+         * of a line and decremented the line counter for a character that is
+         * not a line break; once the counter ran past zero it wrapped to
+         * SIZE_MAX, the fit test could never pass again, and the whole chunk -
+         * the newest lines - was discarded instead of trimmed.
+         */
+        const wchar_t *nl = NULL;
+        for (const wchar_t *q = base + cut; q < base + total; ++q) {
+            if (*q == L'\n') {
+                nl = q;
+                break;
+            }
+        }
         if (!nl) {
             /* One over-long line with no break: nothing whole can be kept. */
             cut = total;

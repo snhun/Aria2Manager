@@ -54,7 +54,9 @@ typedef struct Aria2Proc {
 } Aria2Proc;
 
 void  aria2_set_process_ecoqos(HANDLE hproc, bool enable);
-bool  aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd);
+/* Cannot fail in a way the caller could act on: every sub-step degrades to a
+   working-but-limited mode (no job object, no conf cache) on its own. */
+void  aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd);
 void  aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
 bool  aria2_proc_start(Aria2Proc *ctx);
 bool  aria2_proc_restart(Aria2Proc *ctx);

@@ -45,7 +45,7 @@ static void fill_nid(const TrayState *tray, bool running, NOTIFYICONDATAW *nid) 
             (sizeof(nid->szTip) / sizeof(WCHAR)) - 1);
 }
 
-bool tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
+void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
     memset(tray, 0, sizeof(*tray));
     tray->hwnd = hwnd;
     tray->taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
@@ -61,7 +61,6 @@ bool tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
 
     tray->icon_stopped = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_STOPPED_ICON),
                                            IMAGE_ICON, cx, cy, LR_SHARED);
-    return true;
 }
 
 bool tray_add_or_restore(TrayState *tray, bool running) {

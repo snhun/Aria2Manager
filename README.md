@@ -29,7 +29,7 @@
 ## 构建与使用 / Build & Usage
 
 - **编译 / Build**：`build_msvc.bat`（推荐）、`build_mingw.bat`，或 `cmake -B build -A x64 -DAPP_VERSION=1.0.0 && cmake --build build --config Release`。两个 `.bat` 只是 CMake 的薄封装，编译与链接参数只维护在 `CMakeLists.txt`。
-- **测试 / Tests**：`cmake -B build-tests && cmake --build build-tests && ctest --test-dir build-tests --output-on-failure`（可移植，Linux/CI 无需 Windows 目标也能跑）。覆盖 `conf_text`（`aria2.conf` 解析 / Tracker 清洗）与 `retry`（重启退避策略）。配置解析整体是纯文本、无 Win32 依赖的：它只把文件解码成字段，把「相对路径怎么落到盘上」留给 `aria2_proc.c`，因此解析逻辑（含长行、BOM、超长值、重复键这些真实配置里会遇到的形状）能在无 Windows 的环境里被直接测到；`retry` 同理，从 `aria2_proc.c` 抽出正是为了可测。
+- **测试 / Tests**：`cmake -B build-tests && cmake --build build-tests && ctest --test-dir build-tests --output-on-failure`（可移植，Linux/CI 无需 Windows 目标也能跑）。覆盖 `conf_text`（`aria2.conf` 解析 / Tracker 清洗）、`retry`（重启退避策略）与 `text_util`（日志行号前缀、按预算裁剪整行、UTF-8 尾部对齐）。配置解析整体是纯文本、无 Win32 依赖的：它只把文件解码成字段，把「相对路径怎么落到盘上」留给 `aria2_proc.c`，因此解析逻辑（含长行、BOM、超长值、重复键这些真实配置里会遇到的形状）能在无 Windows 的环境里被直接测到；`retry` 与 `text_util` 同理，从 Win32 代码里抽出来正是为了可测——日志裁剪里那处「按字节找换行」的缺陷就是被这样一套（含中日韩字符的）用例钉住的。
 - **持续集成 / CI**：`unit-test` 在 Linux 上跑 CTest；同一份测试再用 ASan + UBSan 跑一遍（配置解析曾有一处 `realloc` 后的重复释放，只有内存检查器能发现）；`cross-compile` 用 MinGW-w64 以 `-Werror` 交叉编译 Windows 目标，让纯 Win32 的那些文件在 Linux 上就暴露编译问题，而不是等到 `windows-latest` 才发现。
 - **发布 / Release**：在 Actions 页面手动触发工作流，版本号默认 `1.0.0`；发布说明默认取本文件「中文介绍」一节，可在触发时追加补充说明。
 - **使用 / Usage**：把 `Aria2Manager.exe` 放进 `aria2c.exe` 同目录，配置命名为 `aria2.conf`（见 `aria2.conf.example`），双击启动。程序只在该目录内产生 `aria2.log`、`aria2.session`、`aria2.log.1`，崩溃时另有 `crashdumps\`。

@@ -324,9 +324,19 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                 }
                 SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
                 SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
-                cur_len = GetWindowTextLengthW(lv->edit_hwnd);
+                int new_len = GetWindowTextLengthW(lv->edit_hwnd);
+                /*
+                 * The deletion has to actually shrink the control, or the next
+                 * iteration computes the same cut and this becomes an infinite
+                 * loop on the UI thread with redraw switched off - a window that
+                 * never paints again and cannot be closed. Nothing here can
+                 * recover from a control that refuses the edit, so stop trimming
+                 * and render with the room that is left.
+                 */
+                if (new_len >= cur_len) break;
                 trimmed_chars += cut_idx;
                 trimmed_lines += cut_lines;
+                cur_len = new_len;
             }
         }
     }

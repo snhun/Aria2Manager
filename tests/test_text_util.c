@@ -128,6 +128,66 @@ static void test_trim_head_to_budget(void) {
     }
 }
 
+/*
+ * Regression: the line search inside log_trim_head_to_budget() used memchr(),
+ * a *byte* search, over a UTF-16 buffer. On little-endian every character whose
+ * code unit is 0x??0A contains the byte 0x0A - U+4E0A '上' and U+300A '《' are
+ * everywhere in a Chinese log - so it was taken for a line break. The slice
+ * then began in the middle of a line, and because the per-line counter was
+ * decremented for characters that are not line breaks, a run of them wrapped
+ * it to SIZE_MAX and the fit test could never pass again: the whole chunk (the
+ * newest lines) was thrown away instead of trimmed.
+ */
+static void test_trim_head_wide_char_newlines(void) {
+    /* "ab<U+4E0A>cd\nef<U+300A>gh\nij\n" - real line starts are 0, 6 and 12. */
+    static const wchar_t *const mixed = L"ab\x4E0A" L"cd\n" L"ef\x300A" L"gh\n" L"ij\n";
+    const size_t full = wcslen(mixed);
+
+    /*
+     * Property: for every budget the kept slice is either empty or starts
+     * exactly on a line boundary, and it always ends where the original text
+     * ends. Budget 60 is the one that used to stop on 'c' (index 3): the false
+     * break inside "ab<上>cd" made the slice fit one line too early.
+     */
+    for (size_t budget = 0; budget <= 200; ++budget) {
+        const wchar_t *t = mixed;
+        size_t len = full;
+        log_trim_head_to_budget(&t, &len, budget);
+
+        assert(t >= mixed && t + len == mixed + full);
+        assert(len == 0 || t == mixed || t[-1] == L'\n');
+        /* The fit invariant the render buffer is sized against still holds. */
+        size_t lines = 1;
+        for (size_t i = 0; i < len; ++i) {
+            if (t[i] == L'\n') lines++;
+        }
+        assert(len + lines * LOG_LINE_OVERHEAD_W + 1 <= budget || len == 0);
+    }
+
+    const wchar_t *t = mixed;
+    size_t len = full;
+    log_trim_head_to_budget(&t, &len, 60);
+    assert(wcscmp(t, L"ef\x300A" L"gh\nij\n") == 0);
+    assert(len == 9);
+
+    /*
+     * A long line made only of characters that embed a 0x0A byte has no line
+     * break at all, so nothing whole can be kept. The old byte search "found"
+     * breaks in it and, once its line counter had wrapped, could produce any
+     * prefix length instead.
+     */
+    static wchar_t longline[610];
+    for (size_t i = 0; i + 1 < sizeof(longline) / sizeof(longline[0]); ++i) {
+        longline[i] = L'\x4E0A';
+    }
+    longline[609] = L'\0';
+
+    t = longline;
+    len = 609;
+    log_trim_head_to_budget(&t, &len, 40);
+    assert(len == 0);
+}
+
 static void test_trim_utf8_tail(void) {
     char buf[16];
 
@@ -197,6 +257,7 @@ static void test_format_bytes(void) {
 int main(void) {
     test_line_prefix();
     test_trim_head_to_budget();
+    test_trim_head_wide_char_newlines();
     test_trim_utf8_tail();
     test_format_bytes();
     printf("All Aria2Manager text_util tests PASSED.\n");

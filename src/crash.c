@@ -45,6 +45,30 @@ static WCHAR *append_digits(WCHAR *p, unsigned value, int width) {
     return p + width;
 }
 
+/*
+ * True only for the exact shape build_dump_path() writes.
+ *
+ * The prune below keeps the newest dumps by plain string ordering, which is
+ * only valid for names this program produced. A dump copied aside for a bug
+ * report ("crash-before-fix.dmp") sorts *above* every "crash-2026..." name, so
+ * it would sit in a keeper slot forever and evict a genuine dump on every
+ * start. Anything that is not exactly ours is therefore neither kept nor
+ * deleted.
+ */
+static bool is_own_dump_name(const WCHAR *name) {
+    if (wcslen(name) != CRASH_NAME_CHARS) return false;
+    if (wcsncmp(name, CRASH_NAME_PREFIX, 6) != 0) return false;
+
+    for (size_t i = 6; i < 14; ++i) {        /* YYYYMMDD */
+        if (name[i] < L'0' || name[i] > L'9') return false;
+    }
+    if (name[14] != L'-') return false;
+    for (size_t i = 15; i < 21; ++i) {       /* HHMMSS */
+        if (name[i] < L'0' || name[i] > L'9') return false;
+    }
+    return wcscmp(name + 21, L".dmp") == 0;
+}
+
 /* `cap` is checked up front, so the writes below can never run past the buffer. */
 static void build_dump_path(WCHAR *out, size_t cap) {
     size_t dir_len = wcslen(s_dir);
@@ -122,6 +146,7 @@ static void prune_dumps(bool *out_have_recent) {
 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!is_own_dump_name(fd.cFileName)) continue;
 
         if (out_have_recent) {
             ULARGE_INTEGER written;

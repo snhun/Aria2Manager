@@ -39,8 +39,12 @@ void aria2_retry_reset(Aria2Retry *r);
 /*
  * Record one failed attempt (process exited too early, or CreateProcess failed).
  * Returns the delay before the next attempt, or 0 when the budget is exhausted.
- * *out_gave_up is set when this call is the one that exhausts it, so callers can
- * report the condition exactly once.
+ *
+ * The exhausting failure still returns a delay: the last retry is worth making
+ * after the longest backoff, so the budget is only reported as exhausted by the
+ * *next* call, which returns 0 and sets *out_gave_up. That is the call a caller
+ * acts on (it schedules nothing and reports once), so a failure that ends in
+ * "auto-restart paused" is never announced while a restart is still pending.
  */
 uint32_t aria2_retry_on_failure(Aria2Retry *r, bool *out_gave_up);
 

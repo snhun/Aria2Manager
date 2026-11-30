@@ -23,7 +23,8 @@ typedef struct TrayState {
     HICON           icon_stopped;
 } TrayState;
 
-bool tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst);
+/* Both icons degrade to a stock or NULL handle instead of failing the call. */
+void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst);
 bool tray_add_or_restore(TrayState *tray, bool running);
 void tray_update_status(TrayState *tray, bool running);
 void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error);
