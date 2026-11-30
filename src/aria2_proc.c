@@ -19,6 +19,8 @@
 #define ARIA2_GRACEFUL_WAIT_MS          1500UL
 #define ARIA2_FORCE_SHUTDOWN_WAIT_MS    600UL
 #define ARIA2_CONF_CACHE_MAX_BYTES      (512 * 1024)
+/* Longest single conf line the parser will consider; bounds the value buffer. */
+#define ARIA2_CONF_LINE_MAX_BYTES       (64 * 1024)
 #define ARIA2_LOG_ROTATE_BYTES          (8ULL * 1024 * 1024)
 
 #define LOCAL_PROCESS_POWER_THROTTLING  4
@@ -224,14 +226,45 @@ static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {
         p += 3;
     }
 
+    /*
+     * The value buffer must hold any line aria2 itself would accept. A fixed
+     * 1024 byte buffer silently rejected - and therefore ignored - anything
+     * longer; a `bt-tracker=` list of a few hundred entries is already ~5 KB,
+     * and a long `dir=`/`rpc-secret=` was dropped the same way. The splitter
+     * refuses oversized input rather than truncating it, so the buffer is sized
+     * from the actual line instead of a worst-case constant: a 64 KB stack frame
+     * in a routine called from the UI thread is its own hazard.
+     */
     char key[64];
-    char val[1024];
+    char stack_val[1024];
+    char *val = stack_val;
+    size_t val_cap = sizeof(stack_val);
 
     while (*p) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = '\0';
 
-        if (aria2_conf_split_line(p, key, sizeof(key), val, sizeof(val))) {
+        size_t line_len = strlen(p);
+        if (line_len + 1 > val_cap) {
+            if (line_len + 1 > ARIA2_CONF_LINE_MAX_BYTES) {
+                /* Longer than any line we are willing to parse: skip it whole
+                   rather than silently parsing a truncated key/value pair. */
+                if (!nl) break;
+                p = nl + 1;
+                continue;
+            }
+            char *grown = (char *)realloc(val == stack_val ? NULL : val, line_len + 1);
+            if (!grown) {
+                if (!nl) break;
+                p = nl + 1;
+                continue;
+            }
+            if (val != stack_val) free(val);
+            val = grown;
+            val_cap = line_len + 1;
+        }
+
+        if (aria2_conf_split_line(p, key, sizeof(key), val, val_cap)) {
             if (key_is(key, "enable-rpc")) {
                 ctx->rpc_enabled = parse_conf_bool(val, ctx->rpc_enabled);
             } else if (key_is(key, "rpc-secure")) {
@@ -243,8 +276,18 @@ static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {
                     ctx->rpc_port = (int)port;
                 }
             } else if (key_is(key, "rpc-secret")) {
-                strncpy(ctx->rpc_secret, val, sizeof(ctx->rpc_secret) - 1);
-                ctx->rpc_secret[sizeof(ctx->rpc_secret) - 1] = '\0';
+                /*
+                 * A secret that does not fit is worse than none: every RPC call
+                 * would authenticate with a truncated token and fail, and the
+                 * only visible symptom would be "graceful shutdown stopped
+                 * working". Drop it so the caller falls back to the explicit
+                 * "RPC not manageable" path instead of a half-working one.
+                 */
+                if (strlen(val) < sizeof(ctx->rpc_secret)) {
+                    memcpy(ctx->rpc_secret, val, strlen(val) + 1);
+                } else {
+                    ctx->rpc_secret[0] = '\0';
+                }
             } else if (key_is(key, "log")) {
                 if (val[0] != '\0' && strcmp(val, "-") != 0) {
                     WCHAR candidate[MAX_PATH];
@@ -274,6 +317,8 @@ static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {
         if (!nl) break;
         p = nl + 1;
     }
+
+    if (val != stack_val) free(val);
 }
 
 static void reload_conf_cache(Aria2Proc *ctx) {
