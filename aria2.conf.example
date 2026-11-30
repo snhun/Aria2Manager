@@ -35,6 +35,8 @@ rpc-listen-all=false
 rpc-listen-port=6800
 # 建议取消下一行注释并设置自定义密钥：
 # rpc-secret=your_token_here
+# 注意：本管理器只通过明文 HTTP 连接本机 RPC，请不要启用 rpc-secure=true，
+# 否则优雅退出与 BT Tracker 热更新都会失效（托盘会明确提示该降级状态）。
 
 # ===== BT / DHT 调优 =====
 enable-dht=true

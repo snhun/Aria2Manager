@@ -446,6 +446,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
                           i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
                                   L"aria2c will be terminated on exit; unsaved session progress may be lost."),
                           true);
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_enabled && g_app.proc.rpc_secure) {
+        /*
+         * RPC itself works, but this manager only speaks plain HTTP to loopback,
+         * so rpc-secure=true silently disables graceful shutdown and tracker
+         * hot-apply. That is the same kind of hidden degradation the tray status
+         * was changed to surface, so say it once instead of failing quietly.
+         */
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"aria2.conf 启用了 rpc-secure", L"rpc-secure Is On in aria2.conf"),
+                          i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，"
+                                  L"BT Tracker 也无法热生效。",
+                                  L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be "
+                                  L"terminated on exit and tracker changes cannot apply live."),
+                          true);
     }
 
     set_efficiency_mode(true);

@@ -127,6 +127,11 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     } else if (!proc->running_rpc_enabled) {
         /* Degraded mode: no graceful shutdown, no tracker hot-apply. */
         status_text = i18n_tr(L"状态：Aria2 运行中（未启用 RPC）", L"Status: Aria2 Running (RPC off)");
+    } else if (proc->running_rpc_secure) {
+        /* RPC is up but only over HTTPS, which this manager cannot speak to:
+           same two capabilities are lost, so the tray must say so too. */
+        status_text = i18n_tr(L"状态：Aria2 运行中（rpc-secure 启用，无法管理）",
+                              L"Status: Aria2 Running (rpc-secure on, not manageable)");
     } else {
         status_text = i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running");
     }
