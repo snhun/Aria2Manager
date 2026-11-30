@@ -2,9 +2,13 @@
 #include "sys_dll.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CRASH_DUMPS_TO_KEEP 2
+/* Upper bound on deletions per start-up so a pathological folder cannot stall
+   the process; normal runs delete zero or one. */
+#define CRASH_PRUNE_MAX_DELETES 256
 #define CRASH_NAME_PREFIX   L"crash-"
 
 /* "crash-YYYYMMDD-HHMMSS.dmp" */
@@ -66,41 +70,99 @@ static void build_dump_path(WCHAR *out, size_t cap) {
     *p = L'\0';
 }
 
-/* Keep the dump folder bounded: delete the oldest files (names sort by time). */
+/*
+ * Keep the dump folder bounded: delete the oldest files (names sort by time).
+ *
+ * This used to rescan the whole directory once per deleted file and stop after
+ * 64 deletions, so a folder holding more than CRASH_DUMPS_TO_KEEP + 64 dumps was
+ * never fully pruned, and the work was O(deletions x entries). One pass that
+ * collects the names, then a bounded number of deletes, is both complete and
+ * linear. Runs at start-up only, never on the crash path.
+ */
 static void prune_dumps(void) {
-    for (int guard = 0; guard < 64; ++guard) {
-        WIN32_FIND_DATAW fd;
-        WCHAR pattern[MAX_PATH];
-        WCHAR oldest[MAX_PATH];
-        bool have_oldest = false;
-        int count = 0;
-
-        if ((size_t)_snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX) >= MAX_PATH) {
-            return;
-        }
-        pattern[MAX_PATH - 1] = L'\0';
-
-        HANDLE find = FindFirstFileW(pattern, &fd);
-        if (find == INVALID_HANDLE_VALUE) return;
-
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            ++count;
-            if (!have_oldest || _wcsicmp(fd.cFileName, oldest) < 0) {
-                wcsncpy(oldest, fd.cFileName, MAX_PATH - 1);
-                oldest[MAX_PATH - 1] = L'\0';
-                have_oldest = true;
-            }
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-
-        if (count <= CRASH_DUMPS_TO_KEEP || !have_oldest) return;
-
-        WCHAR victim[MAX_PATH];
-        if ((size_t)_snwprintf(victim, MAX_PATH, L"%ls\\%ls", s_dir, oldest) >= MAX_PATH) return;
-        victim[MAX_PATH - 1] = L'\0';
-        DeleteFileW(victim);
+    WCHAR pattern[MAX_PATH];
+    if ((size_t)_snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX) >= MAX_PATH) {
+        return;
     }
+    pattern[MAX_PATH - 1] = L'\0';
+
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+
+    /*
+     * Names sort chronologically because build_dump_path() formats the local
+     * timestamp as YYYYMMDD-HHMMSS, so "keep the largest KEEP names" is "keep
+     * the newest dumps" without touching timestamps.
+     */
+    WCHAR keep[CRASH_DUMPS_TO_KEEP][MAX_PATH];
+    int keep_count = 0;
+
+    WCHAR (*victims)[MAX_PATH] = (WCHAR (*)[MAX_PATH])malloc(sizeof(WCHAR[MAX_PATH]) * CRASH_PRUNE_MAX_DELETES);
+    int victim_count = 0;
+    bool have_victims = (victims != NULL);
+
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+
+        /* Insertion-sort into the small keeper array (descending = newest first). */
+        int slot = keep_count;
+        while (slot > 0 && _wcsicmp(fd.cFileName, keep[slot - 1]) > 0) {
+            if (slot < CRASH_DUMPS_TO_KEEP) {
+                wcsncpy(keep[slot], keep[slot - 1], MAX_PATH - 1);
+                keep[slot][MAX_PATH - 1] = L'\0';
+            }
+            slot--;
+        }
+
+        bool displaced = false;
+        WCHAR evicted[MAX_PATH];
+        evicted[0] = L'\0';
+        if (slot < CRASH_DUMPS_TO_KEEP) {
+            if (keep_count == CRASH_DUMPS_TO_KEEP) {
+                wcsncpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1], MAX_PATH - 1);
+                evicted[MAX_PATH - 1] = L'\0';
+                displaced = true;
+            }
+            wcsncpy(keep[slot], fd.cFileName, MAX_PATH - 1);
+            keep[slot][MAX_PATH - 1] = L'\0';
+            if (keep_count < CRASH_DUMPS_TO_KEEP) keep_count++;
+        } else {
+            wcsncpy(evicted, fd.cFileName, MAX_PATH - 1);
+            evicted[MAX_PATH - 1] = L'\0';
+            displaced = true;
+        }
+
+        if (displaced && have_victims) {
+            if (victim_count < CRASH_PRUNE_MAX_DELETES) {
+                wcsncpy(victims[victim_count], evicted, MAX_PATH - 1);
+                victims[victim_count][MAX_PATH - 1] = L'\0';
+                victim_count++;
+            }
+            /* Beyond the bound the surplus simply stays until the next start. */
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+
+    /*
+     * Collect the surplus in the same scan that found the keepers, then delete
+     * it after the find handle is closed. Deleting during enumeration makes
+     * FindNextFile's results undefined, and rescanning once per victim would
+     * make this O(deletions x entries) - noticeable on a folder that has
+     * accumulated hundreds of dumps. The list is bounded so a pathological
+     * folder cannot drive the memory use either.
+     */
+    if (have_victims) {
+        for (int i = 0; i < victim_count; ++i) {
+            WCHAR full[MAX_PATH];
+            if ((size_t)_snwprintf(full, MAX_PATH, L"%ls\\%ls", s_dir, victims[i]) >= MAX_PATH) {
+                continue;
+            }
+            full[MAX_PATH - 1] = L'\0';
+            DeleteFileW(full);
+        }
+    }
+    free(victims);
 }
 
 /* ------------------------------------------------------------------------- */
