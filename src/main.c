@@ -19,6 +19,12 @@
 #define IDLE_MEM_TRIM_DELAY_MS  5000UL
 #define TRAY_RETRY_INTERVAL_MS  1500UL
 #define TRAY_RETRY_MAX_ATTEMPTS 20U
+/*
+ * Fallback supervision cadence, used only when the registered exit wait could
+ * not be armed. aria2 restarting has to stay timely, but this is a rare path,
+ * so a one-second poll is cheap enough to be the safety net.
+ */
+#define CHILD_POLL_INTERVAL_MS  1000UL
 
 static const WCHAR kWindowClass[] = L"Aria2ManagerHiddenWnd";
 static const WCHAR kMutexName[]   = L"Local\\Aria2Manager_SingleInstance_Mutex";
@@ -71,6 +77,18 @@ static void schedule_start_retry_or_report(HWND hwnd) {
     }
 }
 
+/*
+ * RegisterWaitForSingleObject can fail (thread-pool pressure, handle limits).
+ * When it does, nothing would ever notice aria2 exiting: the manager would sit
+ * in the tray reporting "running" with no child, and the restart loop - the
+ * whole point of this program - would never fire. Poll instead.
+ */
+static void ensure_child_supervision(HWND hwnd) {
+    if (hwnd && !g_app.cleaned_up && aria2_proc_needs_poll(&g_app.proc)) {
+        SetTimer(hwnd, IDT_CHILD_POLL, CHILD_POLL_INTERVAL_MS, NULL);
+    }
+}
+
 static void set_efficiency_mode(bool enable) {
     HANDLE self = GetCurrentProcess();
     SetPriorityClass(self, enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
@@ -110,6 +128,7 @@ static void shutdown_and_exit(HWND hwnd) {
     KillTimer(hwnd, IDT_RESTART_BACKOFF);
     KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
     KillTimer(hwnd, IDT_TRAY_RETRY);
+    KillTimer(hwnd, IDT_CHILD_POLL);
     cleanup_once();
     DestroyWindow(hwnd);
 }
@@ -238,6 +257,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                     /* Keep the recovery loop alive instead of going silent forever. */
                     schedule_start_retry_or_report(hwnd);
                 }
+                ensure_child_supervision(hwnd);
                 tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
                 schedule_idle_mem_trim(hwnd);
             }
@@ -245,6 +265,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
             if (!g_app.cleaned_up && !log_viewer_is_open(&g_app.log_viewer)) {
                 reclaim_idle_memory();
+            }
+        } else if (wparam == IDT_CHILD_POLL) {
+            if (g_app.cleaned_up || !aria2_proc_needs_poll(&g_app.proc)) {
+                /* Supervision is no longer needed (or we are going away). */
+                KillTimer(hwnd, IDT_CHILD_POLL);
+                return 0;
+            }
+            if (!aria2_proc_is_running(&g_app.proc)) {
+                /*
+                 * Same handling a registered callback would have produced, with
+                 * the *current* generation: aria2_proc_on_exited() ignores a
+                 * stale generation, so passing 0 here would silently drop the
+                 * exit. Sent (not posted) so the restart decision happens while
+                 * this frame is still valid.
+                 */
+                KillTimer(hwnd, IDT_CHILD_POLL);
+                SendMessageW(hwnd, WM_APP_ARIA2_EXITED,
+                             (WPARAM)aria2_proc_current_gen(&g_app.proc), 0);
             }
         } else if (wparam == IDT_TRAY_RETRY) {
             if (g_app.cleaned_up ||
@@ -307,9 +345,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_RESTART_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
+            KillTimer(hwnd, IDT_CHILD_POLL);
             if (!aria2_proc_restart(&g_app.proc)) {
                 schedule_start_retry_or_report(hwnd);
             }
+            ensure_child_supervision(hwnd);
             tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
             break;
 
@@ -381,6 +421,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
             KillTimer(hwnd, IDT_TRAY_RETRY);
+            KillTimer(hwnd, IDT_CHILD_POLL);
             cleanup_once();
         }
         if (g_app.shutdown_reason_set) {
@@ -454,6 +495,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     if (!started) {
         schedule_start_retry_or_report(hwnd);
     }
+    ensure_child_supervision(hwnd);
 
     if (!tray_add_or_restore(&g_app.tray, started)) {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);

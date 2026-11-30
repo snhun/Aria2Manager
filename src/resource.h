@@ -26,5 +26,6 @@
 #define IDT_RESTART_BACKOFF     1
 #define IDT_IDLE_MEM_TRIM       2
 #define IDT_TRAY_RETRY          3
+#define IDT_CHILD_POLL          4
 
 #endif /* ARIA2_RESOURCE_H */

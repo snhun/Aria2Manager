@@ -874,6 +874,15 @@ bool aria2_proc_is_running(const Aria2Proc *ctx) {
     return WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT;
 }
 
+bool aria2_proc_needs_poll(const Aria2Proc *ctx) {
+    return ctx && ctx->process_handle != NULL && ctx->wait_handle == NULL;
+}
+
+LONG aria2_proc_current_gen(const Aria2Proc *ctx) {
+    if (!ctx) return 0;
+    return InterlockedCompareExchange((volatile LONG *)&ctx->run_gen, 0, 0);
+}
+
 void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {
     if (!ctx || !out_dir || out_cap == 0) return;
 

@@ -79,7 +79,7 @@ static void build_dump_path(WCHAR *out, size_t cap) {
  * collects the names, then a bounded number of deletes, is both complete and
  * linear. Runs at start-up only, never on the crash path.
  */
-static void prune_dumps(void) {
+static void prune_dumps(bool *out_have_recent) {
     WCHAR pattern[MAX_PATH];
     if ((size_t)_snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX) >= MAX_PATH) {
         return;
@@ -91,6 +91,18 @@ static void prune_dumps(void) {
     if (find == INVALID_HANDLE_VALUE) return;
 
     /*
+     * The "was there a recent crash?" answer is collected in this same pass
+     * instead of a separate scan of the same directory: start-up used to walk
+     * the dump folder twice, back to back.
+     */
+    FILETIME now_ft;
+    GetSystemTimeAsFileTime(&now_ft);
+    ULARGE_INTEGER now;
+    now.u.LowPart = now_ft.dwLowDateTime;
+    now.u.HighPart = now_ft.dwHighDateTime;
+    const ULONGLONG recent_window = 7ULL * 24ULL * 60ULL * 60ULL * 10000000ULL;
+
+    /*
      * Names sort chronologically because build_dump_path() formats the local
      * timestamp as YYYYMMDD-HHMMSS, so the lexicographically largest names are
      * the newest dumps. Keep a small sorted "newest first" list of those and
@@ -99,12 +111,28 @@ static void prune_dumps(void) {
     WCHAR keep[CRASH_DUMPS_TO_KEEP][MAX_PATH];
     int keep_count = 0;
 
-    WCHAR (*victims)[MAX_PATH] = (WCHAR (*)[MAX_PATH])malloc(sizeof(WCHAR[MAX_PATH]) * CRASH_PRUNE_MAX_DELETES);
+    /*
+     * Allocated on the first victim, not up front: a healthy install has nothing
+     * to prune, and reserving CRASH_PRUNE_MAX_DELETES * MAX_PATH (130 KB) on
+     * every start just to discover that is pure waste for a program whose whole
+     * point is a small footprint.
+     */
+    WCHAR (*victims)[MAX_PATH] = NULL;
     int victim_count = 0;
-    bool have_victims = (victims != NULL);
 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+
+        if (out_have_recent) {
+            ULARGE_INTEGER written;
+            written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            /* Only nag about dumps that are still worth investigating. */
+            if (now.QuadPart > written.QuadPart &&
+                (now.QuadPart - written.QuadPart) < recent_window) {
+                *out_have_recent = true;
+            }
+        }
 
         /*
          * Decide what this file displaces *before* shifting the keeper list:
@@ -142,7 +170,14 @@ static void prune_dumps(void) {
             evicted[MAX_PATH - 1] = L'\0';
         }
 
-        if (evicted[0] != L'\0' && have_victims && victim_count < CRASH_PRUNE_MAX_DELETES) {
+        if (evicted[0] != L'\0' && victim_count < CRASH_PRUNE_MAX_DELETES) {
+            if (!victims) {
+                victims = (WCHAR (*)[MAX_PATH])malloc(sizeof(WCHAR[MAX_PATH]) * CRASH_PRUNE_MAX_DELETES);
+                if (!victims) {
+                    /* Cannot queue deletions: leave the folder as it is. */
+                    break;
+                }
+            }
             wcsncpy(victims[victim_count], evicted, MAX_PATH - 1);
             victims[victim_count][MAX_PATH - 1] = L'\0';
             victim_count++;
@@ -159,7 +194,7 @@ static void prune_dumps(void) {
      * accumulated hundreds of dumps. The list is bounded so a pathological
      * folder cannot drive the memory use either.
      */
-    if (have_victims) {
+    if (victims) {
         for (int i = 0; i < victim_count; ++i) {
             WCHAR full[MAX_PATH];
             if ((size_t)_snwprintf(full, MAX_PATH, L"%ls\\%ls", s_dir, victims[i]) >= MAX_PATH) {
@@ -246,34 +281,12 @@ void crash_handler_install(const WCHAR *app_dir) {
     /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%. */
     if (!set_dir_from(app_dir, L"\\crashdumps")) return;
 
-    WIN32_FIND_DATAW fd;
-    WCHAR pattern[MAX_PATH];
-    if ((size_t)_snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX) < MAX_PATH) {
-        pattern[MAX_PATH - 1] = L'\0';
-        HANDLE find = FindFirstFileW(pattern, &fd);
-        if (find != INVALID_HANDLE_VALUE) {
-            FILETIME now_ft;
-            GetSystemTimeAsFileTime(&now_ft);
-            ULARGE_INTEGER now;
-            now.u.LowPart = now_ft.dwLowDateTime;
-            now.u.HighPart = now_ft.dwHighDateTime;
-            const ULONGLONG recent_window = 7ULL * 24ULL * 60ULL * 60ULL * 10000000ULL;
-
-            do {
-                ULARGE_INTEGER written;
-                written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
-                written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
-                /* Only nag about dumps that are still worth investigating. */
-                if (now.QuadPart > written.QuadPart &&
-                    (now.QuadPart - written.QuadPart) < recent_window) {
-                    s_have_previous_dump = true;
-                }
-            } while (FindNextFileW(find, &fd));
-            FindClose(find);
-        }
-    }
-
-    prune_dumps();
+    /*
+     * One directory walk answers both questions: whether a recent dump should
+     * be surfaced on start-up, and which old dumps to delete. These used to be
+     * two back-to-back scans of the same folder.
+     */
+    prune_dumps(&s_have_previous_dump);
     SetUnhandledExceptionFilter(crash_filter);
 }
 

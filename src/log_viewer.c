@@ -599,15 +599,15 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                     }
                 }
                 /*
-                 * An empty slice only means "the file is empty" when the file
-                 * really is empty. A 64 KB tail window that contains a single
-                 * line with no newline can also trim down to nothing, and
-                 * reporting that as "(aria2.log is currently empty)" was wrong.
+                 * Only render when there is something to render. An empty
+                 * result here cannot mean "the file is empty": that case
+                 * returns early at the `to_read == 0` branch above (an empty
+                 * file always leaves to_read at 0), so reaching this point with
+                 * nothing left means the tail window held no complete line.
+                 * Replacing the view with "(empty)" there would be wrong.
                  */
                 if (text_len > 0) {
                     convert_and_render_log(lv, text, text_len, !full_reload);
-                } else if (full_reload && fsize.QuadPart == 0) {
-                    convert_and_render_log(lv, text, 0, false);
                 }
 
                 lv->last_offset.QuadPart = start_pos.QuadPart + (LONGLONG)valid_bytes;

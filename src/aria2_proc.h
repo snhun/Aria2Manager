@@ -68,4 +68,15 @@ void  aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap
 bool  aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv);
 void  aria2_proc_cleanup(Aria2Proc *ctx);
 
+/*
+ * True when the exit of the running child is not covered by a registered wait
+ * callback (RegisterWaitForSingleObject can fail under thread-pool pressure).
+ * The caller then has to poll aria2_proc_is_running() instead, otherwise a dead
+ * aria2 would go unnoticed and never be restarted.
+ */
+bool aria2_proc_needs_poll(const Aria2Proc *ctx);
+
+/* Generation of the currently launched child; WM_APP_ARIA2_EXITED carries it. */
+LONG aria2_proc_current_gen(const Aria2Proc *ctx);
+
 #endif /* ARIA2_PROC_H */
