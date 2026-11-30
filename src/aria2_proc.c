@@ -147,13 +147,30 @@ static void resolve_base_paths(Aria2Proc *ctx) {
         if (slash) {
             *slash = L'\0';
         }
+        /*
+         * The executable can live at a drive root ("C:\\Aria2Manager.exe").
+         * Stripping the last backslash then leaves "C:", and "C:" is *not* the
+         * drive root - it means "the current directory on C:", so "C:\\aria2c.exe"
+         * would resolve somewhere else entirely. Keep the separator in that one
+         * case so every join below produces an absolute path.
+         */
+        if (ctx->base_dir[0] != L'\0' && ctx->base_dir[1] == L':' &&
+            ctx->base_dir[2] == L'\0') {
+            ctx->base_dir[2] = L'\\';
+            ctx->base_dir[3] = L'\0';
+        }
     }
 
-    int n1 = _snwprintf(ctx->aria2_exe, MAX_PATH, L"%ls\\aria2c.exe", ctx->base_dir);
+    /* base_dir already ends with a separator when it is a drive root, so the
+       join must not add a second one. */
+    const WCHAR *sep = (ctx->base_dir[0] != L'\0' &&
+                        ctx->base_dir[wcslen(ctx->base_dir) - 1] == L'\\') ? L"" : L"\\";
+
+    int n1 = _snwprintf(ctx->aria2_exe, MAX_PATH, L"%ls%lsaria2c.exe", ctx->base_dir, sep);
     if (n1 < 0 || n1 >= MAX_PATH) ctx->aria2_exe[0] = L'\0';
     else ctx->aria2_exe[MAX_PATH - 1] = L'\0';
 
-    int n2 = _snwprintf(ctx->conf_path, MAX_PATH, L"%ls\\aria2.conf", ctx->base_dir);
+    int n2 = _snwprintf(ctx->conf_path, MAX_PATH, L"%ls%lsaria2.conf", ctx->base_dir, sep);
     if (n2 < 0 || n2 >= MAX_PATH) ctx->conf_path[0] = L'\0';
     else ctx->conf_path[MAX_PATH - 1] = L'\0';
 }
