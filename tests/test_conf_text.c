@@ -248,6 +248,74 @@ static void test_bom_short_buffers(void) {
     assert(aria2_sanitize_trackers("\xEF\xBB\xBF" "udp://a.example:80/x", 22, out, sizeof(out)) == 1);
 }
 
+static void test_tracker_dedup_across_growth(void) {
+    /*
+     * The de-duplication set doubles as the load factor rises. Growth must not
+     * lose or duplicate entries, so exercise a list well past the initial 1024
+     * slots, with the duplicates spread across the whole file.
+     */
+    const size_t unique = 5000;
+    size_t cap = unique * 80 * 2;
+    char *raw = (char *)malloc(cap);
+    char *out = (char *)malloc(cap);
+    assert(raw && out);
+
+    size_t pos = 0;
+    for (size_t i = 0; i < unique; ++i) {
+        pos += (size_t)snprintf(raw + pos, cap - pos, "udp://t%zu.example.org:6969/announce\n", i);
+    }
+    /* A second pass of every entry: all of these must be recognised as dups. */
+    for (size_t i = 0; i < unique; ++i) {
+        pos += (size_t)snprintf(raw + pos, cap - pos, "udp://t%zu.example.org:6969/announce\n", i);
+    }
+
+    size_t n = aria2_sanitize_trackers(raw, pos, out, cap);
+    assert(n == unique);
+
+    /* Every kept entry must be unique, and the count of commas must match. */
+    size_t commas = 0;
+    for (size_t i = 0; out[i]; ++i) {
+        if (out[i] == ',') commas++;
+    }
+    assert(commas + 1 == unique);
+
+    /* Spot-check that the first and last entries survived in order. */
+    assert(strncmp(out, "udp://t0.example.org:6969/announce,", 34) == 0);
+    assert(strstr(out, ",udp://t4999.example.org:6969/announce") != NULL);
+    assert(strstr(out, ",udp://t4999.example.org:6969/announce,udp") == NULL);
+
+    free(raw);
+    free(out);
+}
+
+static void test_long_values(void) {
+    /*
+     * The parser used to hand the splitter a fixed 1024 byte value buffer. The
+     * splitter refuses values that do not fit (it never truncates), so every
+     * line longer than that was silently ignored - a realistic `bt-tracker=`
+     * list is already several KB. The buffer is now sized per line; this pins
+     * the contract the parser relies on.
+     */
+    static char line[8192];
+    static char val[8192];
+    char key[64];
+
+    size_t p = 0;
+    p += (size_t)snprintf(line + p, sizeof(line) - p, "bt-tracker=");
+    for (int i = 0; i < 134; ++i) {
+        p += (size_t)snprintf(line + p, sizeof(line) - p, "%sudp://t%d.example.org:6969/announce",
+                              i ? "," : "", i);
+    }
+    assert(p > 4096);
+    assert(aria2_conf_split_line(line, key, sizeof(key), val, sizeof(val)));
+    assert(strcmp(key, "bt-tracker") == 0);
+    assert(strlen(val) == p - strlen("bt-tracker="));
+
+    /* A buffer that is genuinely too small must still be refused, not clipped. */
+    char tiny[64];
+    assert(!aria2_conf_split_line(line, key, sizeof(key), tiny, sizeof(tiny)));
+}
+
 int main(void) {
     test_path_normalization();
     test_conf_splitter();
@@ -257,6 +325,8 @@ int main(void) {
     test_conf_updater_edge_cases();
     test_json_escape();
     test_bom_short_buffers();
+    test_tracker_dedup_across_growth();
+    test_long_values();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;
 }
