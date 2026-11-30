@@ -21,6 +21,116 @@ static bool has_utf8_bom(const char *s, size_t len) {
            (unsigned char)s[2] == 0xBF;
 }
 
+/* ASCII case-insensitive compare of two NUL-terminated strings (CRT-free, so
+   the module keeps building on any host). */
+static bool equals_ci(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool parse_conf_bool(const char *val, bool default_val) {
+    if (!val || !*val) return default_val;
+    if (equals_ci(val, "true") || strcmp(val, "1") == 0) return true;
+    if (equals_ci(val, "false") || strcmp(val, "0") == 0) return false;
+    return default_val;
+}
+
+/* Copy only when it fits, NUL included. Returns false on a would-be truncation. */
+static bool copy_field(char *dst, size_t cap, const char *src) {
+    size_t len = strlen(src);
+    if (len + 1 > cap) {
+        dst[0] = '\0';
+        return false;
+    }
+    memcpy(dst, src, len + 1);
+    return true;
+}
+
+void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
+                               Aria2ConfSettings *out) {
+    if (!out) return;
+
+    memset(out, 0, sizeof(*out));
+    out->rpc_enabled = !conf_exists;   /* --enable-rpc is only implied without a conf */
+    out->rpc_port = ARIA2_CONF_DEFAULT_RPC_PORT;
+    if (!text) return;
+
+    /*
+     * The scan is bounded by `len`, but also stops at the first NUL: a read may
+     * return more bytes than the text it contains (embedded NULs, a sparse tail),
+     * and nothing past one is configuration. This is what the previous
+     * strchr-based parser did implicitly.
+     */
+    const char *end = (const char *)memchr(text, '\0', len);
+    if (!end) end = text + len;
+
+    const char *p = text;
+    if (has_utf8_bom(text, (size_t)(end - text))) p += 3;
+
+    char key[64];
+    char val[ARIA2_CONF_PATH_MAX];
+
+    /*
+     * The input is read-only: every field is copied out of the caller's buffer,
+     * never rewritten in it. A line is processed through its length alone, so
+     * the scan works on any slice of a larger read and needs no NUL terminator.
+     */
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+
+        if (line_len >= ARIA2_CONF_LINE_MAX_BYTES) {
+            /* Longer than any line worth parsing: skip it whole instead of
+               handing the splitter a truncated key/value pair. */
+            if (!nl) break;
+            p = nl + 1;
+            continue;
+        }
+
+        if (aria2_conf_split_line_n(p, line_len, key, sizeof(key), val, sizeof(val))) {
+            if (aria2_conf_key_equals(key, "enable-rpc")) {
+                out->rpc_enabled = parse_conf_bool(val, out->rpc_enabled);
+            } else if (aria2_conf_key_equals(key, "rpc-secure")) {
+                out->rpc_secure = parse_conf_bool(val, out->rpc_secure);
+            } else if (aria2_conf_key_equals(key, "rpc-listen-port")) {
+                char *num_end = NULL;
+                long port = strtol(val, &num_end, 10);
+                if (num_end && *num_end == '\0' && port > 0 && port <= 65535) {
+                    out->rpc_port = (int)port;
+                }
+            } else if (aria2_conf_key_equals(key, "rpc-secret")) {
+                /*
+                 * A secret that does not fit is worse than none: every RPC call
+                 * would authenticate with a truncated token and fail, and the
+                 * only visible symptom would be "graceful shutdown stopped
+                 * working". Drop it so the caller falls back to the explicit
+                 * "RPC not manageable" path instead of a half-working one.
+                 */
+                copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
+            } else if (aria2_conf_key_equals(key, "log")) {
+                if (val[0] != '\0' && strcmp(val, "-") != 0) {
+                    out->has_log = copy_field(out->log_path, sizeof(out->log_path), val);
+                }
+            } else if (aria2_conf_key_equals(key, "dir")) {
+                if (val[0] != '\0') {
+                    copy_field(out->download_dir, sizeof(out->download_dir), val);
+                }
+            } else if (aria2_conf_key_equals(key, "input-file")) {
+                if (val[0] != '\0') {
+                    copy_field(out->input_file, sizeof(out->input_file), val);
+                }
+            }
+        }
+
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
 void aria2_normalize_win_path(char *path) {
     if (!path || !*path) return;
 
@@ -75,18 +185,18 @@ void aria2_normalize_win_path(char *path) {
     }
 }
 
-bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
-                           char *out_val, size_t val_cap) {
+bool aria2_conf_split_line_n(const char *line, size_t line_len,
+                             char *out_key, size_t key_cap,
+                             char *out_val, size_t val_cap) {
     if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return false;
 
-    if (has_utf8_bom(line, strlen(line))) {
-        line += 3;
-    }
+    const char *end = line + line_len;
+    if (has_utf8_bom(line, line_len)) line += 3;
 
-    while (*line == ' ' || *line == '\t') line++;
-    if (*line == '#' || *line == '\0' || *line == '\r' || *line == '\n') return false;
+    while (line < end && (*line == ' ' || *line == '\t')) line++;
+    if (line >= end || *line == '#') return false;
 
-    const char *eq = strchr(line, '=');
+    const char *eq = (const char *)memchr(line, '=', (size_t)(end - line));
     if (!eq) return false;
 
     const char *key_end = eq;
@@ -99,10 +209,11 @@ bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
     out_key[key_len] = '\0';
 
     const char *val = eq + 1;
-    while (*val == ' ' || *val == '\t') val++;
+    while (val < end && (*val == ' ' || *val == '\t')) val++;
 
-    const char *val_end = val + strlen(val);
-    while (val_end > val && (val_end[-1] == '\r' || val_end[-1] == '\n' || val_end[-1] == ' ' || val_end[-1] == '\t')) {
+    const char *val_end = end;
+    while (val_end > val && (val_end[-1] == '\r' || val_end[-1] == '\n' ||
+                             val_end[-1] == ' ' || val_end[-1] == '\t')) {
         val_end--;
     }
 
@@ -117,6 +228,12 @@ bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
     memcpy(out_val, val, val_len);
     out_val[val_len] = '\0';
     return true;
+}
+
+bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
+                           char *out_val, size_t val_cap) {
+    if (!line) return false;
+    return aria2_conf_split_line_n(line, strlen(line), out_key, key_cap, out_val, val_cap);
 }
 
 bool aria2_conf_key_equals(const char *key, const char *name) {

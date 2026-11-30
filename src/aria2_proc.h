@@ -57,7 +57,6 @@ void  aria2_set_process_ecoqos(HANDLE hproc, bool enable);
 bool  aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd);
 void  aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
 bool  aria2_proc_start(Aria2Proc *ctx);
-void  aria2_proc_stop(Aria2Proc *ctx);
 bool  aria2_proc_restart(Aria2Proc *ctx);
 bool  aria2_proc_conf_stale(const Aria2Proc *ctx);
 bool  aria2_proc_rearm_if_gave_up(Aria2Proc *ctx);

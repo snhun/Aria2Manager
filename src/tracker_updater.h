@@ -29,4 +29,11 @@ void tracker_updater_reap_thread(void);
 /* Abort any in-flight background tracker update cleanly on app exit/shutdown */
 void tracker_updater_cancel(void);
 
+/*
+ * Raise the abort flag without waiting. Signalling first and joining later lets
+ * the worker unwind while the main thread is busy flushing aria2, which is what
+ * keeps a shutdown inside the window Windows allows.
+ */
+void tracker_updater_cancel_begin(void);
+
 #endif /* ARIA2_TRACKER_UPDATER_H */

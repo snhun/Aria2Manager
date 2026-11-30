@@ -33,6 +33,35 @@ jobs:
           cmake --build build-tests
           ctest --test-dir build-tests --output-on-failure
 
+      - name: 单元测试（ASan/UBSan）
+        # 上一轮的真实缺陷（配置解析里的 double free）只有在内存检查器下才现形，
+        # 普通 Debug 构建跑得再绿也发现不了。
+        run: |
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+            ctest --test-dir build-asan --output-on-failure
+
+  cross-compile:
+    # 纯 Windows 的那些 .c 在 Linux 上从来不编译，编译器警告和真错误要等到
+    # windows-latest 才暴露。MinGW 交叉编译把这一步提前，且 --Werror 一票否决。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: 安装 MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: 交叉编译（零警告）
+        run: |
+          cmake -B build-mingw -DCMAKE_BUILD_TYPE=Release -DAPP_VERSION=1.0.0 \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
+            -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DARIA2_BUILD_TESTS=OFF
+          cmake --build build-mingw
+
   static-analysis:
     runs-on: ubuntu-latest
     steps:

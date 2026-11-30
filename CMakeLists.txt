@@ -32,6 +32,7 @@ if(WIN32)
         src/tracker_updater.c
         src/conf_text.c
         src/retry.c
+        src/text_util.c
         src/shell_open.c
         src/tray.c
         res/app.rc
@@ -82,6 +83,14 @@ endif()
 # ---------------------------------------------------------------------------
 # Unit tests: `cmake --build <dir> && ctest --test-dir <dir> --output-on-failure`
 # ---------------------------------------------------------------------------
+#
+# The tests only cover the portable modules, so they are built on the host. A
+# cross build (CMAKE_CROSSCOMPILING) would produce Windows binaries that this
+# machine cannot run, and CI asks for the product only; gating them here keeps
+# `-DBUILD_TESTING=OFF` and plain cross builds from compiling them at all.
+option(ARIA2_BUILD_TESTS "Build the portable unit tests" ON)
+
+if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
 enable_testing()
 
 add_executable(test_conf_text
@@ -113,3 +122,19 @@ else()
 endif()
 
 add_test(NAME retry COMMAND test_retry)
+
+add_executable(test_text_util
+    tests/test_text_util.c
+    src/text_util.c
+)
+
+target_compile_definitions(test_text_util PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+if(MSVC)
+    target_compile_options(test_text_util PRIVATE /W4)
+else()
+    target_compile_options(test_text_util PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME text_util COMMAND test_text_util)
+endif()

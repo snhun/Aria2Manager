@@ -260,13 +260,20 @@ static void test_tracker_dedup_across_growth(void) {
     char *out = (char *)malloc(cap);
     assert(raw && out);
 
+    /*
+     * %zu is a C99 addition the MSVC CRT only accepts from VS2015 onwards and
+     * still warns about under /W4, so the index is formatted as unsigned long:
+     * this test has to build cleanly with the same compiler as the product.
+     */
     size_t pos = 0;
     for (size_t i = 0; i < unique; ++i) {
-        pos += (size_t)snprintf(raw + pos, cap - pos, "udp://t%zu.example.org:6969/announce\n", i);
+        pos += (size_t)snprintf(raw + pos, cap - pos, "udp://t%lu.example.org:6969/announce\n",
+                                (unsigned long)i);
     }
     /* A second pass of every entry: all of these must be recognised as dups. */
     for (size_t i = 0; i < unique; ++i) {
-        pos += (size_t)snprintf(raw + pos, cap - pos, "udp://t%zu.example.org:6969/announce\n", i);
+        pos += (size_t)snprintf(raw + pos, cap - pos, "udp://t%lu.example.org:6969/announce\n",
+                                (unsigned long)i);
     }
 
     size_t n = aria2_sanitize_trackers(raw, pos, out, cap);
@@ -316,6 +323,122 @@ static void test_long_values(void) {
     assert(!aria2_conf_split_line(line, key, sizeof(key), tiny, sizeof(tiny)));
 }
 
+static void test_parse_settings(void) {
+    Aria2ConfSettings st;
+
+    /* Without a conf aria2 is launched with --enable-rpc; with one it must be
+       asked for explicitly, exactly like aria2 itself. */
+    aria2_conf_parse_settings(NULL, 0, true, &st);
+    assert(!st.rpc_enabled);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+    assert(!st.has_log);
+
+    aria2_conf_parse_settings(NULL, 0, false, &st);
+    assert(st.rpc_enabled);
+
+    const char *conf =
+        "\xEF\xBB\xBF" "# comment\r\n"
+        "dir=D:/Downloads\r\n"
+        "log=aria2.log\r\n"
+        "input-file=aria2.session\r\n"
+        "enable-rpc=true\r\n"
+        "rpc-secret=s3cr3t\r\n"
+        "rpc-listen-port=6801\r\n";
+    aria2_conf_parse_settings(conf, strlen(conf), true, &st);
+    assert(st.rpc_enabled);
+    assert(!st.rpc_secure);
+    assert(st.rpc_port == 6801);
+    assert(strcmp(st.rpc_secret, "s3cr3t") == 0);
+    assert(st.has_log);
+    assert(strcmp(st.log_path, "aria2.log") == 0);
+    assert(strcmp(st.download_dir, "D:/Downloads") == 0);
+    assert(strcmp(st.input_file, "aria2.session") == 0);
+
+    /* `log=-` means "no log file" and must not be taken as a path. */
+    const char *no_log = "log=-\r\nenable-rpc=false\r\n";
+    aria2_conf_parse_settings(no_log, strlen(no_log), true, &st);
+    assert(!st.has_log);
+    assert(!st.rpc_enabled);
+
+    /* The last occurrence of a key wins, as it does for aria2. */
+    const char *dup = "rpc-listen-port=6801\r\nrpc-listen-port=6900\r\n";
+    aria2_conf_parse_settings(dup, strlen(dup), true, &st);
+    assert(st.rpc_port == 6900);
+
+    /* An out-of-range or malformed port leaves the default in place. */
+    const char *bad_port = "rpc-listen-port=70000\r\n";
+    aria2_conf_parse_settings(bad_port, strlen(bad_port), true, &st);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+
+    /*
+     * Regression: this used to be parsed with a per-line realloc that freed the
+     * block realloc had just consumed (a double free), and the value buffer was
+     * a fixed 1024 bytes so any longer line was silently dropped. Two lines that
+     * each outgrow the previous buffer exercise the exact growth sequence.
+     */
+    static char big[8192];
+    size_t p = 0;
+    p += (size_t)snprintf(big + p, sizeof(big) - p, "rpc-secret=");
+    for (int i = 0; i < 200; ++i) p += (size_t)snprintf(big + p, sizeof(big) - p, "s");
+    p += (size_t)snprintf(big + p, sizeof(big) - p, "\r\ndir=");
+    for (int i = 0; i < 400; ++i) p += (size_t)snprintf(big + p, sizeof(big) - p, "d");
+    p += (size_t)snprintf(big + p, sizeof(big) - p, "\r\nenable-rpc=true\r\n");
+
+    aria2_conf_parse_settings(big, p, true, &st);
+    assert(strlen(st.rpc_secret) == 200);
+    assert(strlen(st.download_dir) == 400);
+    assert(st.rpc_enabled);
+
+    /*
+     * A value that cannot fit its field is dropped, never truncated: a secret
+     * one byte past the buffer would silently authenticate every RPC call with
+     * the wrong token, whose only symptom is "graceful shutdown stopped working".
+     */
+    static char huge[ARIA2_CONF_PATH_MAX + 64];
+    size_t hp = (size_t)snprintf(huge, sizeof(huge), "rpc-secret=");
+    for (size_t i = 0; i < ARIA2_CONF_SECRET_MAX; ++i) huge[hp++] = 'x';  /* exactly too long */
+    huge[hp] = '\0';
+    aria2_conf_parse_settings(huge, hp, true, &st);
+    assert(st.rpc_secret[0] == '\0');
+
+    /* One byte shorter does fit, and is kept intact. */
+    huge[hp - 1] = '\0';
+    aria2_conf_parse_settings(huge, hp - 1, true, &st);
+    assert(strlen(st.rpc_secret) == ARIA2_CONF_SECRET_MAX - 1);
+
+    /*
+     * A NUL byte inside the buffer ends the scan: the caller's read length may
+     * exceed the text when the file contains embedded NULs, and everything past
+     * one is not configuration. This is also what the old strchr-based parser
+     * did implicitly.
+     */
+    const char nul_mid[] = "enable-rpc=false\0enable-rpc=true";
+    aria2_conf_parse_settings(nul_mid, sizeof(nul_mid) - 1, true, &st);
+    assert(!st.rpc_enabled);
+
+    /* Lines without a trailing newline at end of file are still parsed. */
+    const char *no_eol = "enable-rpc=true";
+    aria2_conf_parse_settings(no_eol, strlen(no_eol), true, &st);
+    assert(st.rpc_enabled);
+
+    /* An over-long line is skipped whole instead of being half-parsed. */
+    static char overlong[ARIA2_CONF_LINE_MAX_BYTES + 64];
+    memset(overlong, 'k', sizeof(overlong));
+    const char *head = "enable-rpc=false\nenable-rpc=true\n";
+    size_t head_len = strlen(head);
+    memcpy(overlong, head, head_len);
+    aria2_conf_parse_settings(overlong, sizeof(overlong), true, &st);
+    assert(st.rpc_enabled);
+
+    /* A line that is exactly at the limit is still skipped (the bound is the
+       longest line the parser will look at, not one it will accept). */
+    memset(overlong, 'k', sizeof(overlong));
+    overlong[ARIA2_CONF_LINE_MAX_BYTES - 1] = '\n';
+    memcpy(overlong, "enable-rpc=true\n", strlen("enable-rpc=true\n"));
+    aria2_conf_parse_settings(overlong, ARIA2_CONF_LINE_MAX_BYTES, true, &st);
+    assert(st.rpc_enabled);
+}
+
 int main(void) {
     test_path_normalization();
     test_conf_splitter();
@@ -327,6 +450,7 @@ int main(void) {
     test_bom_short_buffers();
     test_tracker_dedup_across_growth();
     test_long_values();
+    test_parse_settings();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;
 }

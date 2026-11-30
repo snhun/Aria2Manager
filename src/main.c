@@ -81,18 +81,26 @@ static void set_efficiency_mode(bool enable) {
  * Shutdown order matters. Windows only allows a few seconds between
  * WM_ENDSESSION and the kill (HungAppTimeout, 5 s by default), and
  * aria2_proc_stop alone can spend ~3 s waiting for the session flush. The
- * auxiliary threads must therefore never run before it: the previous order
+ * auxiliary threads must therefore never run before it: an earlier order
  * waited up to 4 s on the watcher and the tracker worker first, so a slow
  * aria2 could push the whole shutdown past the limit and get killed - losing
  * exactly the session data the graceful path exists to protect.
+ *
+ * The threads are told to stop *first* but not waited on: signalling is
+ * instantaneous, and it lets them unwind while aria2 is being flushed instead
+ * of adding their teardown time afterwards. Only the joins come after.
  */
 static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
     g_app.cleaned_up = true;
 
     set_efficiency_mode(false);
+    tracker_updater_cancel_begin();
+    conf_watch_request_stop();
+
     aria2_proc_cleanup(&g_app.proc);   /* critical: flush aria2.session */
-    tracker_updater_cancel();
+
+    tracker_updater_cancel();          /* join whatever is still running */
     conf_watch_stop();
     log_viewer_close(&g_app.log_viewer);
     tray_cleanup(&g_app.tray);
@@ -152,7 +160,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (!aria2_proc_is_running(&g_app.proc)) {
             bool rearmed = aria2_proc_rearm_if_gave_up(&g_app.proc);
             if (rearmed && aria2_proc_start(&g_app.proc)) {
-                tray_update_status(&g_app.tray, true);
+                tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+            } else if (rearmed) {
+                /* Re-armed but still failing: keep the backoff loop alive
+                   instead of dropping back to silence after one attempt. */
+                schedule_start_retry_or_report(hwnd);
             }
         }
         schedule_idle_mem_trim(hwnd);

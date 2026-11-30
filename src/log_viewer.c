@@ -3,6 +3,7 @@
 #include "resource.h"
 #include "shell_open.h"
 #include "sys_dll.h"
+#include "text_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,14 +15,6 @@
    buffer is sized in characters: 256 K chars is 256 KB of ASCII text. */
 #define LOG_EDIT_LIMIT_CHARS    (256 * 1024)
 #define LOG_TRIM_THRESHOLD      (96 * 1024)
-/*
- * Worst-case per-line growth when a chunk is rendered. format_line_prefix
- * emits '[' + at most LOG_PREFIX_MAX_DIGITS digits + ']' + ' ', and a bare LF
- * becomes CRLF for one more character. The static assertion below keeps the two
- * constants in step: under-sizing this would let the render buffer overflow.
- */
-#define LOG_PREFIX_MAX_DIGITS   10
-#define LOG_LINE_OVERHEAD_W     (LOG_PREFIX_MAX_DIGITS + 4)
 #define LOG_TAIL_HASH_BYTES     64U
 #define LOG_REFRESH_TIMER_ID    101
 #define LOG_REFRESH_INTERVAL_MS 1000
@@ -193,77 +186,9 @@ static uint64_t fnv1a_64(const char *data, size_t len) {
     return h;
 }
 
-/* "[0001] " - runs once per rendered line, so keep it allocation/CRT free. */
-static size_t format_line_prefix(WCHAR *dst, unsigned int line_num) {
-    WCHAR digits[LOG_PREFIX_MAX_DIGITS];
-    int n = 0;
-    unsigned int v = line_num;
-
-    do {
-        digits[n++] = (WCHAR)(L'0' + (v % 10U));
-        v /= 10U;
-    } while (v != 0U && n < LOG_PREFIX_MAX_DIGITS);
-    while (n < 4) {
-        digits[n++] = L'0';
-    }
-
-    size_t o = 0;
-    dst[o++] = L'[';
-    while (n > 0) {
-        dst[o++] = digits[--n];
-    }
-    dst[o++] = L']';
-    dst[o++] = L' ';
-    dst[o] = L'\0';
-    return o;
-}
-
-static void format_bytes(WCHAR *buf, size_t cap, uint64_t bytes) {
-    if (!buf || cap == 0) return;
-    if (bytes < 1024ULL) {
-        _snwprintf(buf, cap, L"%llu B", (unsigned long long)bytes);
-    } else if (bytes < 1024ULL * 1024ULL) {
-        _snwprintf(buf, cap, L"%llu.%llu KB",
-                   (unsigned long long)(bytes / 1024ULL),
-                   (unsigned long long)((bytes % 1024ULL) * 10ULL / 1024ULL));
-    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
-        _snwprintf(buf, cap, L"%llu.%llu MB",
-                   (unsigned long long)(bytes / (1024ULL * 1024ULL)),
-                   (unsigned long long)((bytes >> 10) % 1024ULL * 10ULL / 1024ULL));
-    } else {
-        _snwprintf(buf, cap, L"%llu.%llu GB",
-                   (unsigned long long)(bytes / (1024ULL * 1024ULL * 1024ULL)),
-                   (unsigned long long)((bytes >> 20) % 1024ULL * 10ULL / 1024ULL));
-    }
-    buf[cap - 1] = L'\0';
-}
-
 /* ------------------------------------------------------------------------- */
 /* Log tail engine                                                            */
 /* ------------------------------------------------------------------------- */
-
-static size_t trim_incomplete_utf8_tail(const char *buf, size_t len) {
-    if (len <= 3) return len;
-    size_t back = 0;
-    while (back < 3 && back < len) {
-        unsigned char c = (unsigned char)buf[len - 1 - back];
-        if ((c & 0x80) == 0) {
-            return len;
-        }
-        if ((c & 0xC0) != 0x80) {
-            size_t expected = 1;
-            if ((c & 0xE0) == 0xC0) expected = 2;
-            else if ((c & 0xF0) == 0xE0) expected = 3;
-            else if ((c & 0xF8) == 0xF0) expected = 4;
-            else return len;
-
-            size_t actual = back + 1;
-            return (actual < expected) ? (len - actual) : len;
-        }
-        back++;
-    }
-    return len;
-}
 
 static void reset_placeholder(LogViewer *lv, const WCHAR *placeholder) {
     lv->line_num = 1;
@@ -321,35 +246,12 @@ static void invalidate_status(LogViewer *lv) {
  * Drop whole leading lines until the text plus its per-line decoration fits
  * `budget` characters. Callers pass a text that starts at a line boundary, so
  * the result never splits a codepoint or a line.
+ *
+ * Both the line count and the trim position are derived in one forward pass.
+ * Rescanning from the start for every dropped line (the previous shape) was
+ * O(lines^2) over a 64 KB chunk, i.e. millions of character comparisons on the
+ * UI thread each time the tail was reloaded.
  */
-static void trim_head_to_budget(const WCHAR **text, size_t *len, size_t budget) {
-    size_t lines = 1;
-    for (size_t i = 0; i < *len; ++i) {
-        if ((*text)[i] == L'\n') lines++;
-    }
-
-    while (*len > 0) {
-        if (*len + lines * LOG_LINE_OVERHEAD_W + 1 <= budget) break;
-
-        const WCHAR *nl = NULL;
-        for (size_t i = 0; i < *len; ++i) {
-            if ((*text)[i] == L'\n') {
-                nl = *text + i + 1;
-                break;
-            }
-        }
-        if (!nl) {
-            /* One over-long line with no break: nothing whole can be kept. */
-            *text += *len;
-            *len = 0;
-            break;
-        }
-        *len -= (size_t)(nl - *text);
-        *text = nl;
-        lines--;
-    }
-}
-
 static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, bool append) {
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
@@ -438,7 +340,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
 
     const WCHAR *head = wbuf;
     size_t head_len = (size_t)wlen;
-    trim_head_to_budget(&head, &head_len, budget);
+    log_trim_head_to_budget(&head, &head_len, budget);
 
     size_t nl_count = 1;
     for (size_t i = 0; i < head_len; ++i) {
@@ -476,7 +378,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             } else {
                 if (lv->at_line_start) {
                     if (o + LOG_LINE_OVERHEAD_W + 1 >= norm_cap) break;
-                    o += format_line_prefix(norm + o, lv->line_num++);
+                    o += log_format_line_prefix(norm + o, lv->line_num++);
                     lv->at_line_start = false;
                 }
                 if (o + 1 >= norm_cap) break;
@@ -493,6 +395,10 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
             SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+            /* Redraw is back on; leaving `frozen` set would make the failure
+               path below turn it on a second time for a control that is not
+               actually frozen, and would mis-report state to the append path. */
+            frozen = false;
             lv->follow = true;
         } else {
             int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
@@ -573,8 +479,8 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
             return;
         }
         LARGE_INTEGER meta_size;
-        meta_size.HighPart = (LONG)fad.nFileSizeHigh;
-        meta_size.LowPart = fad.nFileSizeLow;
+        meta_size.u.HighPart = (LONG)fad.nFileSizeHigh;
+        meta_size.u.LowPart = fad.nFileSizeLow;
         lv->file_bytes = (uint64_t)meta_size.QuadPart;
         bool same_mtime = (fad.ftLastWriteTime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                            fad.ftLastWriteTime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
@@ -606,8 +512,8 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
 
     FILETIME cur_mtime = finfo.ftLastWriteTime;
     LARGE_INTEGER fsize;
-    fsize.HighPart = (LONG)finfo.nFileSizeHigh;
-    fsize.LowPart = finfo.nFileSizeLow;
+    fsize.u.HighPart = (LONG)finfo.nFileSizeHigh;
+    fsize.u.LowPart = finfo.nFileSizeLow;
     lv->file_bytes = (uint64_t)fsize.QuadPart;
 
     /* A rotated log is a different file with the same name: without this check a
@@ -670,7 +576,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (buf) {
             DWORD bytes_read = 0;
             if (ReadFile(hfile, buf, (DWORD)to_read, &bytes_read, NULL)) {
-                size_t valid_bytes = trim_incomplete_utf8_tail(buf, bytes_read);
+                size_t valid_bytes = log_trim_incomplete_utf8_tail(buf, bytes_read);
                 buf[valid_bytes] = '\0';
                 const char *text = buf;
                 size_t text_len = valid_bytes;
@@ -696,8 +602,16 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                         }
                     }
                 }
-                if (text_len > 0 || full_reload) {
+                /*
+                 * An empty slice only means "the file is empty" when the file
+                 * really is empty. A 64 KB tail window that contains a single
+                 * line with no newline can also trim down to nothing, and
+                 * reporting that as "(aria2.log is currently empty)" was wrong.
+                 */
+                if (text_len > 0) {
                     convert_and_render_log(lv, text, text_len, !full_reload);
+                } else if (full_reload && fsize.QuadPart == 0) {
+                    convert_and_render_log(lv, text, 0, false);
                 }
 
                 lv->last_offset.QuadPart = start_pos.QuadPart + (LONGLONG)valid_bytes;
@@ -730,7 +644,7 @@ static void paint_status_text(LogViewer *lv, HDC hdc, const RECT *bar) {
     left[MAX_PATH] = L'\0';
 
     WCHAR size_txt[32];
-    format_bytes(size_txt, 32, lv->file_bytes);
+    log_format_bytes(size_txt, 32, lv->file_bytes);
 
     unsigned int lines = lv->has_real_content ? (lv->line_num - 1U) : 0U;
     const WCHAR *follow = lv->follow ? i18n_tr(L"跟随中", L"following")
@@ -857,14 +771,22 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         lv->hwnd = hwnd;
         lv->dpi = query_window_dpi(hwnd);
 
+        /*
+         * The "Edit" submenu is destroyed together with its parent, so only the
+         * menu bar needs to be tracked for the failure path below. `extra` is
+         * deliberately not cleared here: doing so left the popup owned by the
+         * still-live bar (a double destroy if it were ever used again) and made
+         * the variable look unused to static analysis.
+         */
         HMENU menubar = CreateMenu();
-        HMENU extra = CreatePopupMenu();
         bool menu_attached = false;
         if (menubar) {
             AppendMenuW(menubar, MF_STRING, LOG_BTN_CLEAR_ID,
                         i18n_tr(L"清空日志", L"Clear Log"));
             AppendMenuW(menubar, MF_STRING, LOG_BTN_OPEN_ID,
                         i18n_tr(L"用外部编辑器打开", L"Open in External Editor"));
+
+            HMENU extra = CreatePopupMenu();
             if (extra) {
                 AppendMenuW(extra, MF_STRING, LOG_BTN_END_ID,
                             i18n_tr(L"跳到最新", L"Jump to Latest"));
@@ -872,12 +794,12 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                             i18n_tr(L"复制全部", L"Copy All"));
                 AppendMenuW(menubar, MF_POPUP, (UINT_PTR)extra, i18n_tr(L"编辑", L"Edit"));
             }
+
             if (SetMenu(hwnd, menubar)) {
                 menu_attached = true;
             } else {
                 DestroyMenu(menubar);
                 menubar = NULL;
-                extra = NULL;
             }
         }
 
@@ -1087,7 +1009,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 /* Public API                                                                 */
 /* ------------------------------------------------------------------------- */
 
-void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
+static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (!lv || !log_path) return;
 
     bool path_changed = (_wcsicmp(lv->log_path, log_path) != 0);

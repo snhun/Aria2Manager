@@ -92,8 +92,9 @@ static void prune_dumps(void) {
 
     /*
      * Names sort chronologically because build_dump_path() formats the local
-     * timestamp as YYYYMMDD-HHMMSS, so "keep the largest KEEP names" is "keep
-     * the newest dumps" without touching timestamps.
+     * timestamp as YYYYMMDD-HHMMSS, so the lexicographically largest names are
+     * the newest dumps. Keep a small sorted "newest first" list of those and
+     * treat everything else as a deletion candidate.
      */
     WCHAR keep[CRASH_DUMPS_TO_KEEP][MAX_PATH];
     int keep_count = 0;
@@ -105,7 +106,23 @@ static void prune_dumps(void) {
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
 
-        /* Insertion-sort into the small keeper array (descending = newest first). */
+        /*
+         * Decide what this file displaces *before* shifting the keeper list:
+         * once the insertion loop has moved entries down, keep[KEEP-1] no longer
+         * holds the dump that is falling off the end, so reading it afterwards
+         * deleted the second-newest dump and left the oldest one in place
+         * forever. A file that belongs in the list always evicts the current
+         * last entry; a file older than everything kept is itself the victim.
+         */
+        WCHAR evicted[MAX_PATH];
+        evicted[0] = L'\0';
+
+        if (keep_count == CRASH_DUMPS_TO_KEEP &&
+            _wcsicmp(fd.cFileName, keep[CRASH_DUMPS_TO_KEEP - 1]) > 0) {
+            wcsncpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1], MAX_PATH - 1);
+            evicted[MAX_PATH - 1] = L'\0';
+        }
+
         int slot = keep_count;
         while (slot > 0 && _wcsicmp(fd.cFileName, keep[slot - 1]) > 0) {
             if (slot < CRASH_DUMPS_TO_KEEP) {
@@ -115,32 +132,22 @@ static void prune_dumps(void) {
             slot--;
         }
 
-        bool displaced = false;
-        WCHAR evicted[MAX_PATH];
-        evicted[0] = L'\0';
         if (slot < CRASH_DUMPS_TO_KEEP) {
-            if (keep_count == CRASH_DUMPS_TO_KEEP) {
-                wcsncpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1], MAX_PATH - 1);
-                evicted[MAX_PATH - 1] = L'\0';
-                displaced = true;
-            }
             wcsncpy(keep[slot], fd.cFileName, MAX_PATH - 1);
             keep[slot][MAX_PATH - 1] = L'\0';
             if (keep_count < CRASH_DUMPS_TO_KEEP) keep_count++;
         } else {
+            /* Older than every keeper: it is the one to delete. */
             wcsncpy(evicted, fd.cFileName, MAX_PATH - 1);
             evicted[MAX_PATH - 1] = L'\0';
-            displaced = true;
         }
 
-        if (displaced && have_victims) {
-            if (victim_count < CRASH_PRUNE_MAX_DELETES) {
-                wcsncpy(victims[victim_count], evicted, MAX_PATH - 1);
-                victims[victim_count][MAX_PATH - 1] = L'\0';
-                victim_count++;
-            }
-            /* Beyond the bound the surplus simply stays until the next start. */
+        if (evicted[0] != L'\0' && have_victims && victim_count < CRASH_PRUNE_MAX_DELETES) {
+            wcsncpy(victims[victim_count], evicted, MAX_PATH - 1);
+            victims[victim_count][MAX_PATH - 1] = L'\0';
+            victim_count++;
         }
+        /* Beyond the bound the surplus simply stays until the next start. */
     } while (FindNextFileW(find, &fd));
     FindClose(find);
 
@@ -248,14 +255,14 @@ void crash_handler_install(const WCHAR *app_dir) {
             FILETIME now_ft;
             GetSystemTimeAsFileTime(&now_ft);
             ULARGE_INTEGER now;
-            now.LowPart = now_ft.dwLowDateTime;
-            now.HighPart = now_ft.dwHighDateTime;
+            now.u.LowPart = now_ft.dwLowDateTime;
+            now.u.HighPart = now_ft.dwHighDateTime;
             const ULONGLONG recent_window = 7ULL * 24ULL * 60ULL * 60ULL * 10000000ULL;
 
             do {
                 ULARGE_INTEGER written;
-                written.LowPart = fd.ftLastWriteTime.dwLowDateTime;
-                written.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
                 /* Only nag about dumps that are still worth investigating. */
                 if (now.QuadPart > written.QuadPart &&
                     (now.QuadPart - written.QuadPart) < recent_window) {

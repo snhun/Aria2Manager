@@ -49,7 +49,6 @@ typedef struct LogViewer {
     bool            has_rect;
 } LogViewer;
 
-void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);
 void log_viewer_close(LogViewer *lv);
 void log_viewer_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);
 bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path);

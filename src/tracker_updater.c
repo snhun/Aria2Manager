@@ -38,12 +38,9 @@ typedef BOOL      (WINAPI *PFN_WinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 
-static volatile LONG          g_updating = 0;
-static volatile LONG          g_abort = 0;
-static HANDLE                 g_worker_thread = NULL; /* UI-thread owned */
-static SRWLOCK                g_cancel_lock = SRWLOCK_INIT;
-static HINTERNET              g_active_req = NULL;
-static PFN_WinHttpCloseHandle g_active_close = NULL;
+static volatile LONG g_updating = 0;
+static volatile LONG g_abort = 0;
+static HANDLE        g_worker_thread = NULL; /* UI-thread owned */
 
 typedef struct TrackerJob {
     HWND    notify_hwnd;
@@ -62,53 +59,42 @@ bool tracker_updater_is_busy(void) {
 }
 
 /*
- * The worker thread closes its own handle contract here: the UI thread only
- * ever closes a handle after the thread has signalled, and it NULLs the slot
- * under g_cancel_lock first so cancel and reap can never both close it.
+ * Thread-handle ownership is single-writer: the UI thread owns g_worker_thread
+ * and is the only side that ever closes it, so there is nothing to lock here.
+ * The worker never touches the slot.
  */
 void tracker_updater_reap_thread(void) {
     if (!g_worker_thread || tracker_updater_is_busy()) return;
     if (WaitForSingleObject(g_worker_thread, 0) != WAIT_OBJECT_0) return;
 
-    AcquireSRWLockExclusive(&g_cancel_lock);
-    HANDLE done = g_worker_thread;
+    CloseHandle(g_worker_thread);
     g_worker_thread = NULL;
-    ReleaseSRWLockExclusive(&g_cancel_lock);
+}
 
-    if (done) CloseHandle(done);
+void tracker_updater_cancel_begin(void) {
+    /*
+     * Only a flag is set here. The worker checks it between WinHTTP calls and
+     * owns every handle it opened, closing them on its own way out. An earlier
+     * version closed the in-flight request handle from this thread, which is
+     * not a documented-safe thing to do to WinHTTP: the worker could still be
+     * inside WinHttpReadData on that very handle.
+     */
+    InterlockedExchange(&g_abort, 1);
 }
 
 void tracker_updater_cancel(void) {
-    InterlockedExchange(&g_abort, 1);
-
-    AcquireSRWLockExclusive(&g_cancel_lock);
-    HINTERNET req = g_active_req;
-    PFN_WinHttpCloseHandle close_fn = g_active_close;
-    g_active_req = NULL;
-    g_active_close = NULL;
-    if (req && close_fn) {
-        close_fn(req);
-    }
-    ReleaseSRWLockExclusive(&g_cancel_lock);
-
-    /*
-     * Wait *outside* the lock: the worker needs it to clear g_active_req on its
-     * way out, so holding it here would deadlock against the very thread we are
-     * waiting for. A timed-out worker is still owned by the process; leaking one
-     * handle during shutdown is strictly better than closing a live thread's
-     * handle and letting a later reap close the recycled one.
-     */
+    tracker_updater_cancel_begin();
     HANDLE thread = g_worker_thread;
     if (thread) {
-        bool exited = (WaitForSingleObject(thread, TRACKER_CANCEL_WAIT_MS) == WAIT_OBJECT_0);
-        AcquireSRWLockExclusive(&g_cancel_lock);
-        if (g_worker_thread == thread) {
+        if (WaitForSingleObject(thread, TRACKER_CANCEL_WAIT_MS) == WAIT_OBJECT_0) {
+            CloseHandle(thread);
             g_worker_thread = NULL;
-        } else {
-            exited = false; /* already reaped by the UI thread */
         }
-        ReleaseSRWLockExclusive(&g_cancel_lock);
-        if (exited) CloseHandle(thread);
+        /*
+         * A worker that is still running keeps its handle: leaking one during
+         * process teardown is strictly better than closing a live thread's
+         * handle and letting a later reap close the recycled one.
+         */
     }
 }
 
@@ -207,16 +193,8 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         return false;
     }
 
-    AcquireSRWLockExclusive(&g_cancel_lock);
-    bool already_aborted = is_aborted();
-    if (!already_aborted) {
-        g_active_req = hreq;
-        g_active_close = pClose;
-    }
-    ReleaseSRWLockExclusive(&g_cancel_lock);
-
     bool ok = false;
-    if (!already_aborted &&
+    if (!is_aborted() &&
         pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         pRecvResp(hreq, NULL)) {
@@ -280,27 +258,8 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
-    /*
-     * Exactly one side closes hreq.
-     *  - Never published (already_aborted): cancel() cannot know about it, so
-     *    this side owns it.
-     *  - Published and still ours: unpublish and close.
-     *  - Published but cancel() already cleared the slot: cancel() closed it.
-     */
-    bool we_own_req = false;
-    AcquireSRWLockExclusive(&g_cancel_lock);
-    if (already_aborted) {
-        we_own_req = true;
-    } else if (g_active_req == hreq) {
-        g_active_req = NULL;
-        g_active_close = NULL;
-        we_own_req = true;
-    }
-    ReleaseSRWLockExclusive(&g_cancel_lock);
-
-    if (we_own_req) {
-        pClose(hreq);
-    }
+    /* This thread opened every handle, so it closes every handle. */
+    pClose(hreq);
     pClose(hconnect);
     pClose(hsession);
     FreeLibrary(hmod);
@@ -421,9 +380,18 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
     size_t raw_len = 0;
     bool fetched = fetch_https_text(&raw, &raw_len);
     if (fetched && !is_aborted()) {
+        /*
+         * The sanitized list is never longer than the raw feed: it is a subset
+         * of it with the separators collapsed, so one buffer of the same size
+         * is enough. (It used to be allocated twice and then both copies were
+         * held at once.)
+         */
         char *clean = (char *)malloc(raw_len + 1);
         if (clean) {
             tracker_count = aria2_sanitize_trackers(raw, raw_len, clean, raw_len + 1);
+            free(raw);
+            raw = NULL;
+
             if (tracker_count > 0 && !is_aborted()) {
                 bool no_conf = false;
                 if (write_updated_conf_atomic(job->conf_path, clean, &no_conf) && !is_aborted()) {

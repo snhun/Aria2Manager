@@ -14,6 +14,14 @@
  * watcher thread, so the UI thread is woken only for real configuration changes.
  */
 bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path);
+
+/*
+ * Ask the watcher to stop without waiting for it. Used at shutdown to overlap
+ * its teardown with work that has to happen anyway, instead of serialising a
+ * fixed wait in front of it.
+ */
+void conf_watch_request_stop(void);
+
 void conf_watch_stop(void);
 
 #endif /* ARIA2_CONF_WATCH_H */

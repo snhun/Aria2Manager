@@ -108,10 +108,16 @@ bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path
     return true;
 }
 
-void conf_watch_stop(void) {
+void conf_watch_request_stop(void) {
+    /* Wakes the watcher out of WaitForMultipleObjects; the handles stay open
+       until conf_watch_stop() has confirmed the thread is gone. */
     if (s_abort) {
         SetEvent(s_abort);
     }
+}
+
+void conf_watch_stop(void) {
+    conf_watch_request_stop();
 
     /*
      * Only tear the shared handles down once the watcher has really stopped.

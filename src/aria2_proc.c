@@ -22,8 +22,6 @@
 #define ARIA2_GRACEFUL_WAIT_MS          1200UL
 #define ARIA2_FORCE_SHUTDOWN_WAIT_MS    400UL
 #define ARIA2_CONF_CACHE_MAX_BYTES      (512 * 1024)
-/* Longest single conf line the parser will consider; bounds the value buffer. */
-#define ARIA2_CONF_LINE_MAX_BYTES       (64 * 1024)
 #define ARIA2_LOG_ROTATE_BYTES          (8ULL * 1024 * 1024)
 
 #define LOCAL_PROCESS_POWER_THROTTLING  4
@@ -84,13 +82,6 @@ static bool read_file_exact(HANDLE hfile, char *buf, DWORD to_read, DWORD *out_r
     }
     *out_read = total;
     return true;
-}
-
-static bool parse_conf_bool(const char *val, bool default_val) {
-    if (!val || !*val) return default_val;
-    if (_stricmp(val, "true") == 0 || strcmp(val, "1") == 0) return true;
-    if (_stricmp(val, "false") == 0 || strcmp(val, "0") == 0) return false;
-    return default_val;
 }
 
 static void ensure_parent_dir_exists(const WCHAR *file_path) {
@@ -202,8 +193,17 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
 
     bool is_abs = (tmp[0] == L'\\' || (tmp[0] != L'\0' && tmp[1] == L':'));
     if (is_abs) {
-        wcsncpy(out_w, tmp, out_cap - 1);
-        out_w[out_cap - 1] = L'\0';
+        /*
+         * Reject rather than truncate, exactly like the relative branch below:
+         * a silently shortened path points at some *other* file, and the caller
+         * would then open the wrong log or download folder.
+         */
+        size_t need_w = wcslen(tmp);
+        if (need_w + 1 > out_cap) {
+            out_w[0] = L'\0';
+            return;
+        }
+        memcpy(out_w, tmp, (need_w + 1) * sizeof(WCHAR));
     } else {
         int n = _snwprintf(out_w, out_cap, L"%ls\\%ls", base_dir, tmp);
         if (n < 0 || (size_t)n >= out_cap) {
@@ -230,7 +230,7 @@ static void reset_conf_derived(Aria2Proc *ctx, bool has_conf) {
     ctx->conf_mtime.dwHighDateTime = 0;
     ctx->conf_size_low = 0;
     ctx->conf_size_high = 0;
-    ctx->rpc_port = 6800;
+    ctx->rpc_port = ARIA2_CONF_DEFAULT_RPC_PORT;
     ctx->rpc_secret[0] = '\0';
     ctx->input_file[0] = L'\0';
 
@@ -242,111 +242,40 @@ static void reset_conf_derived(Aria2Proc *ctx, bool has_conf) {
     ctx->download_dir[MAX_PATH - 1] = L'\0';
 }
 
-static bool key_is(const char *key, const char *name) {
-    return aria2_conf_key_equals(key, name);
-}
+/*
+ * Turn the decoded settings into the concrete paths this process needs. Path
+ * resolution is the only Windows-specific part of reading aria2.conf, so it
+ * lives here while the actual scanning stays in the portable conf_text module
+ * (which is what makes it testable off Windows).
+ */
+static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
+    ctx->rpc_enabled = st->rpc_enabled;
+    ctx->rpc_secure = st->rpc_secure;
+    ctx->rpc_port = st->rpc_port;
+    memcpy(ctx->rpc_secret, st->rpc_secret, sizeof(ctx->rpc_secret));
 
-static void parse_conf_text(Aria2Proc *ctx, char *buf, size_t bytes_read) {
-    buf[bytes_read] = '\0';
-    char *p = buf;
-    if (bytes_read >= 3 && (unsigned char)p[0] == 0xEF &&
-        (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
-        p += 3;
+    if (st->has_log && st->log_path[0] != '\0') {
+        WCHAR candidate[MAX_PATH];
+        resolve_rel_or_abs_w(ctx->base_dir, st->log_path, candidate, MAX_PATH);
+        if (candidate[0] != L'\0') {
+            wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
+            ctx->log_path[MAX_PATH - 1] = L'\0';
+            ctx->conf_has_log = true;
+        }
     }
 
-    /*
-     * The value buffer must hold any line aria2 itself would accept. A fixed
-     * 1024 byte buffer silently rejected - and therefore ignored - anything
-     * longer; a `bt-tracker=` list of a few hundred entries is already ~5 KB,
-     * and a long `dir=`/`rpc-secret=` was dropped the same way. The splitter
-     * refuses oversized input rather than truncating it, so the buffer is sized
-     * from the actual line instead of a worst-case constant: a 64 KB stack frame
-     * in a routine called from the UI thread is its own hazard.
-     */
-    char key[64];
-    char stack_val[1024];
-    char *val = stack_val;
-    size_t val_cap = sizeof(stack_val);
-
-    while (*p) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = '\0';
-
-        size_t line_len = strlen(p);
-        if (line_len + 1 > val_cap) {
-            if (line_len + 1 > ARIA2_CONF_LINE_MAX_BYTES) {
-                /* Longer than any line we are willing to parse: skip it whole
-                   rather than silently parsing a truncated key/value pair. */
-                if (!nl) break;
-                p = nl + 1;
-                continue;
-            }
-            char *grown = (char *)realloc(val == stack_val ? NULL : val, line_len + 1);
-            if (!grown) {
-                if (!nl) break;
-                p = nl + 1;
-                continue;
-            }
-            if (val != stack_val) free(val);
-            val = grown;
-            val_cap = line_len + 1;
+    if (st->download_dir[0] != '\0') {
+        WCHAR candidate[MAX_PATH];
+        resolve_rel_or_abs_w(ctx->base_dir, st->download_dir, candidate, MAX_PATH);
+        if (candidate[0] != L'\0') {
+            wcsncpy(ctx->download_dir, candidate, MAX_PATH - 1);
+            ctx->download_dir[MAX_PATH - 1] = L'\0';
         }
-
-        if (aria2_conf_split_line(p, key, sizeof(key), val, val_cap)) {
-            if (key_is(key, "enable-rpc")) {
-                ctx->rpc_enabled = parse_conf_bool(val, ctx->rpc_enabled);
-            } else if (key_is(key, "rpc-secure")) {
-                ctx->rpc_secure = parse_conf_bool(val, ctx->rpc_secure);
-            } else if (key_is(key, "rpc-listen-port")) {
-                char *end = NULL;
-                long port = strtol(val, &end, 10);
-                if (end && *end == '\0' && port > 0 && port <= 65535) {
-                    ctx->rpc_port = (int)port;
-                }
-            } else if (key_is(key, "rpc-secret")) {
-                /*
-                 * A secret that does not fit is worse than none: every RPC call
-                 * would authenticate with a truncated token and fail, and the
-                 * only visible symptom would be "graceful shutdown stopped
-                 * working". Drop it so the caller falls back to the explicit
-                 * "RPC not manageable" path instead of a half-working one.
-                 */
-                if (strlen(val) < sizeof(ctx->rpc_secret)) {
-                    memcpy(ctx->rpc_secret, val, strlen(val) + 1);
-                } else {
-                    ctx->rpc_secret[0] = '\0';
-                }
-            } else if (key_is(key, "log")) {
-                if (val[0] != '\0' && strcmp(val, "-") != 0) {
-                    WCHAR candidate[MAX_PATH];
-                    resolve_rel_or_abs_w(ctx->base_dir, val, candidate, MAX_PATH);
-                    if (candidate[0] != L'\0') {
-                        wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
-                        ctx->log_path[MAX_PATH - 1] = L'\0';
-                        ctx->conf_has_log = true;
-                    }
-                }
-            } else if (key_is(key, "dir")) {
-                if (val[0] != '\0') {
-                    WCHAR candidate[MAX_PATH];
-                    resolve_rel_or_abs_w(ctx->base_dir, val, candidate, MAX_PATH);
-                    if (candidate[0] != L'\0') {
-                        wcsncpy(ctx->download_dir, candidate, MAX_PATH - 1);
-                        ctx->download_dir[MAX_PATH - 1] = L'\0';
-                    }
-                }
-            } else if (key_is(key, "input-file")) {
-                if (val[0] != '\0') {
-                    resolve_rel_or_abs_w(ctx->base_dir, val, ctx->input_file, MAX_PATH);
-                }
-            }
-        }
-
-        if (!nl) break;
-        p = nl + 1;
     }
 
-    if (val != stack_val) free(val);
+    if (st->input_file[0] != '\0') {
+        resolve_rel_or_abs_w(ctx->base_dir, st->input_file, ctx->input_file, MAX_PATH);
+    }
 }
 
 static void reload_conf_cache(Aria2Proc *ctx) {
@@ -409,7 +338,11 @@ static void reload_conf_cache(Aria2Proc *ctx) {
 
     ctx->conf_generation++;
     reset_conf_derived(ctx, true);
-    parse_conf_text(ctx, buf, bytes_read);
+    {
+        Aria2ConfSettings st;
+        aria2_conf_parse_settings(buf, bytes_read, true, &st);
+        apply_conf_settings(ctx, &st);
+    }
     ctx->conf_mtime = fad.ftLastWriteTime;
     ctx->conf_size_low = fad.nFileSizeLow;
     ctx->conf_size_high = fad.nFileSizeHigh;
@@ -547,6 +480,12 @@ static bool parse_content_length_ci(const char *headers, size_t hdr_len, size_t 
     return false;
 }
 
+/*
+ * A 200 status is not enough: aria2 answers JSON-RPC errors with 200 as well,
+ * so the body has to carry a result and no error object. Both checks are made
+ * against the *body* only - searching the whole response could match a header -
+ * and the caller always NUL-terminates the buffer before calling this.
+ */
 static bool verify_rpc_http_response(const char *resp, size_t total) {
     if (total < 12 || strncmp(resp, "HTTP/1.", 7) != 0) return false;
     const char *eol = strstr(resp, "\r\n");
@@ -849,7 +788,7 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     return true;
 }
 
-void aria2_proc_stop(Aria2Proc *ctx) {
+static void aria2_proc_stop(Aria2Proc *ctx) {
     if (!ctx) return;
 
     InterlockedExchange(&ctx->shutting_down, 1);
