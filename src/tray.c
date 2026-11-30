@@ -174,11 +174,27 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     POINT pt;
     GetCursorPos(&pt);
     SetForegroundWindow(tray->hwnd);
-    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                     pt.x, pt.y, tray->hwnd, NULL);
+
+    /*
+     * TPM_RETURNCMD keeps the selection synchronous instead of letting Windows
+     * dispatch WM_COMMAND from inside this call. Without it, choosing "Exit"
+     * runs shutdown_and_exit() -> DestroyWindow() while this frame is still
+     * alive, and the PostMessageW below would then target a destroyed window.
+     * Returning the command here means the caller's message loop runs it only
+     * after the menu is gone and this function has returned.
+     */
+    UINT cmd = TrackPopupMenuEx(menu,
+                                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                                pt.x, pt.y, tray->hwnd, NULL);
+
+    /* Required by the shell so the menu closes when the user clicks elsewhere. */
     PostMessageW(tray->hwnd, WM_NULL, 0, 0);
 
     DestroyMenu(menu);
+
+    if (cmd != 0 && IsWindow(tray->hwnd)) {
+        PostMessageW(tray->hwnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+    }
 }
 
 void tray_cleanup(TrayState *tray) {
