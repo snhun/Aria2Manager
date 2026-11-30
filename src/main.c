@@ -77,16 +77,25 @@ static void set_efficiency_mode(bool enable) {
     aria2_set_process_ecoqos(self, enable);
 }
 
+/*
+ * Shutdown order matters. Windows only allows a few seconds between
+ * WM_ENDSESSION and the kill (HungAppTimeout, 5 s by default), and
+ * aria2_proc_stop alone can spend ~3 s waiting for the session flush. The
+ * auxiliary threads must therefore never run before it: the previous order
+ * waited up to 4 s on the watcher and the tracker worker first, so a slow
+ * aria2 could push the whole shutdown past the limit and get killed - losing
+ * exactly the session data the graceful path exists to protect.
+ */
 static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
     g_app.cleaned_up = true;
 
     set_efficiency_mode(false);
+    aria2_proc_cleanup(&g_app.proc);   /* critical: flush aria2.session */
     tracker_updater_cancel();
     conf_watch_stop();
     log_viewer_close(&g_app.log_viewer);
     tray_cleanup(&g_app.tray);
-    aria2_proc_cleanup(&g_app.proc);
 }
 
 static void shutdown_and_exit(HWND hwnd) {

@@ -24,7 +24,7 @@
 /* Shutdown budget: the worker's own WinHTTP timeouts total 10 s, but the UI
    thread must not block that long on exit. Whatever is still running then is
    left to the process teardown. */
-#define TRACKER_CANCEL_WAIT_MS              2000UL
+#define TRACKER_CANCEL_WAIT_MS              1000UL
 
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpSetTimeouts)(HINTERNET, int, int, int, int);

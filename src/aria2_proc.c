@@ -15,9 +15,16 @@
 #define ARIA2_BACKOFF_INITIAL_MS        1000UL
 #define ARIA2_BACKOFF_MAX_MS            30000UL
 #define ARIA2_MAX_CONSECUTIVE_FAILURES  5U
-#define ARIA2_RPC_TIMEOUT_MS            500UL
-#define ARIA2_GRACEFUL_WAIT_MS          1500UL
-#define ARIA2_FORCE_SHUTDOWN_WAIT_MS    600UL
+/*
+ * Shutdown budget. Windows kills a window that blocks WM_ENDSESSION for longer
+ * than HungAppTimeout (5 s by default), so the whole graceful path has to fit
+ * comfortably inside that together with the rest of cleanup. Loopback RPC on a
+ * local aria2 answers in single-digit milliseconds, so these are generous; they
+ * only bound the pathological case (aria2 wedged, disk stalled).
+ */
+#define ARIA2_RPC_TIMEOUT_MS            400UL
+#define ARIA2_GRACEFUL_WAIT_MS          1200UL
+#define ARIA2_FORCE_SHUTDOWN_WAIT_MS    400UL
 #define ARIA2_CONF_CACHE_MAX_BYTES      (512 * 1024)
 /* Longest single conf line the parser will consider; bounds the value buffer. */
 #define ARIA2_CONF_LINE_MAX_BYTES       (64 * 1024)

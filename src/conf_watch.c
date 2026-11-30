@@ -5,7 +5,7 @@
 
 /* The watcher blocks in WaitForMultipleObjects, so it reacts to the abort event
    immediately; this budget only guards against a pathologically slow teardown. */
-#define CONF_WATCH_STOP_WAIT_MS 2000UL
+#define CONF_WATCH_STOP_WAIT_MS 500UL
 
 static HWND    s_notify_hwnd = NULL;
 static HANDLE  s_change = NULL;   /* FindFirstChangeNotification handle */
