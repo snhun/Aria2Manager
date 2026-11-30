@@ -7,14 +7,15 @@
 #include <windows.h>
 #include <stdbool.h>
 
+#include "retry.h"
+
 typedef struct Aria2Proc {
     HWND            notify_hwnd;
     HANDLE          job_handle;
     HANDLE          process_handle;
     HANDLE          wait_handle;
     ULONGLONG       last_start_tick;
-    DWORD           backoff_ms;
-    unsigned int    consecutive_failures;
+    Aria2Retry      retry;
     volatile LONG   run_gen;
     volatile LONG   shutting_down;
 
@@ -59,6 +60,7 @@ bool  aria2_proc_start(Aria2Proc *ctx);
 void  aria2_proc_stop(Aria2Proc *ctx);
 bool  aria2_proc_restart(Aria2Proc *ctx);
 bool  aria2_proc_conf_stale(const Aria2Proc *ctx);
+bool  aria2_proc_rearm_if_gave_up(Aria2Proc *ctx);
 void  aria2_proc_mark_conf_applied(Aria2Proc *ctx);
 DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up);
 DWORD aria2_proc_on_start_failed(Aria2Proc *ctx, bool *out_gave_up);

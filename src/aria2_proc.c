@@ -11,10 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ARIA2_STABLE_RUNTIME_MS         60000ULL
-#define ARIA2_BACKOFF_INITIAL_MS        1000UL
-#define ARIA2_BACKOFF_MAX_MS            30000UL
-#define ARIA2_MAX_CONSECUTIVE_FAILURES  5U
 /*
  * Shutdown budget. Windows kills a window that blocks WM_ENDSESSION for longer
  * than HungAppTimeout (5 s by default), so the whole graceful path has to fit
@@ -435,10 +431,10 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
     }
 }
 
-static void aria2_proc_reset_backoff(Aria2Proc *ctx) {
-    if (!ctx) return;
-    ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
-    ctx->consecutive_failures = 0;
+/* Re-arm the automatic restart after the give-up latch was set. */
+bool aria2_proc_rearm_if_gave_up(Aria2Proc *ctx) {
+    if (!ctx) return false;
+    return aria2_retry_rearm(&ctx->retry);
 }
 
 static void ensure_input_session_file(const Aria2Proc *ctx) {
@@ -735,7 +731,7 @@ static VOID CALLBACK on_process_exit_cb(PVOID lpParameter, BOOLEAN TimerOrWaitFi
 bool aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->notify_hwnd = notify_hwnd;
-    ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
+    aria2_retry_init(&ctx->retry);
 
     resolve_base_paths(ctx);
     reload_conf_cache(ctx);
@@ -892,28 +888,11 @@ bool aria2_proc_restart(Aria2Proc *ctx) {
     if (!ctx) return false;
     aria2_proc_stop(ctx);
     reload_conf_cache(ctx);
-    aria2_proc_reset_backoff(ctx);
+    aria2_retry_reset(&ctx->retry);
     return aria2_proc_start(ctx);
 }
 
-/*
- * Shared exponential backoff for both "process exited too early" and
- * "CreateProcess failed" paths. Returns the delay before the next attempt, or 0
- * once the retry budget is exhausted (*out_gave_up set).
- */
-static DWORD schedule_retry(Aria2Proc *ctx, bool *out_gave_up) {
-    if (ctx->consecutive_failures >= ARIA2_MAX_CONSECUTIVE_FAILURES) {
-        if (out_gave_up) *out_gave_up = true;
-        return 0;
-    }
-    ctx->consecutive_failures++;
-
-    DWORD delay = ctx->backoff_ms;
-    DWORD next_backoff = ctx->backoff_ms * 2;
-    ctx->backoff_ms = (next_backoff > ARIA2_BACKOFF_MAX_MS) ? ARIA2_BACKOFF_MAX_MS : next_backoff;
-    return delay;
-}
-
+/* Retry policy lives in retry.c so it can be tested without Win32. */
 DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up) {
     if (out_gave_up) *out_gave_up = false;
     if (!ctx) return 0;
@@ -934,19 +913,13 @@ DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up) {
     }
 
     ULONGLONG uptime = GetTickCount64() - ctx->last_start_tick;
-    if (uptime >= ARIA2_STABLE_RUNTIME_MS) {
-        ctx->backoff_ms = ARIA2_BACKOFF_INITIAL_MS;
-        ctx->consecutive_failures = 0;
-        return ARIA2_BACKOFF_INITIAL_MS;
-    }
-
-    return schedule_retry(ctx, out_gave_up);
+    return (DWORD)aria2_retry_on_exit(&ctx->retry, uptime, out_gave_up);
 }
 
 DWORD aria2_proc_on_start_failed(Aria2Proc *ctx, bool *out_gave_up) {
     if (out_gave_up) *out_gave_up = false;
     if (!ctx) return 0;
-    return schedule_retry(ctx, out_gave_up);
+    return (DWORD)aria2_retry_on_failure(&ctx->retry, out_gave_up);
 }
 
 bool aria2_proc_is_running(const Aria2Proc *ctx) {

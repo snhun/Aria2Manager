@@ -31,6 +31,7 @@ if(WIN32)
         src/log_viewer.c
         src/tracker_updater.c
         src/conf_text.c
+        src/retry.c
         src/shell_open.c
         src/tray.c
         res/app.rc
@@ -97,3 +98,18 @@ else()
 endif()
 
 add_test(NAME conf_text COMMAND test_conf_text)
+
+add_executable(test_retry
+    tests/test_retry.c
+    src/retry.c
+)
+
+target_compile_definitions(test_retry PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+if(MSVC)
+    target_compile_options(test_retry PRIVATE /W4)
+else()
+    target_compile_options(test_retry PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME retry COMMAND test_retry)
