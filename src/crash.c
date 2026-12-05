@@ -303,8 +303,13 @@ void crash_handler_install(const WCHAR *app_dir) {
     s_dir[0] = L'\0';
     if (!app_dir || !*app_dir) return;
 
-    /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%. */
-    if (!set_dir_from(app_dir, L"\\crashdumps")) return;
+    /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%.
+       At a drive root the folder already ends with a separator (E:\ ), and
+       appending another one produced a doubled separator in the dump path that
+       also showed up verbatim in the start-up balloon. */
+    size_t app_len = wcslen(app_dir);
+    const WCHAR *suffix = (app_dir[app_len - 1] == L'\\') ? L"crashdumps" : L"\\crashdumps";
+    if (!set_dir_from(app_dir, suffix)) return;
 
     /*
      * One directory walk answers both questions: whether a recent dump should

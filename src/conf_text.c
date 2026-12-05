@@ -21,21 +21,12 @@ static bool has_utf8_bom(const char *s, size_t len) {
            (unsigned char)s[2] == 0xBF;
 }
 
-/* ASCII case-insensitive compare of two NUL-terminated strings (CRT-free, so
-   the module keeps building on any host). */
-static bool equals_ci(const char *a, const char *b) {
-    while (*a != '\0' && *b != '\0') {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
+/* Case-insensitive key compare lives in aria2_conf_key_equals() below; the
+   boolean parser reuses it instead of keeping a second copy of the same loop. */
 static bool parse_conf_bool(const char *val, bool default_val) {
     if (!val || !*val) return default_val;
-    if (equals_ci(val, "true") || strcmp(val, "1") == 0) return true;
-    if (equals_ci(val, "false") || strcmp(val, "0") == 0) return false;
+    if (aria2_conf_key_equals(val, "true") || strcmp(val, "1") == 0) return true;
+    if (aria2_conf_key_equals(val, "false") || strcmp(val, "0") == 0) return false;
     return default_val;
 }
 

@@ -21,7 +21,6 @@
 #define ARIA2_RPC_TIMEOUT_MS            400UL
 #define ARIA2_GRACEFUL_WAIT_MS          1200UL
 #define ARIA2_FORCE_SHUTDOWN_WAIT_MS    400UL
-#define ARIA2_CONF_CACHE_MAX_BYTES      (512 * 1024)
 #define ARIA2_LOG_ROTATE_BYTES          (8ULL * 1024 * 1024)
 
 #define LOCAL_PROCESS_POWER_THROTTLING  4
@@ -289,6 +288,22 @@ static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
 }
 
 /*
+ * The file exists but could not be read completely right now (sharing violation
+ * during an atomic rewrite, AV scan, short read, out of memory). A cache that
+ * already describes the file is kept untouched, timestamps included, so the
+ * next refresh retries without wiping rpc-* and downgrading the exit path to
+ * TerminateProcess. A conf seen for the first time still has to select the
+ * --conf-path launch, though: launching without it would run aria2c with none
+ * of the user's settings. Its timestamps stay zero, so the next refresh retries.
+ */
+static void note_unreadable_conf(Aria2Proc *ctx) {
+    if (!ctx->conf_exists) {
+        ctx->conf_generation++;
+        reset_conf_derived(ctx, true);
+    }
+}
+
+/*
  * `known` lets a caller that has just stat'ed the file hand its observation
  * over instead of making this function stat it a second time. Two back-to-back
  * stats can disagree (the file may be rewritten in between), and then the
@@ -315,7 +330,7 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
     /* An empty or oversized conf is accepted without parsing: the launch mode
        only needs "a conf exists", and slurping >512 KB is not worth the memory.
        The timestamps are recorded so the next refresh does not retry forever. */
-    if (fsize == 0 || fsize > ARIA2_CONF_CACHE_MAX_BYTES) {
+    if (fsize == 0 || fsize > ARIA2_CONF_MAX_BYTES) {
         ctx->conf_generation++;
         reset_conf_derived(ctx, true);
         ctx->conf_mtime = fad->ftLastWriteTime;
@@ -328,10 +343,7 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile == INVALID_HANDLE_VALUE) {
-        /* Transient failure (sharing violation during an atomic rewrite, AV
-           scan, ...). Keep the previous cache *and* its timestamps untouched so
-           the next refresh retries, instead of wiping rpc-* and silently
-           downgrading the exit path to TerminateProcess. */
+        note_unreadable_conf(ctx);
         return;
     }
 
@@ -340,6 +352,7 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
     char *buf = use_heap ? (char *)malloc((size_t)fsize + 1) : stack_buf;
     if (!buf) {
         CloseHandle(hfile);
+        note_unreadable_conf(ctx);
         return;
     }
 
@@ -355,6 +368,7 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
      */
     if (!read_ok || bytes_read != (DWORD)fsize) {
         if (use_heap) free(buf);
+        note_unreadable_conf(ctx);
         return;
     }
 
@@ -721,19 +735,23 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     }
 
     release_process_handles(ctx);
-    aria2_proc_refresh_conf_if_changed(ctx);
 
     /*
      * The launch mode must follow what is on disk right now, not whatever the
      * cache last saw: a conf written by another tool between two refreshes must
      * be picked up, and a deleted conf must fall back to the no-config launch
-     * instead of making aria2c fail on a missing --conf-path.
+     * instead of making aria2c fail on a missing --conf-path. The refresh does
+     * exactly that (a definitive "gone" clears conf_exists, a new file sets it)
+     * while keeping the cache on a transient stat failure.
+     *
+     * A second, unconditional stat used to follow here. Beyond the duplicate
+     * syscall it defeated that last rule: on a transient failure it reloaded
+     * the cache as "no conf" and launched aria2c without --conf-path, i.e.
+     * with none of the user's settings - the silent downgrade the cache is
+     * built to prevent.
      */
-    const bool has_conf = (ctx->conf_path[0] != L'\0' &&
-                           GetFileAttributesW(ctx->conf_path) != INVALID_FILE_ATTRIBUTES);
-    if (has_conf != ctx->conf_exists) {
-        reload_conf_cache(ctx, NULL);
-    }
+    aria2_proc_refresh_conf_if_changed(ctx);
+    const bool has_conf = ctx->conf_exists;
 
     if (ctx->log_path[0] != L'\0') {
         ensure_parent_dir_exists(ctx->log_path);
@@ -901,7 +919,8 @@ bool aria2_proc_needs_poll(const Aria2Proc *ctx) {
 
 LONG aria2_proc_current_gen(const Aria2Proc *ctx) {
     if (!ctx) return 0;
-    return InterlockedCompareExchange((volatile LONG *)&ctx->run_gen, 0, 0);
+    /* Written only by this (UI) thread, so a plain volatile read is exact. */
+    return ctx->run_gen;
 }
 
 void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {

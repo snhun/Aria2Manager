@@ -21,8 +21,8 @@
  * the test would only prove the test agrees with itself.
  */
 
-void log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget) {
-    if (!text || !len) return;
+size_t log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget) {
+    if (!text || !len) return 0;
 
     const wchar_t *base = *text;
     const size_t total = *len;
@@ -71,6 +71,7 @@ void log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget) {
 
     *text = base + cut;
     *len = total - cut;
+    return lines;
 }
 
 size_t log_trim_incomplete_utf8_tail(const char *buf, size_t len) {

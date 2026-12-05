@@ -89,6 +89,21 @@ static void ensure_child_supervision(HWND hwnd) {
     }
 }
 
+/*
+ * Every start site needs the same three follow-ups: keep the backoff loop alive
+ * on failure, arm the poll fallback when no exit wait could be registered, and
+ * make the icon match the real state. They used to be repeated at each site,
+ * and one of them (the conf-change re-arm) was missing the poll fallback for a
+ * while; routing every attempt through here makes that omission impossible.
+ */
+static void after_start_attempt(HWND hwnd, bool started) {
+    if (!started) {
+        schedule_start_retry_or_report(hwnd);
+    }
+    ensure_child_supervision(hwnd);
+    tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+}
+
 static void set_efficiency_mode(bool enable) {
     HANDLE self = GetCurrentProcess();
     SetPriorityClass(self, enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
@@ -124,11 +139,16 @@ static void cleanup_once(void) {
     tray_cleanup(&g_app.tray);
 }
 
-static void shutdown_and_exit(HWND hwnd) {
+/* Both shutdown paths (Exit/WM_CLOSE and WM_ENDSESSION) stop every timer. */
+static void kill_all_timers(HWND hwnd) {
     KillTimer(hwnd, IDT_RESTART_BACKOFF);
     KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
     KillTimer(hwnd, IDT_TRAY_RETRY);
     KillTimer(hwnd, IDT_CHILD_POLL);
+}
+
+static void shutdown_and_exit(HWND hwnd) {
+    kill_all_timers(hwnd);
     cleanup_once();
     DestroyWindow(hwnd);
 }
@@ -176,24 +196,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
          * until they notice and click Restart - the retry loop was supposed to
          * cover this.
          */
-        if (!aria2_proc_is_running(&g_app.proc)) {
-            bool rearmed = aria2_proc_rearm_if_gave_up(&g_app.proc);
-            if (rearmed && aria2_proc_start(&g_app.proc)) {
-                tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
-                /*
-                 * This start site used to be the only one without the poll
-                 * fallback. If RegisterWaitForSingleObject failed for this
-                 * child, nothing would ever notice it exiting: the manager
-                 * would sit in the tray reporting "running" and the restart
-                 * loop - the point of the program - would stay dead for the
-                 * rest of the session.
-                 */
-                ensure_child_supervision(hwnd);
-            } else if (rearmed) {
-                /* Re-armed but still failing: keep the backoff loop alive
-                   instead of dropping back to silence after one attempt. */
-                schedule_start_retry_or_report(hwnd);
-            }
+        if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_rearm_if_gave_up(&g_app.proc)) {
+            after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
         }
         schedule_idle_mem_trim(hwnd);
         return 0;
@@ -262,12 +266,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (wparam == IDT_RESTART_BACKOFF) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             if (!g_app.cleaned_up) {
-                if (!aria2_proc_start(&g_app.proc)) {
-                    /* Keep the recovery loop alive instead of going silent forever. */
-                    schedule_start_retry_or_report(hwnd);
-                }
-                ensure_child_supervision(hwnd);
-                tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+                after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
                 schedule_idle_mem_trim(hwnd);
             }
         } else if (wparam == IDT_IDLE_MEM_TRIM) {
@@ -355,11 +354,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_RESTART_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
-            if (!aria2_proc_restart(&g_app.proc)) {
-                schedule_start_retry_or_report(hwnd);
-            }
-            ensure_child_supervision(hwnd);
-            tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+            after_start_attempt(hwnd, aria2_proc_restart(&g_app.proc));
             break;
 
         case IDM_TOGGLE_LOG_VIEWER:
@@ -427,10 +422,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     case WM_ENDSESSION:
         if (wparam) {
-            KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
-            KillTimer(hwnd, IDT_TRAY_RETRY);
-            KillTimer(hwnd, IDT_CHILD_POLL);
+            kill_all_timers(hwnd);
             cleanup_once();
             /*
              * The session really is over: aria2 is stopped, its session file is
@@ -513,11 +505,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
      * leaving the manager sitting in the tray with aria2 dead until the user
      * happens to click Restart.
      */
-    bool started = aria2_proc_start(&g_app.proc);
-    if (!started) {
-        schedule_start_retry_or_report(hwnd);
-    }
-    ensure_child_supervision(hwnd);
+    after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
 
     /* Ask again rather than trusting the start result: aria2 may already have
        failed, and the icon should not claim more than the process handle does. */

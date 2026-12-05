@@ -20,7 +20,6 @@
 #define TRACKER_HOST                        L"cf.trackerslist.com"
 #define TRACKER_PATH                        L"/all_aria2.txt"
 #define MAX_TRACKER_BYTES                   (256 * 1024)
-#define MAX_CONF_BYTES                      (512 * 1024)
 /* Shutdown budget: the worker's own WinHTTP timeouts total 10 s, but the UI
    thread must not block that long on exit. Whatever is still running then is
    left to the process teardown. */
@@ -284,7 +283,7 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER sz;
-        if (!GetFileSizeEx(hfile, &sz) || sz.QuadPart < 0 || sz.QuadPart >= MAX_CONF_BYTES) {
+        if (!GetFileSizeEx(hfile, &sz) || sz.QuadPart < 0 || sz.QuadPart > ARIA2_CONF_MAX_BYTES) {
             CloseHandle(hfile);
             return false;
         }

@@ -6,6 +6,19 @@
 /* The watcher blocks in WaitForMultipleObjects, so it reacts to the abort event
    immediately; this budget only guards against a pathologically slow teardown. */
 #define CONF_WATCH_STOP_WAIT_MS 500UL
+/*
+ * The folder watch also fires for aria2.log and aria2.session, which aria2
+ * rewrites continuously while downloading (several times a second at higher
+ * log levels). Pausing briefly after each wake-up lets a burst collapse into a
+ * single check, capping the watcher at a few wake-ups per second instead of
+ * one per log flush. Changes made during the pause are recorded by the system
+ * and satisfy the next wait, so none is lost; the pause waits on the abort
+ * event, so shutdown stays immediate.
+ */
+#define CONF_WATCH_DEBOUNCE_MS  250UL
+/* The watcher only stats one file and posts a message: a small stack
+   reservation is plenty and keeps the address-space footprint minimal. */
+#define CONF_WATCH_STACK_BYTES  (64U * 1024U)
 
 static HWND    s_notify_hwnd = NULL;
 static HANDLE  s_change = NULL;   /* FindFirstChangeNotification handle */
@@ -62,6 +75,9 @@ static DWORD WINAPI watch_proc(LPVOID param) {
         if (wait != WAIT_OBJECT_0) {
             break; /* abort signalled (or the handle was closed) */
         }
+        if (WaitForSingleObject(s_abort, CONF_WATCH_DEBOUNCE_MS) != WAIT_TIMEOUT) {
+            break; /* abort signalled during the debounce pause */
+        }
         if (conf_metadata_changed() && s_notify_hwnd && IsWindow(s_notify_hwnd)) {
             PostMessageW(s_notify_hwnd, WM_APP_CONF_CHANGED, 0, 0);
         }
@@ -96,7 +112,8 @@ bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path
     }
 
     s_notify_hwnd = notify_hwnd;
-    s_thread = CreateThread(NULL, 0, watch_proc, NULL, 0, NULL);
+    s_thread = CreateThread(NULL, CONF_WATCH_STACK_BYTES, watch_proc, NULL,
+                            STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!s_thread) {
         CloseHandle(s_abort);
         s_abort = NULL;

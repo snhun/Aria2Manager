@@ -89,7 +89,7 @@ static void test_trim_head_to_budget(void) {
 
     t = many;
     len = mp;
-    log_trim_head_to_budget(&t, &len, budget);
+    size_t kept_lines = log_trim_head_to_budget(&t, &len, budget);
     assert(len > 0);
     assert(len < full_len);
     /* Starts on a line boundary and still ends with the newest line, i.e. the
@@ -107,6 +107,7 @@ static void test_trim_head_to_budget(void) {
         if (t[i] == L'\n') lines++;
     }
     assert(len + lines * LOG_LINE_OVERHEAD_W + 1 <= budget);
+    assert(kept_lines == lines);
 
     /*
      * It must also be maximal: dropping one more whole line would make it fit
@@ -152,7 +153,7 @@ static void test_trim_head_wide_char_newlines(void) {
     for (size_t budget = 0; budget <= 200; ++budget) {
         const wchar_t *t = mixed;
         size_t len = full;
-        log_trim_head_to_budget(&t, &len, budget);
+        size_t ret = log_trim_head_to_budget(&t, &len, budget);
 
         assert(t >= mixed && t + len == mixed + full);
         assert(len == 0 || t == mixed || t[-1] == L'\n');
@@ -161,6 +162,8 @@ static void test_trim_head_wide_char_newlines(void) {
         for (size_t i = 0; i < len; ++i) {
             if (t[i] == L'\n') lines++;
         }
+        /* The returned line count is what the caller sizes its buffer with. */
+        assert(ret == lines);
         assert(len + lines * LOG_LINE_OVERHEAD_W + 1 <= budget || len == 0);
     }
 

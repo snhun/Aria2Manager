@@ -87,54 +87,21 @@ endif()
 # The tests only cover the portable modules, so they are built on the host. A
 # cross build (CMAKE_CROSSCOMPILING) would produce Windows binaries that this
 # machine cannot run, and CI asks for the product only; gating them here keeps
-# `-DBUILD_TESTING=OFF` and plain cross builds from compiling them at all.
+# `-DARIA2_BUILD_TESTS=OFF` and plain cross builds from compiling them at all.
 option(ARIA2_BUILD_TESTS "Build the portable unit tests" ON)
 
 if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
-enable_testing()
+    enable_testing()
 
-add_executable(test_conf_text
-    tests/test_conf_text.c
-    src/conf_text.c
-)
-
-target_compile_definitions(test_conf_text PRIVATE _CRT_SECURE_NO_WARNINGS)
-
-if(MSVC)
-    target_compile_options(test_conf_text PRIVATE /W4)
-else()
-    target_compile_options(test_conf_text PRIVATE -Wall -Wextra)
-endif()
-
-add_test(NAME conf_text COMMAND test_conf_text)
-
-add_executable(test_retry
-    tests/test_retry.c
-    src/retry.c
-)
-
-target_compile_definitions(test_retry PRIVATE _CRT_SECURE_NO_WARNINGS)
-
-if(MSVC)
-    target_compile_options(test_retry PRIVATE /W4)
-else()
-    target_compile_options(test_retry PRIVATE -Wall -Wextra)
-endif()
-
-add_test(NAME retry COMMAND test_retry)
-
-add_executable(test_text_util
-    tests/test_text_util.c
-    src/text_util.c
-)
-
-target_compile_definitions(test_text_util PRIVATE _CRT_SECURE_NO_WARNINGS)
-
-if(MSVC)
-    target_compile_options(test_text_util PRIVATE /W4)
-else()
-    target_compile_options(test_text_util PRIVATE -Wall -Wextra)
-endif()
-
-add_test(NAME text_util COMMAND test_text_util)
+    # Each test links exactly the one portable module it covers.
+    foreach(_mod conf_text retry text_util)
+        add_executable(test_${_mod} tests/test_${_mod}.c src/${_mod}.c)
+        target_compile_definitions(test_${_mod} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        if(MSVC)
+            target_compile_options(test_${_mod} PRIVATE /W4)
+        else()
+            target_compile_options(test_${_mod} PRIVATE -Wall -Wextra)
+        endif()
+        add_test(NAME ${_mod} COMMAND test_${_mod})
+    endforeach()
 endif()

@@ -243,15 +243,50 @@ static void invalidate_status(LogViewer *lv) {
 }
 
 /*
- * Drop whole leading lines until the text plus its per-line decoration fits
- * `budget` characters. Callers pass a text that starts at a line boundary, so
- * the result never splits a codepoint or a line.
+ * Drop the oldest *logical* lines so the control plus `incoming` characters
+ * fits LOG_TRIM_THRESHOLD. Returns the number of characters removed; the number
+ * of visual (wrapped) lines that went with them is stored in *out_vis_lines so
+ * a paused view can be kept in place.
  *
- * Both the line count and the trim position are derived in one forward pass.
- * Rescanning from the start for every dropped line (the previous shape) was
- * O(lines^2) over a 64 KB chunk, i.e. millions of character comparisons on the
- * UI thread each time the tail was reloaded.
+ * The control word-wraps, so EM_LINEFROMCHAR/EM_LINEINDEX work on *visual*
+ * lines: the previous trim cut at a wrap point and left the top of the window
+ * starting in the middle of a log line, without its [0001] prefix. The cut is
+ * now made right after a real CR/LF found in the text itself. At least half of
+ * the old text goes in one step, so this runs rarely (once per ~48 K new
+ * characters) and the one-off copy of the control text is cheap.
  */
+static int trim_oldest_lines(HWND edit, int cur_len, int incoming, int *out_vis_lines) {
+    *out_vis_lines = 0;
+    long long excess = (long long)cur_len + (long long)incoming - LOG_TRIM_THRESHOLD;
+    if (cur_len <= 0 || excess <= 0) return 0;
+
+    int target = cur_len / 2;
+    if (excess > target) {
+        target = (excess >= cur_len) ? cur_len : (int)excess;
+    }
+
+    WCHAR *text = (WCHAR *)malloc(((size_t)cur_len + 1) * sizeof(WCHAR));
+    if (!text) return 0;   /* the render budget below still bounds the control */
+    int got = GetWindowTextW(edit, text, cur_len + 1);
+    int cut = got;         /* no line break after the target: drop all old text */
+    for (int i = (target > 0) ? target - 1 : 0; i < got; ++i) {
+        if (text[i] == L'\n') {
+            cut = i + 1;
+            break;
+        }
+    }
+    free(text);
+    if (cut <= 0) return 0;
+
+    int vis_lines = (int)SendMessageW(edit, EM_LINEFROMCHAR, (WPARAM)cut, 0);
+    SendMessageW(edit, EM_SETSEL, 0, cut);
+    SendMessageW(edit, EM_REPLACESEL, FALSE, (LPARAM)L"");
+    int new_len = GetWindowTextLengthW(edit);
+    if (new_len >= cur_len) return 0;   /* the control refused the edit */
+    *out_vis_lines = vis_lines;
+    return cur_len - new_len;
+}
+
 static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, bool append) {
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
@@ -262,16 +297,22 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         return;
     }
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, NULL, 0);
-    if (wlen <= 0) return;
-
+    /*
+     * UTF-8 never needs more UTF-16 units than it has bytes (an invalid byte
+     * becomes one U+FFFD), so `len` units are always enough and the text is
+     * converted in a single pass instead of a sizing pass plus a real one.
+     */
     WCHAR stack_wbuf[512];
     WCHAR stack_norm[1024];
-    bool heap_wbuf = ((size_t)wlen + 1 > sizeof(stack_wbuf) / sizeof(WCHAR));
-    WCHAR *wbuf = heap_wbuf ? (WCHAR *)malloc(((size_t)wlen + 1) * sizeof(WCHAR)) : stack_wbuf;
+    bool heap_wbuf = (len + 1 > sizeof(stack_wbuf) / sizeof(WCHAR));
+    WCHAR *wbuf = heap_wbuf ? (WCHAR *)malloc((len + 1) * sizeof(WCHAR)) : stack_wbuf;
     if (!wbuf) return;
 
-    MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, wbuf, wlen);
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, (int)len, wbuf, (int)len);
+    if (wlen <= 0) {
+        if (heap_wbuf) free(wbuf);
+        return;
+    }
     wbuf[wlen] = L'\0';
 
     bool do_append = append && lv->has_real_content;
@@ -307,37 +348,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                once the new lines land. */
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             frozen = true;
-            while (cur_len > 0 && ((long long)cur_len + (long long)wlen) > LOG_TRIM_THRESHOLD) {
-                int cut_line = (int)SendMessageW(lv->edit_hwnd, EM_LINEFROMCHAR, (WPARAM)(cur_len / 2), 0);
-                int cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)(cut_line + 1), 0);
-                int cut_lines = cut_line + 1;
-                if (cut_idx <= 0) {
-                    cut_idx = (int)SendMessageW(lv->edit_hwnd, EM_LINEINDEX, (WPARAM)cut_line, 0);
-                    cut_lines = cut_line;
-                }
-                if (cut_idx <= 0) {
-                    /* One unbreakable line: fall back to a character cut so the
-                       control stays bounded instead of dropping the new lines. */
-                    cut_idx = cur_len / 2;
-                    cut_lines = 0;
-                    if (cut_idx <= 0) break;
-                }
-                SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, cut_idx);
-                SendMessageW(lv->edit_hwnd, EM_REPLACESEL, FALSE, (LPARAM)L"");
-                int new_len = GetWindowTextLengthW(lv->edit_hwnd);
-                /*
-                 * The deletion has to actually shrink the control, or the next
-                 * iteration computes the same cut and this becomes an infinite
-                 * loop on the UI thread with redraw switched off - a window that
-                 * never paints again and cannot be closed. Nothing here can
-                 * recover from a control that refuses the edit, so stop trimming
-                 * and render with the room that is left.
-                 */
-                if (new_len >= cur_len) break;
-                trimmed_chars += cut_idx;
-                trimmed_lines += cut_lines;
-                cur_len = new_len;
-            }
+            trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, wlen, &trimmed_lines);
         }
     }
 
@@ -350,12 +361,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
 
     const WCHAR *head = wbuf;
     size_t head_len = (size_t)wlen;
-    log_trim_head_to_budget(&head, &head_len, budget);
-
-    size_t nl_count = 1;
-    for (size_t i = 0; i < head_len; ++i) {
-        if (head[i] == L'\n') nl_count++;
-    }
+    size_t nl_count = log_trim_head_to_budget(&head, &head_len, budget);
 
     size_t norm_cap = head_len + nl_count * LOG_LINE_OVERHEAD_W + 32;
     bool heap_norm = (norm_cap > sizeof(stack_norm) / sizeof(WCHAR));
@@ -1018,26 +1024,11 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (!lv || !log_path) return;
 
-    bool path_changed = (_wcsicmp(lv->log_path, log_path) != 0);
+    /* Only reached through log_viewer_toggle(), i.e. when no window exists:
+       every open starts from a clean read cache (see reset_read_cache below). */
     lv->owner_hwnd = owner_hwnd;
     wcsncpy(lv->log_path, log_path, MAX_PATH - 1);
     lv->log_path[MAX_PATH - 1] = L'\0';
-
-    if (lv->hwnd && IsWindow(lv->hwnd)) {
-        if (path_changed) {
-            /* A different file may share the same size and mtime as the old one,
-               so every piece of cached identity has to go, including the creation
-               time used to detect rotation. */
-            reset_read_cache(lv);
-        }
-        bool was_min = lv->was_minimized;
-        ShowWindow(lv->hwnd, IsIconic(lv->hwnd) ? SW_RESTORE : SW_SHOW);
-        SetForegroundWindow(lv->hwnd);
-        if (!was_min || path_changed) {
-            refresh_log_content(lv, path_changed);
-        }
-        return;
-    }
 
     if (!g_class_registered) {
         WNDCLASSEXW wc;
@@ -1131,14 +1122,8 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
 
     if (ok) {
         if (lv && lv->edit_hwnd) {
-            lv->last_offset.QuadPart = 0;
+            reset_read_cache(lv);
             lv->last_mtime = cleared_mtime;   /* keep: the file still exists */
-            lv->last_creation.dwLowDateTime = 0;
-            lv->last_creation.dwHighDateTime = 0;
-            lv->have_creation = false;
-            lv->tail_hash = 0;
-            lv->tail_hash_len = 0;
-            lv->file_bytes = 0;
             reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
         }
         if (lv) invalidate_status(lv);

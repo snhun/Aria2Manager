@@ -23,8 +23,9 @@ extern "C" {
 /*
  * Worst-case per-line growth when a chunk is rendered: format_line_prefix emits
  * '[' + at most LOG_PREFIX_MAX_DIGITS digits + ']' + ' ', and a bare LF becomes
- * CRLF for one more character. The static assertion below keeps the two
- * constants in step; under-sizing this would let the render buffer overflow.
+ * CRLF for one more character. LOG_LINE_OVERHEAD_W is derived from
+ * LOG_PREFIX_MAX_DIGITS so the two cannot drift apart; under-sizing it would
+ * let the render buffer overflow.
  */
 #define LOG_PREFIX_MAX_DIGITS   10
 #define LOG_LINE_OVERHEAD_W     (LOG_PREFIX_MAX_DIGITS + 4)
@@ -34,11 +35,14 @@ extern "C" {
  * `budget` characters. Callers pass text that starts at a line boundary, so the
  * result never splits a codepoint or a line.
  *
- * One forward pass: the line count and the trim position advance together, so
- * the cost is linear in the chunk. Rescanning from the start for every dropped
- * line (an earlier shape) was O(lines^2) over a 64 KB chunk.
+ * Linear in the chunk: the line count and the trim position advance together.
+ * Rescanning from the start for every dropped line (an earlier shape) was
+ * O(lines^2) over a 64 KB chunk.
+ *
+ * Returns the number of lines left (1 + the '\n' count of the kept text), the
+ * figure the caller sizes its render buffer with, so it need not recount.
  */
-void log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget);
+size_t log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget);
 
 /*
  * Truncate a UTF-8 buffer so it does not end in the middle of a codepoint.

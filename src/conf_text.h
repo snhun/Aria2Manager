@@ -15,6 +15,9 @@ extern "C" {
 #define ARIA2_CONF_PATH_MAX         2048
 #define ARIA2_CONF_SECRET_MAX       256
 #define ARIA2_CONF_DEFAULT_RPC_PORT 6800
+/* Largest aria2.conf that is parsed or rewritten. One limit for both readers:
+   the cache and the tracker rewriter used to spell it separately. */
+#define ARIA2_CONF_MAX_BYTES        (512 * 1024)
 
 /*
  * The subset of aria2.conf this manager cares about, decoded into plain char
