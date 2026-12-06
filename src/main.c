@@ -358,6 +358,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                   i18n_tr(L"正在后台获取最新 Tracker 列表...",
                                           L"Fetching the latest tracker list in the background..."),
                                   false);
+            } else {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"BT Tracker 更新失败", L"BT Tracker Update Failed"),
+                                  i18n_tr(L"无法启动后台更新线程，请稍后重试。",
+                                          L"Could not start the background update thread; please try again."),
+                                  true);
             }
             break;
 
@@ -550,7 +556,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
                           i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
                                   L"aria2c will be terminated on exit; unsaved session progress may be lost."),
                           true);
-    } else if (g_app.proc.conf_exists && g_app.proc.rpc_enabled && g_app.proc.rpc_secure) {
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_secure) {
         /*
          * RPC itself works, but this manager only speaks plain HTTP to loopback,
          * so rpc-secure=true silently disables graceful shutdown and tracker

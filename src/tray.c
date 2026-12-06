@@ -1,7 +1,6 @@
 #include "tray.h"
 #include "i18n.h"
 #include "resource.h"
-#include "version.h"
 
 #include <shellapi.h>
 #include <stdio.h>
@@ -162,6 +161,8 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                 aria2_proc_conf_stale(proc)
                     ? i18n_tr(L"重启 Aria2（应用新配置）", L"Restart Aria2 (apply new config)")
                     : i18n_tr(L"重启 Aria2", L"Restart Aria2"));
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_APP_DIR,
+                i18n_tr(L"打开程序目录", L"Open Program Folder"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_TOGGLE_LOG_VIEWER,
@@ -170,8 +171,6 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                     : i18n_tr(L"查看运行日志 (aria2.log)", L"View Log (aria2.log)"));
     AppendMenuW(menu, MF_STRING, IDM_CLEAR_LOG,
                 i18n_tr(L"清空日志 (aria2.log)", L"Clear Log (aria2.log)"));
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_APP_DIR,
-                i18n_tr(L"打开程序目录", L"Open Program Folder"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),
@@ -179,10 +178,9 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                 i18n_tr(L"开机自启动", L"Start with Windows"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"Aria2Manager v" APP_VERSION_WSTR);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, i18n_tr(L"退出", L"Exit"));
 
-    POINT pt;
+    POINT pt = {0, 0};
     GetCursorPos(&pt);
     SetForegroundWindow(tray->hwnd);
 

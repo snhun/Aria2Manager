@@ -477,7 +477,7 @@ static bool line_matches_key(const char *line, size_t line_len, const char *key,
 }
 
 static bool append_bytes(char *dst, size_t *pos, size_t cap, const char *src, size_t len) {
-    if (*pos + len + 1 > cap) return false;
+    if (len >= cap - *pos) return false;
     memcpy(dst + *pos, src, len);
     *pos += len;
     dst[*pos] = '\0';
@@ -486,7 +486,7 @@ static bool append_bytes(char *dst, size_t *pos, size_t cap, const char *src, si
 
 size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
                                        const char *new_value, char *out_buf, size_t out_cap) {
-    if (!key || !new_value || !out_buf || out_cap == 0) return (size_t)-1;
+    if (!key || !*key || !new_value || !out_buf || out_cap == 0) return (size_t)-1;
     if (!conf_text) conf_text = "";
 
     size_t key_len = strlen(key);

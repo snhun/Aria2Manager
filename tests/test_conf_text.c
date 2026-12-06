@@ -186,9 +186,11 @@ static void test_conf_updater_edge_cases(void) {
     assert(len != (size_t)-1);
     assert(strcmp(out, "bt-tracker=udp://new:80\r\n") == 0);
 
-    /* A too-small output buffer reports -1 instead of overflowing. */
+    /* A too-small output buffer or empty key reports -1 instead of overflowing. */
     char tiny[8];
     len = aria2_update_conf_key_in_memory(conf, "bt-tracker", "udp://a:80", tiny, sizeof(tiny));
+    assert(len == (size_t)-1);
+    len = aria2_update_conf_key_in_memory(conf, "", "udp://a:80", out, sizeof(out));
     assert(len == (size_t)-1);
 }
 

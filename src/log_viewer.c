@@ -219,6 +219,16 @@ static void reset_read_cache(LogViewer *lv) {
     lv->file_bytes = 0;
 }
 
+static void reset_viewer_state(LogViewer *lv) {
+    reset_read_cache(lv);
+    lv->line_num = 1;
+    lv->at_line_start = true;
+    lv->has_real_content = false;
+    lv->was_minimized = false;
+    lv->follow = true;
+    lv->menu_file_state = -1;
+}
+
 static void sync_menu_state(LogViewer *lv, bool file_exists) {
     if (!lv || !lv->hwnd) return;
     int want = file_exists ? 1 : 0;
@@ -491,9 +501,18 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
 }
 
 static bool verify_tail_unchanged(HANDLE hfile, LONGLONG fsize, const LogViewer *lv) {
-    if (fsize <= 0 || lv->tail_hash_len == 0) return false;
-    DWORD sample_len = (fsize >= (LONGLONG)LOG_TAIL_HASH_BYTES) ? LOG_TAIL_HASH_BYTES : (DWORD)fsize;
-    if (sample_len != lv->tail_hash_len) return false;
+    /*
+     * Incremental appends shorter than LOG_TAIL_HASH_BYTES hash only the bytes
+     * just read (1..LOG_TAIL_HASH_BYTES). Verify against that exact stored
+     * tail length rather than requiring a full 64-byte hash, otherwise every
+     * delayed NTFS mtime flush after a short log line would force a full 64 KB
+     * reload and reset line numbers / scroll position.
+     */
+    DWORD sample_len = lv->tail_hash_len;
+    if (fsize <= 0 || sample_len == 0 || sample_len > LOG_TAIL_HASH_BYTES ||
+        (LONGLONG)sample_len > fsize) {
+        return false;
+    }
 
     LARGE_INTEGER pos;
     pos.QuadPart = fsize - (LONGLONG)sample_len;
@@ -693,14 +712,11 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
 /* ------------------------------------------------------------------------- */
 
 static void paint_status_text(LogViewer *lv, HDC hdc, const RECT *bar) {
-    WCHAR left[MAX_PATH + 1];
     WCHAR right[128];
 
     const WCHAR *name = (lv->log_path[0] != L'\0')
                             ? lv->log_path
                             : i18n_tr(L"（未打开日志文件）", L"(no log file)");
-    wcsncpy(left, name, MAX_PATH);
-    left[MAX_PATH] = L'\0';
 
     WCHAR size_txt[32];
     log_format_bytes(size_txt, 32, lv->file_bytes);
@@ -733,34 +749,50 @@ static void paint_status_text(LogViewer *lv, HDC hdc, const RECT *bar) {
     left_rc.right = right_rc.left - scale_du(12, lv->dpi);
     if (left_rc.right > left_rc.left) {
         SetTextColor(hdc, lv->theme.bar_dim);
-        DrawTextW(hdc, left, -1, &left_rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextW(hdc, name, -1, &left_rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     SelectObject(hdc, old_font);
     SetBkMode(hdc, old_mode);
 }
 
-static void paint_frame(LogViewer *lv, HDC hdc) {
+static void paint_frame(LogViewer *lv, HDC hdc, const RECT *rc_paint) {
     RECT rc;
     GetClientRect(lv->hwnd, &rc);
 
-    FillRect(hdc, &rc, lv->brush_win);
-
     const int pad = scale_du(LOG_PAD_DU, lv->dpi);
     const int bar = scale_du(LOG_BAR_DU, lv->dpi);
-
     const int gap = scale_du(LOG_GAP_DU, lv->dpi);
     const int edit_bottom = rc.bottom - pad - bar - gap;
 
     RECT border = { pad - 1, pad - 1, rc.right - pad + 1, edit_bottom + 1 };
-    if (border.right > border.left && border.bottom > border.top) {
-        FrameRect(hdc, &border, lv->brush_frame);
+    RECT bar_rc = { pad, rc.bottom - pad - bar, rc.right - pad, rc.bottom - pad };
+    bool have_bar = (bar_rc.bottom > bar_rc.top && bar_rc.right > bar_rc.left);
+
+    /* Status-bar-only repaints (the 1 s refresh path) skip outer frame fills,
+       and full repaints exclude bar_rc from the outer FillRect so the status
+       strip never flashes win_bg before painting bar_bg. */
+    bool bar_only = have_bar &&
+                    rc_paint->left >= bar_rc.left && rc_paint->top >= bar_rc.top &&
+                    rc_paint->right <= bar_rc.right && rc_paint->bottom <= bar_rc.bottom;
+
+    if (!bar_only) {
+        int saved = SaveDC(hdc);
+        if (have_bar) {
+            ExcludeClipRect(hdc, bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom);
+        }
+        FillRect(hdc, &rc, lv->brush_win);
+        if (border.right > border.left && border.bottom > border.top) {
+            FrameRect(hdc, &border, lv->brush_frame);
+        }
+        if (have_bar) {
+            RECT sep = { bar_rc.left, bar_rc.top - gap / 2, bar_rc.right, bar_rc.top - gap / 2 + 1 };
+            FillRect(hdc, &sep, lv->brush_frame);
+        }
+        RestoreDC(hdc, saved);
     }
 
-    RECT bar_rc = { pad, rc.bottom - pad - bar, rc.right - pad, rc.bottom - pad };
-    if (bar_rc.bottom > bar_rc.top && bar_rc.right > bar_rc.left) {
-        RECT sep = { bar_rc.left, bar_rc.top - gap / 2, bar_rc.right, bar_rc.top - gap / 2 + 1 };
-        FillRect(hdc, &sep, lv->brush_frame);
+    if (have_bar) {
         FillRect(hdc, &bar_rc, lv->brush_bar);
         paint_status_text(lv, hdc, &bar_rc);
     }
@@ -884,13 +916,6 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         theme_apply(lv);
         layout_children(lv);
 
-        lv->line_num = 1;
-        lv->at_line_start = true;
-        lv->has_real_content = false;
-        lv->was_minimized = false;
-        lv->file_bytes = 0;
-        lv->follow = true;
-        lv->menu_file_state = -1;
         refresh_log_content(lv, true);
         SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
         return 0;
@@ -910,7 +935,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (lv) paint_frame(lv, hdc);
+        if (lv) paint_frame(lv, hdc, &ps.rcPaint);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1071,13 +1096,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             theme_release(lv);
             lv->edit_hwnd = NULL;
             lv->hwnd = NULL;
-            lv->menu_file_state = -1;
-            reset_read_cache(lv);
-            lv->line_num = 1;
-            lv->at_line_start = true;
-            lv->has_real_content = false;
-            lv->was_minimized = false;
-            lv->follow = true;
+            reset_viewer_state(lv);
             if (owner && IsWindow(owner)) {
                 PostMessageW(owner, WM_APP_LOG_CLOSED, 0, 0);
             }
@@ -1121,12 +1140,7 @@ static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, con
         }
     }
 
-    reset_read_cache(lv);
-    lv->line_num = 1;
-    lv->at_line_start = true;
-    lv->has_real_content = false;
-    lv->was_minimized = false;
-    lv->follow = true;
+    reset_viewer_state(lv);
 
     int dpi = query_window_dpi(NULL);
     int w = MulDiv(860, dpi, 96);

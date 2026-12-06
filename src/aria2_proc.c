@@ -454,6 +454,7 @@ static void rotate_log_if_needed(const WCHAR *log_path) {
 
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(log_path, GetFileExInfoStandard, &fad)) return;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
 
     ULONGLONG size = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
     if (size < ARIA2_LOG_ROTATE_BYTES) return;
@@ -645,6 +646,7 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 send_http_post(sock, header, (size_t)hdr_len, json_body, body_len)) {
                 char resp[2048];
                 size_t total = 0;
+                bool headers_parsed = false;
                 bool have_cl = false;
                 size_t expected_total = 0;
                 while (total < sizeof(resp) - 1) {
@@ -652,9 +654,10 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                     if (r <= 0) break;
                     total += (size_t)r;
                     resp[total] = '\0';
-                    if (!have_cl) {
+                    if (!headers_parsed) {
                         const char *sep = strstr(resp, "\r\n\r\n");
                         if (sep) {
+                            headers_parsed = true;
                             size_t cl = 0;
                             size_t hbytes = (size_t)(sep - resp + 4);
                             if (parse_content_length_ci(resp, hbytes, &cl)) {
@@ -843,7 +846,7 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     ctx->running_rpc_enabled = ctx->rpc_enabled;
     ctx->running_rpc_secure = ctx->rpc_secure;
     ctx->running_rpc_port = ctx->rpc_port;
-    strncpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret) - 1);
+    memcpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret));
     ctx->running_rpc_secret[sizeof(ctx->running_rpc_secret) - 1] = '\0';
 
     STARTUPINFOW si;

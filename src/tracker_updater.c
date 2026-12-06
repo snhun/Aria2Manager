@@ -14,6 +14,8 @@
 #endif
 
 #define LOCAL_WINHTTP_OPT_SECURE_PROTOCOLS  84
+#define LOCAL_WINHTTP_OPT_DECOMPRESSION     118
+#define LOCAL_WINHTTP_DECOMP_GZIP_DEFLATE   0x00000003UL
 #define LOCAL_WINHTTP_PROTO_TLS1_2          0x00000800UL
 #define LOCAL_WINHTTP_PROTO_TLS1_3          0x00002000UL
 
@@ -156,20 +158,22 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         return false;
     }
 
-    HINTERNET hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
-                               WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                               WINHTTP_NO_PROXY_NAME,
-                               WINHTTP_NO_PROXY_BYPASS, 0);
+    bool ok = false;
+    HINTERNET hsession = NULL;
+    HINTERNET hconnect = NULL;
+    HINTERNET hreq = NULL;
+
+    hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
+                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                     WINHTTP_NO_PROXY_NAME,
+                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hsession) {
         hsession = pOpen(L"Aria2Manager/" APP_VERSION_WSTR,
                          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                          WINHTTP_NO_PROXY_NAME,
                          WINHTTP_NO_PROXY_BYPASS, 0);
     }
-    if (!hsession) {
-        FreeLibrary(hmod);
-        return false;
-    }
+    if (!hsession) goto cleanup;
 
     pTimeouts(hsession, 5000, 8000, 8000, 10000);
 
@@ -182,38 +186,23 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
-    if (is_aborted()) {
-        pClose(hsession);
-        FreeLibrary(hmod);
-        return false;
+    if (is_aborted()) goto cleanup;
+
+    hconnect = pConnect(hsession, TRACKER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hconnect || is_aborted()) goto cleanup;
+
+    hreq = pOpenReq(hconnect, L"GET", TRACKER_PATH,
+                    NULL, WINHTTP_NO_REFERER,
+                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                    WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
+    if (!hreq) goto cleanup;
+
+    /* Ask for gzip/deflate on Win 8.1+ (~75% smaller transfer); ignored on Win 7. */
+    if (pSetOpt) {
+        DWORD decomp = LOCAL_WINHTTP_DECOMP_GZIP_DEFLATE;
+        pSetOpt(hreq, LOCAL_WINHTTP_OPT_DECOMPRESSION, &decomp, sizeof(decomp));
     }
 
-    HINTERNET hconnect = pConnect(hsession, TRACKER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hconnect) {
-        pClose(hsession);
-        FreeLibrary(hmod);
-        return false;
-    }
-
-    if (is_aborted()) {
-        pClose(hconnect);
-        pClose(hsession);
-        FreeLibrary(hmod);
-        return false;
-    }
-
-    HINTERNET hreq = pOpenReq(hconnect, L"GET", TRACKER_PATH,
-                              NULL, WINHTTP_NO_REFERER,
-                              WINHTTP_DEFAULT_ACCEPT_TYPES,
-                              WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
-    if (!hreq) {
-        pClose(hconnect);
-        pClose(hsession);
-        FreeLibrary(hmod);
-        return false;
-    }
-
-    bool ok = false;
     if (!is_aborted() &&
         pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
@@ -280,10 +269,11 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
+cleanup:
     /* This thread opened every handle, so it closes every handle. */
-    pClose(hreq);
-    pClose(hconnect);
-    pClose(hsession);
+    if (hreq) pClose(hreq);
+    if (hconnect) pClose(hconnect);
+    if (hsession) pClose(hsession);
     FreeLibrary(hmod);
     return ok;
 }
@@ -359,11 +349,19 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
     size_t new_len = aria2_update_conf_key_in_memory(old_conf ? old_conf : "",
                                                      "bt-tracker", trackers,
                                                      new_conf, out_cap);
+    bool unchanged = (new_len != (size_t)-1 && new_len == old_len &&
+                      old_conf && memcmp(old_conf, new_conf, new_len) == 0);
     free(old_conf);
 
     if (new_len == (size_t)-1 || is_aborted()) {
         free(new_conf);
         return false;
+    }
+
+    /* Skip disk write + fsync when the tracker list is already identical. */
+    if (unchanged) {
+        free(new_conf);
+        return true;
     }
 
     WCHAR tmp_path[MAX_PATH + 8];

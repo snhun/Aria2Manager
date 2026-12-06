@@ -11,7 +11,7 @@
 - **极速日志查看器 (`aria2.log`)**：双击托盘图标或点击菜单秒开/秒关（不重启 Aria2、无 `conhost.exe`），浅色/深色主题自动跟随系统，状态条实时显示文件大小、行数与「跟随/已暂停」，默认自动换行并内嵌零开销逻辑行号 `[0001]`；每 1 秒做一次元数据预检并增量读取末尾 64 KB，跟随状态下只重绘新增行；窗口文本超过阈值时按整行丢弃最旧的日志、始终优先保留刚写入的行，并把显示量限制在编辑控件上限之内（不会因为装饰行号把新行挤掉），关闭即释放内存，支持一键清空、复制全部与跳到最新；同一会话内再次打开会沿用上次的窗口位置与大小（不落盘，保持绿色）。
 - **一键更新 BT Tracker**：托盘右键手动从 [cf.trackerslist.com/all_aria2.txt](https://cf.trackerslist.com/all_aria2.txt) 异步拉取最新列表，原子写入 `aria2.conf` 的 `bt-tracker=` 字段并通过本机 JSON-RPC 立即热生效（会拒绝在缺少 `aria2.conf` 时凭空新建配置）。
 - **可诊断、可热更新**：崩溃时自动写入 minidump 到程序目录下的 `crashdumps\`（保留最近 2 份，启动时提示；该目录**只在真正崩溃时创建**，平时不存在，也不会写到系统盘任何位置）；以文件系统变更通知（事件驱动、非轮询）监听同目录，`aria2.conf` 改动后立即刷新缓存、无需重启管理器（aria2 本身只在启动时读配置，需要它重新加载时托盘菜单会把「重启 Aria2」标成「应用新配置」）；`aria2.log` 超过 8 MB 时在下次启动前轮转为 `aria2.log.1`。
-- **全中文托盘**：提供运行/停止双状态托盘图标与中文菜单（含版本号），支持开机自启动、打开下载目录、打开程序目录与编辑配置。
+- **全中文托盘**：提供运行/停止双状态托盘图标与中文菜单，支持开机自启动、打开下载目录、打开程序目录与编辑配置。
 
 ## English
 
@@ -24,7 +24,7 @@
 - **Instant `aria2.log` Viewer**: Double-click the tray icon to open/close in milliseconds without restarting Aria2. A light/dark palette follows the system theme, a status strip shows file size, line count and the live follow/paused state, and the view keeps zero-overhead inline logical line numbers (`[0001]`) with word wrap. A 1-second metadata pre-check tails 64 KB increments, repainting only the new lines while following; once the text passes the trim threshold it drops the oldest whole lines first and keeps the lines that just arrived, bounded by the edit control's own limit so decoration can never push new lines out. Memory is reclaimed immediately on close, with one-click clear, copy-all and jump-to-latest; reopening within the same session reuses the previous window geometry (memory only, nothing written to disk).
 - **One-Click BT Tracker Update**: Asynchronously fetches [cf.trackerslist.com/all_aria2.txt](https://cf.trackerslist.com/all_aria2.txt) via WinHTTP, atomically updates `bt-tracker=` in `aria2.conf`, and hot-applies it live via local JSON-RPC (refuses to create a config file from scratch when `aria2.conf` is missing).
 - **Diagnosable & Hot-Reloadable**: unhandled crashes write a minidump into `crashdumps\` next to the executable (last 2 kept, surfaced on next start; the folder is **only created when a crash actually happens**, never outside the program folder); the app folder is watched through file-system change notifications (event driven, no polling) so edits to `aria2.conf` refresh the cached settings without restarting the manager (aria2 itself only reads the file at start-up, so the tray menu relabels "Restart Aria2" to "apply new config" whenever a restart is what you need); `aria2.log` is rotated to `aria2.log.1` before the next start once it passes 8 MB.
-- **Tray Controls**: Dual running/stopped icons, Chinese tray menu with the build version, boot auto-start (`HKCU`, opt-in), plus shortcuts to the download folder, the program folder and the config file.
+- **Tray Controls**: Dual running/stopped icons, Chinese tray menu, boot auto-start (`HKCU`, opt-in), plus shortcuts to the download folder, the program folder and the config file.
 
 ## 构建与使用 / Build & Usage
 
