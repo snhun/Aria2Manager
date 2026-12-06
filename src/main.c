@@ -170,6 +170,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case WM_APP_TRAYICON:
         if (g_app.cleaned_up) return 0;
         if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU) {
+            aria2_proc_refresh_conf_if_changed(&g_app.proc);
             tray_show_menu(&g_app.tray, &g_app.proc,
                            log_viewer_is_open(&g_app.log_viewer),
                            tracker_updater_is_busy());
@@ -197,6 +198,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
          * cover this.
          */
         if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_rearm_if_gave_up(&g_app.proc)) {
+            KillTimer(hwnd, IDT_RESTART_BACKOFF);
+            KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
         }
         schedule_idle_mem_trim(hwnd);
@@ -223,10 +226,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (g_app.cleaned_up) return 0;
         tracker_updater_reap_thread();
         unsigned long count = (unsigned long)(size_t)lparam;
-        if (wparam == TRACKER_UPDATE_APPLIED || wparam == TRACKER_UPDATE_CONF_ONLY) {
+        if (wparam == TRACKER_UPDATE_APPLIED ||
+            wparam == TRACKER_UPDATE_APPLIED_STALE ||
+            wparam == TRACKER_UPDATE_CONF_ONLY) {
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
+            bool applied = (wparam == TRACKER_UPDATE_APPLIED ||
+                            wparam == TRACKER_UPDATE_APPLIED_STALE);
             WCHAR msg_buf[160];
-            if (wparam == TRACKER_UPDATE_APPLIED) {
+            if (applied) {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
                            i18n_tr(L"已写入 %lu 条 BT Tracker 到 aria2.conf 并热生效。",
                                    L"Updated %lu BT trackers in aria2.conf and applied live."),
@@ -239,7 +246,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
             if (wparam == TRACKER_UPDATE_APPLIED) {
-                /* The rewrite came from us and was hot-applied: not a pending restart. */
+                /* The rewrite came from us with no other pending conf edits: clear stale flag. */
                 aria2_proc_mark_conf_applied(&g_app.proc);
             }
             tray_show_balloon(&g_app.tray,
@@ -311,9 +318,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             shell_open_path(dl_dir);
             break;
         }
-        case IDM_EDIT_CONFIG:
-            if (g_app.proc.conf_path[0] != L'\0' &&
-                GetFileAttributesW(g_app.proc.conf_path) != INVALID_FILE_ATTRIBUTES) {
+        case IDM_EDIT_CONFIG: {
+            DWORD attr = (g_app.proc.conf_path[0] != L'\0')
+                             ? GetFileAttributesW(g_app.proc.conf_path)
+                             : INVALID_FILE_ATTRIBUTES;
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
                 shell_open_path(g_app.proc.conf_path);
             } else {
                 tray_show_balloon(&g_app.tray,
@@ -323,6 +332,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                   true);
             }
             break;
+        }
 
         case IDM_UPDATE_TRACKERS:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
@@ -458,8 +468,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     (void)cmdline;
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, kMutexName);
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    DWORD mutex_err = GetLastError();
+    if (mutex && mutex_err == ERROR_ALREADY_EXISTS) {
         CloseHandle(mutex);
+        return 0;
+    }
+    if (!mutex && mutex_err == ERROR_ACCESS_DENIED) {
+        /* Another instance (e.g. elevated) already owns the mutex. */
         return 0;
     }
 

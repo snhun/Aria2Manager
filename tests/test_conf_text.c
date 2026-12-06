@@ -360,6 +360,25 @@ static void test_parse_settings(void) {
     assert(!st.has_log);
     assert(!st.rpc_enabled);
 
+    /* A later empty or `-` value must clear an earlier path (last key wins). */
+    const char *clear_paths =
+        "log=aria2.log\r\n"
+        "log=-\r\n"
+        "dir=D:/Downloads\r\n"
+        "dir=\r\n"
+        "input-file=aria2.session\r\n"
+        "input-file=\r\n";
+    aria2_conf_parse_settings(clear_paths, strlen(clear_paths), true, &st);
+    assert(!st.has_log);
+    assert(st.log_path[0] == '\0');
+    assert(st.download_dir[0] == '\0');
+    assert(st.input_file[0] == '\0');
+
+    const char *clear_log_empty = "log=aria2.log\nlog=\n";
+    aria2_conf_parse_settings(clear_log_empty, strlen(clear_log_empty), true, &st);
+    assert(!st.has_log);
+    assert(st.log_path[0] == '\0');
+
     /* The last occurrence of a key wins, as it does for aria2. */
     const char *dup = "rpc-listen-port=6801\r\nrpc-listen-port=6900\r\n";
     aria2_conf_parse_settings(dup, strlen(dup), true, &st);

@@ -42,9 +42,18 @@ static DWORD    s_conf_size_hi = 0;
 static bool conf_metadata_changed(void) {
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(s_conf_path, GetFileExInfoStandard, &fad)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            return false; /* transient stat error: do not report disappearance */
+        }
         bool was_present = s_conf_existed;
         s_conf_existed = false;
         return was_present; /* report the disappearance exactly once */
+    }
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        bool was_present = s_conf_existed;
+        s_conf_existed = false;
+        return was_present;
     }
 
     bool changed = !s_conf_existed ||
@@ -78,11 +87,17 @@ static DWORD WINAPI watch_proc(LPVOID param) {
         if (WaitForSingleObject(s_abort, CONF_WATCH_DEBOUNCE_MS) != WAIT_TIMEOUT) {
             break; /* abort signalled during the debounce pause */
         }
-        if (conf_metadata_changed() && s_notify_hwnd && IsWindow(s_notify_hwnd)) {
-            PostMessageW(s_notify_hwnd, WM_APP_CONF_CHANGED, 0, 0);
-        }
+        /*
+         * Re-arm BEFORE reading metadata: if aria2.conf is edited while or
+         * right after we stat it, the handle becomes signalled again and the
+         * next iteration catches it. Calling FindNextChangeNotification after
+         * the stat would reset a change that landed in the gap and lose it.
+         */
         if (!FindNextChangeNotification(s_change)) {
             break;
+        }
+        if (conf_metadata_changed() && s_notify_hwnd && IsWindow(s_notify_hwnd)) {
+            PostMessageW(s_notify_hwnd, WM_APP_CONF_CHANGED, 0, 0);
         }
     }
     return 0;
@@ -91,9 +106,14 @@ static DWORD WINAPI watch_proc(LPVOID param) {
 bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path) {
     if (s_thread) return true;
     if (!notify_hwnd || !dir || !*dir || !conf_path || !*conf_path) return false;
-    if (wcslen(conf_path) >= MAX_PATH) return false;
+    size_t conf_len = wcslen(conf_path);
+    if (conf_len >= MAX_PATH) return false;
 
-    memcpy(s_conf_path, conf_path, (wcslen(conf_path) + 1) * sizeof(WCHAR));
+    memcpy(s_conf_path, conf_path, (conf_len + 1) * sizeof(WCHAR));
+    s_conf_existed = false;
+    memset(&s_conf_write, 0, sizeof(s_conf_write));
+    s_conf_size_lo = 0;
+    s_conf_size_hi = 0;
     (void)conf_metadata_changed(); /* baseline: only later changes are reported */
 
     s_change = FindFirstChangeNotificationW(
@@ -150,7 +170,6 @@ void conf_watch_stop(void) {
         CloseHandle(s_thread);
         s_thread = NULL;
         if (!exited) {
-            s_notify_hwnd = NULL;
             return;
         }
     }

@@ -24,6 +24,10 @@
    thread must not block that long on exit. Whatever is still running then is
    left to the process teardown. */
 #define TRACKER_CANCEL_WAIT_MS              1000UL
+/* Brief join when reaping on WM_APP_TRACKERS_DONE: the worker posts that
+   message right before `return 0`, so a 0 ms check often races its teardown
+   and leaves the handle open until the next update or exit. */
+#define TRACKER_REAP_WAIT_MS                50UL
 
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpSetTimeouts)(HINTERNET, int, int, int, int);
@@ -42,11 +46,15 @@ static volatile LONG g_abort = 0;
 static HANDLE        g_worker_thread = NULL; /* UI-thread owned */
 
 typedef struct TrackerJob {
-    HWND    notify_hwnd;
-    int     rpc_port;
-    bool    can_rpc;
-    char    rpc_secret[256];
-    WCHAR   conf_path[MAX_PATH];
+    HWND     notify_hwnd;
+    int      rpc_port;
+    bool     can_rpc;
+    bool     conf_was_clean;
+    FILETIME orig_mtime;
+    DWORD    orig_size_low;
+    DWORD    orig_size_high;
+    char     rpc_secret[256];
+    WCHAR    conf_path[MAX_PATH];
 } TrackerJob;
 
 static bool is_aborted(void) {
@@ -64,7 +72,7 @@ bool tracker_updater_is_busy(void) {
  */
 void tracker_updater_reap_thread(void) {
     if (!g_worker_thread || tracker_updater_is_busy()) return;
-    if (WaitForSingleObject(g_worker_thread, 0) != WAIT_OBJECT_0) return;
+    if (WaitForSingleObject(g_worker_thread, TRACKER_REAP_WAIT_MS) != WAIT_OBJECT_0) return;
 
     CloseHandle(g_worker_thread);
     g_worker_thread = NULL;
@@ -174,8 +182,21 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
+    if (is_aborted()) {
+        pClose(hsession);
+        FreeLibrary(hmod);
+        return false;
+    }
+
     HINTERNET hconnect = pConnect(hsession, TRACKER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hconnect) {
+        pClose(hsession);
+        FreeLibrary(hmod);
+        return false;
+    }
+
+    if (is_aborted()) {
+        pClose(hconnect);
         pClose(hsession);
         FreeLibrary(hmod);
         return false;
@@ -196,6 +217,7 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     if (!is_aborted() &&
         pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        !is_aborted() &&
         pRecvResp(hreq, NULL)) {
 
         DWORD status = 0;
@@ -219,13 +241,14 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
                     if (avail == 0) {
                         break;
                     }
-                    if (len + (size_t)avail + 1 > MAX_TRACKER_BYTES) {
+                    if ((size_t)avail > MAX_TRACKER_BYTES - 1 - len) {
                         overflow = true;
                         break;
                     }
                     if (len + (size_t)avail + 1 > cap) {
                         size_t new_cap = cap * 2;
                         while (new_cap < len + (size_t)avail + 1) new_cap *= 2;
+                        if (new_cap > MAX_TRACKER_BYTES) new_cap = MAX_TRACKER_BYTES;
                         char *nb = (char *)realloc(buf, new_cap);
                         if (!nb) {
                             free(buf);
@@ -271,10 +294,13 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
  * bt-tracker would silently drop --enable-rpc (and every other user setting) on
  * the next start.
  */
-static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *trackers, bool *out_no_conf) {
+static bool write_updated_conf_atomic(const TrackerJob *job, const char *trackers,
+                                      bool *out_no_conf, bool *out_conf_untouched) {
     if (out_no_conf) *out_no_conf = false;
+    if (out_conf_untouched) *out_conf_untouched = false;
     if (is_aborted()) return false;
 
+    const WCHAR *conf_path = job->conf_path;
     char *old_conf = NULL;
     size_t old_len = 0;
 
@@ -282,23 +308,35 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER sz;
-        if (!GetFileSizeEx(hfile, &sz) || sz.QuadPart < 0 || sz.QuadPart > ARIA2_CONF_MAX_BYTES) {
+        BY_HANDLE_FILE_INFORMATION finfo;
+        if (!GetFileInformationByHandle(hfile, &finfo)) {
             CloseHandle(hfile);
             return false;
         }
-        if (sz.QuadPart > 0) {
-            old_conf = (char *)malloc((size_t)sz.QuadPart + 1);
+        ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
+        if (fsize > ARIA2_CONF_MAX_BYTES) {
+            CloseHandle(hfile);
+            return false;
+        }
+        if (out_conf_untouched) {
+            *out_conf_untouched =
+                (finfo.ftLastWriteTime.dwLowDateTime == job->orig_mtime.dwLowDateTime &&
+                 finfo.ftLastWriteTime.dwHighDateTime == job->orig_mtime.dwHighDateTime &&
+                 finfo.nFileSizeLow == job->orig_size_low &&
+                 finfo.nFileSizeHigh == job->orig_size_high);
+        }
+        if (fsize > 0) {
+            old_conf = (char *)malloc((size_t)fsize + 1);
             if (!old_conf) {
                 CloseHandle(hfile);
                 return false;
             }
-            if (!read_file_exact(hfile, old_conf, (DWORD)sz.QuadPart)) {
+            if (!read_file_exact(hfile, old_conf, (DWORD)fsize)) {
                 free(old_conf);
                 CloseHandle(hfile);
                 return false;
             }
-            old_len = (size_t)sz.QuadPart;
+            old_len = (size_t)fsize;
             old_conf[old_len] = '\0';
         }
         CloseHandle(hfile);
@@ -329,7 +367,11 @@ static bool write_updated_conf_atomic(const WCHAR *conf_path, const char *tracke
     }
 
     WCHAR tmp_path[MAX_PATH + 8];
-    _snwprintf(tmp_path, sizeof(tmp_path) / sizeof(WCHAR), L"%ls.tmp", conf_path);
+    int ntmp = _snwprintf(tmp_path, sizeof(tmp_path) / sizeof(WCHAR), L"%ls.tmp", conf_path);
+    if (ntmp < 0 || (size_t)ntmp >= sizeof(tmp_path) / sizeof(WCHAR)) {
+        free(new_conf);
+        return false;
+    }
     tmp_path[(sizeof(tmp_path) / sizeof(WCHAR)) - 1] = L'\0';
 
     HANDLE htmp = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
@@ -393,10 +435,17 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
 
             if (tracker_count > 0 && !is_aborted()) {
                 bool no_conf = false;
-                if (write_updated_conf_atomic(job->conf_path, clean, &no_conf) && !is_aborted()) {
+                bool conf_untouched = false;
+                if (write_updated_conf_atomic(job, clean, &no_conf, &conf_untouched) && !is_aborted()) {
                     bool rpc_ok = job->can_rpc &&
                                   aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
-                    status = rpc_ok ? TRACKER_UPDATE_APPLIED : TRACKER_UPDATE_CONF_ONLY;
+                    if (rpc_ok) {
+                        status = (job->conf_was_clean && conf_untouched)
+                                     ? TRACKER_UPDATE_APPLIED
+                                     : TRACKER_UPDATE_APPLIED_STALE;
+                    } else {
+                        status = TRACKER_UPDATE_CONF_ONLY;
+                    }
                 } else if (no_conf) {
                     status = TRACKER_UPDATE_NO_CONF;
                 }
@@ -432,6 +481,10 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     /* The running process keeps the settings it was launched with. */
     job->rpc_port = proc->running_rpc_port;
     job->can_rpc = aria2_proc_is_running(proc) && proc->running_rpc_enabled && !proc->running_rpc_secure;
+    job->conf_was_clean = !aria2_proc_conf_stale(proc);
+    job->orig_mtime = proc->conf_mtime;
+    job->orig_size_low = proc->conf_size_low;
+    job->orig_size_high = proc->conf_size_high;
     /*
      * Copy with an explicit length instead of strncpy: the source is the same
      * size as the destination, so strncpy could copy every byte without ever

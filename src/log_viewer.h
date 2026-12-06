@@ -36,7 +36,10 @@ typedef struct LogViewer {
     LARGE_INTEGER   last_offset;
     FILETIME        last_mtime;
     FILETIME        last_creation;   /* detects a rotated/recreated log file */
-    bool            have_creation;
+    DWORD           last_vol_serial; /* volume + file index defeats NTFS tunneling */
+    DWORD           last_file_idx_hi;
+    DWORD           last_file_idx_lo;
+    bool            have_file_id;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */
@@ -45,6 +48,7 @@ typedef struct LogViewer {
     bool            has_real_content;
     bool            was_minimized;
     bool            follow;      /* last rendered view was following the tail */
+    int             menu_file_state; /* -1 unknown, 0 missing, 1 present */
     RECT            last_rect;   /* session-only window geometry (never persisted) */
     bool            has_rect;
 } LogViewer;

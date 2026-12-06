@@ -8,12 +8,7 @@
 /* Initial de-duplication capacity; the set doubles as the load factor rises. */
 #define TRACKER_HASH_SLOTS      1024U
 
-/*
- * One BOM test for every caller, always bounded by an explicit length. Callers
- * that only have a C string pass strlen(): the check is short-circuited, so the
- * reads stay inside the buffer, but making the length explicit keeps every call
- * site uniform and lets the raw-buffer paths reuse it unchanged.
- */
+/* Length-bounded UTF-8 BOM test shared by the raw-buffer parsing paths. */
 static bool has_utf8_bom(const char *s, size_t len) {
     return len >= 3 &&
            (unsigned char)s[0] == 0xEF &&
@@ -96,23 +91,28 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
             } else if (aria2_conf_key_equals(key, "rpc-secret")) {
                 /*
                  * A secret that does not fit is worse than none: every RPC call
-                 * would authenticate with a truncated token and fail, and the
-                 * only visible symptom would be "graceful shutdown stopped
-                 * working". Drop it so the caller falls back to the explicit
-                 * "RPC not manageable" path instead of a half-working one.
+                 * would authenticate with a truncated token and fail. Drop it
+                 * instead of silently sending a half-copied token.
                  */
                 copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
             } else if (aria2_conf_key_equals(key, "log")) {
                 if (val[0] != '\0' && strcmp(val, "-") != 0) {
                     out->has_log = copy_field(out->log_path, sizeof(out->log_path), val);
+                } else {
+                    out->has_log = false;
+                    out->log_path[0] = '\0';
                 }
             } else if (aria2_conf_key_equals(key, "dir")) {
                 if (val[0] != '\0') {
                     copy_field(out->download_dir, sizeof(out->download_dir), val);
+                } else {
+                    out->download_dir[0] = '\0';
                 }
             } else if (aria2_conf_key_equals(key, "input-file")) {
                 if (val[0] != '\0') {
                     copy_field(out->input_file, sizeof(out->input_file), val);
+                } else {
+                    out->input_file[0] = '\0';
                 }
             }
         }
@@ -346,6 +346,7 @@ static size_t tracker_table_probe(const TrackerTable *tbl, const char *out_buf,
 }
 
 static bool tracker_table_grow(TrackerTable *tbl, const char *out_buf) {
+    if (tbl->nslots > SIZE_MAX / 2 / sizeof(TrackerSlot)) return false;
     size_t new_n = tbl->nslots * 2;
     TrackerSlot *fresh = (TrackerSlot *)calloc(new_n, sizeof(TrackerSlot));
     if (!fresh) return false;
@@ -435,7 +436,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
                 tbl.slots[slot].off = (uint32_t)tok_off;
                 tbl.slots[slot].len = (uint32_t)tok_len;
                 tbl.used++;
-                if (tbl.used * 4 >= tbl.nslots * 3) {
+                if (tbl.used >= (tbl.nslots / 4) * 3) {
                     if (!tracker_table_grow(&tbl, out_buf)) {
                         tracker_table_free(&tbl);
                         have_table = false;
@@ -494,11 +495,14 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     size_t bom_len = 0;
     out_buf[0] = '\0';
 
-    const char *eol = strstr(conf_text, "\r\n") ? "\r\n" : (strchr(conf_text, '\n') ? "\n" : "\r\n");
-    size_t eol_len = strlen(eol);
+    const char *first_nl = strchr(conf_text, '\n');
+    const char *eol = (first_nl && (first_nl == conf_text || first_nl[-1] != '\r')) ? "\n" : "\r\n";
+    size_t eol_len = (eol[0] == '\r') ? 2 : 1;
 
     const char *p = conf_text;
-    if (has_utf8_bom(p, strlen(p))) {
+    if ((unsigned char)p[0] == 0xEF &&
+        (unsigned char)p[1] == 0xBB &&
+        (unsigned char)p[2] == 0xBF) {
         if (!append_bytes(out_buf, &out_pos, out_cap, p, 3)) return (size_t)-1;
         bom_len = 3;
         p += 3;

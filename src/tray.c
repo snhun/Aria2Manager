@@ -124,8 +124,11 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     bool running = aria2_proc_is_running(proc);
     tray_update_status(tray, running);
     bool autostart = autostart_is_enabled();
-    bool exe_exists = (proc->aria2_exe[0] != L'\0' &&
-                       GetFileAttributesW(proc->aria2_exe) != INVALID_FILE_ATTRIBUTES);
+    DWORD exe_attr = (proc->aria2_exe[0] != L'\0')
+                         ? GetFileAttributesW(proc->aria2_exe)
+                         : INVALID_FILE_ATTRIBUTES;
+    bool exe_exists = (exe_attr != INVALID_FILE_ATTRIBUTES &&
+                       !(exe_attr & FILE_ATTRIBUTE_DIRECTORY));
 
     const WCHAR *status_text;
     if (!running) {
@@ -239,8 +242,9 @@ bool autostart_is_enabled(void) {
 bool autostart_set_enabled(bool enable) {
     HKEY hkey = NULL;
     if (!enable) {
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, KEY_WRITE, &hkey) != ERROR_SUCCESS) {
-            return true;
+        LSTATUS open_st = RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, KEY_SET_VALUE, &hkey);
+        if (open_st != ERROR_SUCCESS) {
+            return open_st == ERROR_FILE_NOT_FOUND;
         }
         LSTATUS st = RegDeleteValueW(hkey, AUTOSTART_VAL_NAME);
         RegCloseKey(hkey);
@@ -253,7 +257,7 @@ bool autostart_set_enabled(bool enable) {
     }
 
     if (RegCreateKeyExW(HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, NULL,
-                        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
         return false;
     }
     LSTATUS st = RegSetValueExW(hkey, AUTOSTART_VAL_NAME, 0, REG_SZ, (const BYTE *)cmd,

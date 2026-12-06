@@ -7,6 +7,8 @@
 #include "resource.h"
 #include "conf_text.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,12 +208,11 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
          * a silently shortened path points at some *other* file, and the caller
          * would then open the wrong log or download folder.
          */
-        size_t need_w = wcslen(tmp);
-        if (need_w + 1 > out_cap) {
+        if ((size_t)need > out_cap) {
             out_w[0] = L'\0';
             return;
         }
-        memcpy(out_w, tmp, (need_w + 1) * sizeof(WCHAR));
+        memcpy(out_w, tmp, (size_t)need * sizeof(WCHAR));
     } else {
         int n = _snwprintf(out_w, out_cap, L"%ls%ls%ls", base_dir, base_dir_sep(base_dir), tmp);
         if (n < 0 || (size_t)n >= out_cap) {
@@ -318,11 +319,20 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
     const WIN32_FILE_ATTRIBUTE_DATA *fad = known;
     if (!fad) {
         if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &local)) {
-            ctx->conf_generation++;
-            reset_conf_derived(ctx, false);
+            DWORD err = GetLastError();
+            if (!ctx->conf_exists || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                ctx->conf_generation++;
+                reset_conf_derived(ctx, false);
+            }
             return;
         }
         fad = &local;
+    }
+
+    if (fad->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        ctx->conf_generation++;
+        reset_conf_derived(ctx, false);
+        return;
     }
 
     ULONGLONG fsize = ((ULONGLONG)fad->nFileSizeHigh << 32) | (ULONGLONG)fad->nFileSizeLow;
@@ -394,7 +404,16 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
         DWORD err = GetLastError();
         /* Only a definitive "gone" resets the cache; transient failures keep it. */
         if (ctx->conf_exists && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
-            reload_conf_cache(ctx, NULL);
+            ctx->conf_generation++;
+            reset_conf_derived(ctx, false);
+        }
+        return;
+    }
+
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (ctx->conf_exists) {
+            ctx->conf_generation++;
+            reset_conf_derived(ctx, false);
         }
         return;
     }
@@ -449,12 +468,35 @@ static void rotate_log_if_needed(const WCHAR *log_path) {
     MoveFileExW(log_path, backup, MOVEFILE_REPLACE_EXISTING);
 }
 
-static bool send_all(SOCKET sock, const char *data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        int n = send(sock, data + sent, (int)(len - sent), 0);
-        if (n <= 0) return false;
-        sent += (size_t)n;
+static bool send_http_post(SOCKET sock, const char *hdr, size_t hdr_len,
+                           const char *body, size_t body_len) {
+    if (hdr_len > (size_t)INT_MAX || body_len > (size_t)INT_MAX) return false;
+
+    WSABUF bufs[2];
+    bufs[0].buf = (CHAR *)hdr;
+    bufs[0].len = (ULONG)hdr_len;
+    bufs[1].buf = (CHAR *)body;
+    bufs[1].len = (ULONG)body_len;
+
+    DWORD idx = 0;
+    while (idx < 2) {
+        if (bufs[idx].len == 0) {
+            idx++;
+            continue;
+        }
+        DWORD sent = 0;
+        if (WSASend(sock, bufs + idx, 2 - idx, &sent, 0, NULL, NULL) != 0 || sent == 0) {
+            return false;
+        }
+        while (idx < 2 && sent >= bufs[idx].len) {
+            sent -= bufs[idx].len;
+            bufs[idx].len = 0;
+            idx++;
+        }
+        if (idx < 2 && sent > 0) {
+            bufs[idx].buf += sent;
+            bufs[idx].len -= sent;
+        }
     }
     return true;
 }
@@ -502,12 +544,24 @@ static bool parse_content_length_ci(const char *headers, size_t hdr_len, size_t 
         size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
         if (line_len > 15 && _strnicmp(p, "content-length:", 15) == 0) {
             const char *v = p + 15;
-            while (v < p + line_len && (*v == ' ' || *v == '\t')) v++;
-            char *num_end = NULL;
-            unsigned long val = strtoul(v, &num_end, 10);
-            if (num_end > v) {
-                *out_len = (size_t)val;
-                return true;
+            const char *line_end = p + line_len;
+            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+            if (v < line_end && *v >= '0' && *v <= '9') {
+                size_t val = 0;
+                bool overflow = false;
+                while (v < line_end && *v >= '0' && *v <= '9') {
+                    size_t digit = (size_t)(*v - '0');
+                    if (val > (SIZE_MAX - digit) / 10) {
+                        overflow = true;
+                        break;
+                    }
+                    val = val * 10 + digit;
+                    v++;
+                }
+                if (!overflow) {
+                    *out_len = val;
+                    return true;
+                }
             }
         }
         if (!nl) break;
@@ -527,7 +581,8 @@ static bool verify_rpc_http_response(const char *resp, size_t total) {
     const char *eol = strstr(resp, "\r\n");
     if (!eol) return false;
     const char *sp = (const char *)memchr(resp, ' ', (size_t)(eol - resp));
-    if (!sp || (size_t)(eol - sp) < 4 || strncmp(sp, " 200", 4) != 0) {
+    if (!sp || (size_t)(eol - sp) < 4 || strncmp(sp, " 200", 4) != 0 ||
+        ((size_t)(eol - sp) > 4 && sp[4] != ' ')) {
         return false;
     }
     const char *sep = strstr(resp, "\r\n\r\n");
@@ -587,8 +642,7 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 "Connection: close\r\n\r\n",
                 port, (unsigned long)body_len);
             if (hdr_len > 0 && hdr_len < (int)sizeof(header) &&
-                send_all(sock, header, (size_t)hdr_len) &&
-                send_all(sock, json_body, body_len)) {
+                send_http_post(sock, header, (size_t)hdr_len, json_body, body_len)) {
                 char resp[2048];
                 size_t total = 0;
                 bool have_cl = false;
@@ -605,7 +659,8 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                             size_t hbytes = (size_t)(sep - resp + 4);
                             if (parse_content_length_ci(resp, hbytes, &cl)) {
                                 have_cl = true;
-                                expected_total = hbytes + cl;
+                                size_t max_body = sizeof(resp) - 1 - hbytes;
+                                expected_total = hbytes + (cl < max_body ? cl : max_body);
                             }
                         }
                     }
@@ -657,46 +712,47 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     if (!rpc_secret) rpc_secret = "";
 
     char esc_secret[512] = "";
-    if (rpc_secret[0] != '\0' &&
-        aria2_json_escape(rpc_secret, esc_secret, sizeof(esc_secret)) == (size_t)-1) {
+    size_t esc_secret_len = 0;
+    if (rpc_secret[0] != '\0') {
+        esc_secret_len = aria2_json_escape(rpc_secret, esc_secret, sizeof(esc_secret));
+        if (esc_secret_len == (size_t)-1) {
+            return false;
+        }
+    }
+
+    size_t trk_len = strlen(trackers_csv);
+    if (trk_len > (SIZE_MAX - 256 - esc_secret_len) / 2) {
         return false;
     }
 
-    size_t trk_cap = strlen(trackers_csv) * 2 + 1;
-    char *esc_trk = (char *)malloc(trk_cap);
-    if (!esc_trk) return false;
-
-    if (aria2_json_escape(trackers_csv, esc_trk, trk_cap) == (size_t)-1) {
-        free(esc_trk);
-        return false;
-    }
-
-    size_t cap = strlen(esc_trk) + strlen(esc_secret) + 256;
+    size_t cap = trk_len * 2 + esc_secret_len + 256;
     char *body = (char *)malloc(cap);
-    if (!body) {
-        free(esc_trk);
-        return false;
-    }
+    if (!body) return false;
 
-    int body_len;
-    if (esc_secret[0] != '\0') {
-        body_len = _snprintf(
+    int prefix_len;
+    if (esc_secret_len > 0) {
+        prefix_len = _snprintf(
             body, cap,
             "{\"jsonrpc\":\"2.0\",\"id\":\"trk\",\"method\":\"aria2.changeGlobalOption\","
-            "\"params\":[\"token:%s\",{\"bt-tracker\":\"%s\"}]}",
-            esc_secret, esc_trk);
+            "\"params\":[\"token:%s\",{\"bt-tracker\":\"",
+            esc_secret);
     } else {
-        body_len = _snprintf(
+        prefix_len = _snprintf(
             body, cap,
             "{\"jsonrpc\":\"2.0\",\"id\":\"trk\",\"method\":\"aria2.changeGlobalOption\","
-            "\"params\":[{\"bt-tracker\":\"%s\"}]}",
-            esc_trk);
+            "\"params\":[{\"bt-tracker\":\"");
     }
 
-    free(esc_trk);
     bool ok = false;
-    if (body_len > 0 && (size_t)body_len < cap) {
-        ok = send_local_rpc_ex(rpc_port, body, (size_t)body_len, 800);
+    if (prefix_len > 0 && (size_t)prefix_len + 5 < cap) {
+        size_t pos = (size_t)prefix_len;
+        size_t esc_trk_len = aria2_json_escape(trackers_csv, body + pos, cap - pos - 4);
+        if (esc_trk_len != (size_t)-1) {
+            pos += esc_trk_len;
+            memcpy(body + pos, "\"}]}", 5);
+            pos += 4;
+            ok = send_local_rpc_ex(rpc_port, body, pos, 800);
+        }
     }
     free(body);
     return ok;
@@ -728,7 +784,7 @@ void aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
     }
 }
 
-bool aria2_proc_start(Aria2Proc *ctx) {
+static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     if (!ctx || ctx->aria2_exe[0] == L'\0') return false;
     if (aria2_proc_is_running(ctx)) {
         return true;
@@ -740,17 +796,15 @@ bool aria2_proc_start(Aria2Proc *ctx) {
      * The launch mode must follow what is on disk right now, not whatever the
      * cache last saw: a conf written by another tool between two refreshes must
      * be picked up, and a deleted conf must fall back to the no-config launch
-     * instead of making aria2c fail on a missing --conf-path. The refresh does
-     * exactly that (a definitive "gone" clears conf_exists, a new file sets it)
-     * while keeping the cache on a transient stat failure.
-     *
-     * A second, unconditional stat used to follow here. Beyond the duplicate
-     * syscall it defeated that last rule: on a transient failure it reloaded
-     * the cache as "no conf" and launched aria2c without --conf-path, i.e.
-     * with none of the user's settings - the silent downgrade the cache is
-     * built to prevent.
+     * instead of making aria2c fail on a missing --conf-path. Both paths keep
+     * the existing cache on a transient stat failure instead of downgrading to
+     * the no-config launch.
      */
-    aria2_proc_refresh_conf_if_changed(ctx);
+    if (force_reload) {
+        reload_conf_cache(ctx, NULL);
+    } else {
+        aria2_proc_refresh_conf_if_changed(ctx);
+    }
     const bool has_conf = ctx->conf_exists;
 
     if (ctx->log_path[0] != L'\0') {
@@ -827,6 +881,10 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     return true;
 }
 
+bool aria2_proc_start(Aria2Proc *ctx) {
+    return aria2_proc_start_ex(ctx, false);
+}
+
 static void aria2_proc_stop(Aria2Proc *ctx) {
     if (!ctx) return;
 
@@ -873,9 +931,8 @@ void aria2_proc_mark_conf_applied(Aria2Proc *ctx) {
 bool aria2_proc_restart(Aria2Proc *ctx) {
     if (!ctx) return false;
     aria2_proc_stop(ctx);
-    reload_conf_cache(ctx, NULL);
     aria2_retry_reset(&ctx->retry);
-    return aria2_proc_start(ctx);
+    return aria2_proc_start_ex(ctx, true);
 }
 
 /* Retry policy lives in retry.c so it can be tested without Win32. */

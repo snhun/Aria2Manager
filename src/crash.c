@@ -129,35 +129,37 @@ static void prune_dumps(bool *out_have_recent) {
     /*
      * Names sort chronologically because build_dump_path() formats the local
      * timestamp as YYYYMMDD-HHMMSS, so the lexicographically largest names are
-     * the newest dumps. Keep a small sorted "newest first" list of those and
-     * treat everything else as a deletion candidate.
+     * the newest dumps. Every entry accepted by is_own_dump_name() is exactly
+     * CRASH_NAME_CHARS wide, so we store fixed 26-WCHAR slots instead of
+     * MAX_PATH (10x smaller on both stack and heap).
      */
-    WCHAR keep[CRASH_DUMPS_TO_KEEP][MAX_PATH];
+    WCHAR keep[CRASH_DUMPS_TO_KEEP][CRASH_NAME_CHARS + 1];
     int keep_count = 0;
 
     /*
      * Allocated on the first victim, not up front: a healthy install has nothing
-     * to prune, and reserving CRASH_PRUNE_MAX_DELETES * MAX_PATH (130 KB) on
-     * every start just to discover that is pure waste for a program whose whole
-     * point is a small footprint.
+     * to prune, so healthy runs do zero heap allocations here.
      */
-    WCHAR (*victims)[MAX_PATH] = NULL;
+    WCHAR (*victims)[CRASH_NAME_CHARS + 1] = NULL;
     int victim_count = 0;
+    bool victim_oom = false;
 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (!is_own_dump_name(fd.cFileName)) continue;
 
-        if (out_have_recent) {
+        if (out_have_recent && !*out_have_recent) {
             ULARGE_INTEGER written;
             written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
             written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
             /* Only nag about dumps that are still worth investigating. */
-            if (now.QuadPart > written.QuadPart &&
+            if (now.QuadPart >= written.QuadPart &&
                 (now.QuadPart - written.QuadPart) < recent_window) {
                 *out_have_recent = true;
             }
         }
+
+        if (victim_oom) continue;
 
         /*
          * Decide what this file displaces *before* shifting the keeper list:
@@ -167,44 +169,41 @@ static void prune_dumps(bool *out_have_recent) {
          * forever. A file that belongs in the list always evicts the current
          * last entry; a file older than everything kept is itself the victim.
          */
-        WCHAR evicted[MAX_PATH];
+        WCHAR evicted[CRASH_NAME_CHARS + 1];
         evicted[0] = L'\0';
 
         if (keep_count == CRASH_DUMPS_TO_KEEP &&
-            _wcsicmp(fd.cFileName, keep[CRASH_DUMPS_TO_KEEP - 1]) > 0) {
-            wcsncpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1], MAX_PATH - 1);
-            evicted[MAX_PATH - 1] = L'\0';
+            wcscmp(fd.cFileName, keep[CRASH_DUMPS_TO_KEEP - 1]) > 0) {
+            memcpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1], sizeof(evicted));
         }
 
         int slot = keep_count;
-        while (slot > 0 && _wcsicmp(fd.cFileName, keep[slot - 1]) > 0) {
+        while (slot > 0 && wcscmp(fd.cFileName, keep[slot - 1]) > 0) {
             if (slot < CRASH_DUMPS_TO_KEEP) {
-                wcsncpy(keep[slot], keep[slot - 1], MAX_PATH - 1);
-                keep[slot][MAX_PATH - 1] = L'\0';
+                memcpy(keep[slot], keep[slot - 1], sizeof(keep[slot]));
             }
             slot--;
         }
 
         if (slot < CRASH_DUMPS_TO_KEEP) {
-            wcsncpy(keep[slot], fd.cFileName, MAX_PATH - 1);
-            keep[slot][MAX_PATH - 1] = L'\0';
+            memcpy(keep[slot], fd.cFileName, sizeof(keep[slot]));
             if (keep_count < CRASH_DUMPS_TO_KEEP) keep_count++;
         } else {
             /* Older than every keeper: it is the one to delete. */
-            wcsncpy(evicted, fd.cFileName, MAX_PATH - 1);
-            evicted[MAX_PATH - 1] = L'\0';
+            memcpy(evicted, fd.cFileName, sizeof(evicted));
         }
 
         if (evicted[0] != L'\0' && victim_count < CRASH_PRUNE_MAX_DELETES) {
             if (!victims) {
-                victims = (WCHAR (*)[MAX_PATH])malloc(sizeof(WCHAR[MAX_PATH]) * CRASH_PRUNE_MAX_DELETES);
+                victims = (WCHAR (*)[CRASH_NAME_CHARS + 1])malloc(
+                    sizeof(WCHAR[CRASH_NAME_CHARS + 1]) * CRASH_PRUNE_MAX_DELETES);
                 if (!victims) {
-                    /* Cannot queue deletions: leave the folder as it is. */
-                    break;
+                    /* Cannot queue deletions: keep scanning for recent flag only. */
+                    victim_oom = true;
+                    continue;
                 }
             }
-            wcsncpy(victims[victim_count], evicted, MAX_PATH - 1);
-            victims[victim_count][MAX_PATH - 1] = L'\0';
+            memcpy(victims[victim_count], evicted, sizeof(evicted));
             victim_count++;
         }
         /* Beyond the bound the surplus simply stays until the next start. */

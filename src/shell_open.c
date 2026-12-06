@@ -15,20 +15,25 @@ void shell_open_path(const WCHAR *path) {
     if (n1 < 0 || (size_t)n1 >= sizeof(explorer_exe) / sizeof(WCHAR)) return;
 
     WCHAR clean_path[1024];
-    wcsncpy(clean_path, path, (sizeof(clean_path) / sizeof(WCHAR)) - 1);
-    clean_path[(sizeof(clean_path) / sizeof(WCHAR)) - 1] = L'\0';
+    size_t plen = wcslen(path);
+    if (plen >= sizeof(clean_path) / sizeof(WCHAR)) return;
+    if (wcschr(path, L'"') != NULL) return; /* disallow quote injection into explorer.exe */
+    memcpy(clean_path, path, (plen + 1) * sizeof(WCHAR));
 
-    size_t plen = wcslen(clean_path);
-    while (plen > 3 && clean_path[plen - 1] == L'\\') {
+    while (plen > 1 && clean_path[plen - 1] == L'\\') {
+        if (plen == 3 && clean_path[1] == L':') {
+            break;
+        }
         clean_path[--plen] = L'\0';
     }
 
-    /* Drive roots like "D:\" must not be quoted as "\"D:\"" because \" escapes the closing quote */
-    bool is_drive_root = (plen == 3 && clean_path[1] == L':' && clean_path[2] == L'\\');
+    /* Paths ending in '\' (e.g. drive roots like "D:\") must not be wrapped in
+       quotes because \" escapes the closing quote in Windows argument parsing. */
+    bool ends_with_slash = (clean_path[plen - 1] == L'\\');
 
     WCHAR cmdline[MAX_PATH + 1024 + 32];
     int n2;
-    if (is_drive_root) {
+    if (ends_with_slash) {
         n2 = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" %ls", explorer_exe, clean_path);
     } else {
         n2 = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" \"%ls\"", explorer_exe, clean_path);

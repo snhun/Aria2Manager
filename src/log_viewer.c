@@ -210,10 +210,26 @@ static void reset_read_cache(LogViewer *lv) {
     lv->last_mtime.dwHighDateTime = 0;
     lv->last_creation.dwLowDateTime = 0;
     lv->last_creation.dwHighDateTime = 0;
-    lv->have_creation = false;
+    lv->last_vol_serial = 0;
+    lv->last_file_idx_hi = 0;
+    lv->last_file_idx_lo = 0;
+    lv->have_file_id = false;
     lv->tail_hash = 0;
     lv->tail_hash_len = 0;
     lv->file_bytes = 0;
+}
+
+static void sync_menu_state(LogViewer *lv, bool file_exists) {
+    if (!lv || !lv->hwnd) return;
+    int want = file_exists ? 1 : 0;
+    if (lv->menu_file_state == want) return;
+    HMENU menubar = GetMenu(lv->hwnd);
+    if (!menubar) return;
+    UINT state = MF_BYCOMMAND | (file_exists ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(menubar, LOG_BTN_CLEAR_ID, state);
+    EnableMenuItem(menubar, LOG_BTN_OPEN_ID, state);
+    DrawMenuBar(lv->hwnd);
+    lv->menu_file_state = want;
 }
 
 static bool edit_is_at_bottom(HWND edit_hwnd) {
@@ -228,6 +244,13 @@ static bool edit_is_at_bottom(HWND edit_hwnd) {
         return true;
     }
     return (si.nPos + (int)si.nPage >= si.nMax - 1);
+}
+
+static bool edit_is_following(HWND edit_hwnd) {
+    DWORD sel_start = 0;
+    DWORD sel_end = 0;
+    SendMessageW(edit_hwnd, EM_GETSEL, (WPARAM)&sel_start, (LPARAM)&sel_end);
+    return (sel_start == sel_end) && edit_is_at_bottom(edit_hwnd);
 }
 
 static void invalidate_status(LogViewer *lv) {
@@ -328,6 +351,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     DWORD sel_end = 0;
     int first_vis = 0;
     bool auto_follow = false;
+    int cur_len = 0;
     int trimmed_chars = 0;
     int trimmed_lines = 0;
     bool frozen = false;
@@ -341,7 +365,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
         auto_follow = (sel_start == sel_end) && edit_is_at_bottom(lv->edit_hwnd);
 
-        int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
+        cur_len = GetWindowTextLengthW(lv->edit_hwnd);
         if ((long long)cur_len + (long long)wlen > LOG_TRIM_THRESHOLD) {
             /* Redraw stays off until the append below finishes: re-enabling it
                here would repaint the half-updated control and then repaint again
@@ -349,13 +373,13 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             frozen = true;
             trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, wlen, &trimmed_lines);
+            cur_len -= trimmed_chars;
         }
     }
 
     /* Never hand the control more than it will keep: it drops the overflow. */
     size_t budget = LOG_EDIT_LIMIT_CHARS - 1;
     if (do_append) {
-        int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
         budget = ((size_t)cur_len < budget) ? (budget - (size_t)cur_len) : 0;
     }
 
@@ -381,6 +405,13 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
          * not be able to turn this into a heap overflow.
          */
         size_t o = 0;
+        /* If leading lines were trimmed off an appended chunk while the previous
+           chunk ended mid-line, close that line before starting the kept line. */
+        if (do_append && head != wbuf && !lv->at_line_start) {
+            norm[o++] = L'\r';
+            norm[o++] = L'\n';
+            lv->at_line_start = true;
+        }
         for (size_t i = 0; i < head_len; ++i) {
             WCHAR ch = head[i];
             if (ch == L'\r') {
@@ -404,17 +435,16 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         norm[o] = L'\0';
 
         if (!do_append) {
-            /* Full replacement: freeze, then let the control invalidate itself. */
+            /* Full replacement: freeze, then invalidate client + scrollbar together. */
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             SetWindowTextW(lv->edit_hwnd, norm);
             int end_len = GetWindowTextLengthW(lv->edit_hwnd);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
             SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
             lv->follow = true;
         } else {
-            int cur_len = GetWindowTextLengthW(lv->edit_hwnd);
-
             /* Only freeze (and repaint in one go) when the view actually shifts. */
             if (!auto_follow && !frozen) {
                 SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
@@ -440,6 +470,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             }
             if (frozen) {
                 SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
             }
             lv->follow = auto_follow;
         }
@@ -482,14 +513,22 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         WIN32_FILE_ATTRIBUTE_DATA fad;
         if (!GetFileAttributesExW(lv->log_path, GetFileExInfoStandard, &fad)) {
             DWORD err = GetLastError();
-            if (lv->has_real_content && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
-                reset_read_cache(lv);
-                reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
-                                              L"(aria2.log not found yet; make sure aria2c is running)"));
-                invalidate_status(lv);
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                sync_menu_state(lv, false);
+                if (lv->has_real_content) {
+                    reset_read_cache(lv);
+                    reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
+                                                  L"(aria2.log not found yet; make sure aria2c is running)"));
+                    invalidate_status(lv);
+                }
             }
             return;
         }
+        if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            sync_menu_state(lv, false);
+            return;
+        }
+        sync_menu_state(lv, true);
         LARGE_INTEGER meta_size;
         meta_size.u.HighPart = (LONG)fad.nFileSizeHigh;
         meta_size.u.LowPart = fad.nFileSizeLow;
@@ -509,6 +548,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile == INVALID_HANDLE_VALUE) {
         if (initial_load) {
+            sync_menu_state(lv, false);
             reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                           L"(aria2.log not found yet; make sure aria2c is running)"));
             reset_read_cache(lv);
@@ -521,6 +561,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         CloseHandle(hfile);
         return;
     }
+    sync_menu_state(lv, true);
 
     FILETIME cur_mtime = finfo.ftLastWriteTime;
     LARGE_INTEGER fsize;
@@ -528,17 +569,23 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     fsize.u.LowPart = finfo.nFileSizeLow;
     lv->file_bytes = (uint64_t)fsize.QuadPart;
 
-    /* A rotated log is a different file with the same name: without this check a
-       replacement that is already larger than the old offset would be appended
-       mid-line and render a garbage fragment. */
-    bool recreated = lv->have_creation &&
+    /* A rotated log is a different file with the same name: compare volume +
+       file index in addition to creation time because NTFS tunneling preserves
+       ftCreationTime when a file is replaced within 15 seconds. */
+    bool recreated = lv->have_file_id &&
                      (finfo.ftCreationTime.dwLowDateTime != lv->last_creation.dwLowDateTime ||
-                      finfo.ftCreationTime.dwHighDateTime != lv->last_creation.dwHighDateTime);
+                      finfo.ftCreationTime.dwHighDateTime != lv->last_creation.dwHighDateTime ||
+                      finfo.dwVolumeSerialNumber != lv->last_vol_serial ||
+                      finfo.nFileIndexHigh != lv->last_file_idx_hi ||
+                      finfo.nFileIndexLow != lv->last_file_idx_lo);
     lv->last_creation = finfo.ftCreationTime;
-    lv->have_creation = true;
+    lv->last_vol_serial = finfo.dwVolumeSerialNumber;
+    lv->last_file_idx_hi = finfo.nFileIndexHigh;
+    lv->last_file_idx_lo = finfo.nFileIndexLow;
+    lv->have_file_id = true;
 
     /* Guard against NTFS delayed mtime flush when file size & tail bytes did not change */
-    if (!initial_load && mtime_changed_same_size && fsize.QuadPart == lv->last_offset.QuadPart) {
+    if (!initial_load && !recreated && mtime_changed_same_size && fsize.QuadPart == lv->last_offset.QuadPart) {
         if (fsize.QuadPart == 0 || verify_tail_unchanged(hfile, fsize.QuadPart, lv)) {
             lv->last_mtime = cur_mtime;
             CloseHandle(hfile);
@@ -827,6 +874,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                 SetMenu(hwnd, NULL);
                 DestroyMenu(menubar);
             }
+            lv->hwnd = NULL;
             return -1;
         }
 
@@ -842,6 +890,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         lv->was_minimized = false;
         lv->file_bytes = 0;
         lv->follow = true;
+        lv->menu_file_state = -1;
         refresh_log_content(lv, true);
         SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
         return 0;
@@ -911,6 +960,13 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
     case WM_TIMER:
         if (wparam == LOG_REFRESH_TIMER_ID && lv && !IsIconic(hwnd) && IsWindowVisible(hwnd)) {
             refresh_log_content(lv, false);
+            if (lv->has_real_content && lv->edit_hwnd) {
+                bool following = edit_is_following(lv->edit_hwnd);
+                if (following != lv->follow) {
+                    lv->follow = following;
+                    invalidate_status(lv);
+                }
+            }
         }
         return 0;
 
@@ -928,15 +984,16 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         }
         return 0;
 
-    case WM_INITMENUPOPUP: {
-        /* Grey out the actions that cannot work instead of failing silently. */
+    case WM_INITMENU: {
+        /* Top-level menu bar items (Clear Log, Open in External Editor) live
+           directly on the bar, not inside a submenu, so WM_INITMENU is what
+           runs before they are activated. */
         if (!lv) return 0;
-        HMENU menu = (HMENU)wparam;
-        bool have_file = (lv->log_path[0] != L'\0' &&
-                          GetFileAttributesW(lv->log_path) != INVALID_FILE_ATTRIBUTES);
-        UINT state = MF_BYCOMMAND | (have_file ? MF_ENABLED : MF_GRAYED);
-        EnableMenuItem(menu, LOG_BTN_CLEAR_ID, state);
-        EnableMenuItem(menu, LOG_BTN_OPEN_ID, state);
+        DWORD attr = (lv->log_path[0] != L'\0')
+                         ? GetFileAttributesW(lv->log_path)
+                         : INVALID_FILE_ATTRIBUTES;
+        bool have_file = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+        sync_menu_state(lv, have_file);
         return 0;
     }
 
@@ -944,9 +1001,9 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         if (!lv) return 0;
         if (HIWORD(wparam) == EN_VSCROLL) {
             /* Keep the "following / paused" indicator in sync with the scrollbar. */
-            bool at_bottom = edit_is_at_bottom(lv->edit_hwnd);
-            if (at_bottom != lv->follow) {
-                lv->follow = at_bottom;
+            bool following = edit_is_following(lv->edit_hwnd);
+            if (following != lv->follow) {
+                lv->follow = following;
                 invalidate_status(lv);
             }
             return 0;
@@ -955,11 +1012,13 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         case LOG_BTN_CLEAR_ID:
             log_viewer_clear_file(lv, lv->log_path);
             break;
-        case LOG_BTN_OPEN_ID:
-            if (GetFileAttributesW(lv->log_path) != INVALID_FILE_ATTRIBUTES) {
+        case LOG_BTN_OPEN_ID: {
+            DWORD attr = GetFileAttributesW(lv->log_path);
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
                 shell_open_path(lv->log_path);
             }
             break;
+        }
         case LOG_BTN_END_ID: {
             int end_len = GetWindowTextLengthW(lv->edit_hwnd);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
@@ -969,13 +1028,22 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             invalidate_status(lv);
             break;
         }
-        case LOG_BTN_COPY_ID:
+        case LOG_BTN_COPY_ID: {
+            DWORD sel_s = 0, sel_e = 0;
+            SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_s, (LPARAM)&sel_e);
+            int first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
             SendMessageW(lv->edit_hwnd, WM_COPY, 0, 0);
-            SendMessageW(lv->edit_hwnd, EM_SETSEL, -1, 0);
+            SendMessageW(lv->edit_hwnd, EM_SETSEL, sel_s, sel_e);
+            int cur_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+            if (cur_vis != first_vis) {
+                SendMessageW(lv->edit_hwnd, EM_LINESCROLL, 0, (LPARAM)(first_vis - cur_vis));
+            }
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
             break;
+        }
         }
         return 0;
 
@@ -991,16 +1059,19 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         KillTimer(hwnd, LOG_REFRESH_TIMER_ID);
         if (lv) {
             HWND owner = lv->owner_hwnd;
-            WINDOWPLACEMENT wp;
-            wp.length = sizeof(wp);
-            if (GetWindowPlacement(hwnd, &wp)) {
-                /* Kept in memory only: the program stays portable, nothing is written. */
-                lv->last_rect = wp.rcNormalPosition;
-                lv->has_rect = true;
+            if (lv->edit_hwnd) {
+                WINDOWPLACEMENT wp;
+                wp.length = sizeof(wp);
+                if (GetWindowPlacement(hwnd, &wp)) {
+                    /* Kept in memory only: the program stays portable, nothing is written. */
+                    lv->last_rect = wp.rcNormalPosition;
+                    lv->has_rect = true;
+                }
             }
             theme_release(lv);
             lv->edit_hwnd = NULL;
             lv->hwnd = NULL;
+            lv->menu_file_state = -1;
             reset_read_cache(lv);
             lv->line_num = 1;
             lv->at_line_start = true;
@@ -1111,22 +1182,26 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
     if (hfile == INVALID_HANDLE_VALUE) return false;
 
     bool ok = (SetEndOfFile(hfile) != 0);
-    FILETIME cleared_mtime = {0, 0};
-    if (ok) {
-        BY_HANDLE_FILE_INFORMATION finfo;
-        if (GetFileInformationByHandle(hfile, &finfo)) {
-            cleared_mtime = finfo.ftLastWriteTime;
-        }
+    BY_HANDLE_FILE_INFORMATION cleared_finfo;
+    memset(&cleared_finfo, 0, sizeof(cleared_finfo));
+    bool have_finfo = false;
+    if (ok && GetFileInformationByHandle(hfile, &cleared_finfo)) {
+        have_finfo = true;
     }
     CloseHandle(hfile);
 
-    if (ok) {
-        if (lv && lv->edit_hwnd) {
-            reset_read_cache(lv);
-            lv->last_mtime = cleared_mtime;   /* keep: the file still exists */
-            reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
+    if (ok && lv && lv->edit_hwnd && _wcsicmp(lv->log_path, log_path) == 0) {
+        reset_read_cache(lv);
+        if (have_finfo) {
+            lv->last_mtime = cleared_finfo.ftLastWriteTime;
+            lv->last_creation = cleared_finfo.ftCreationTime;
+            lv->last_vol_serial = cleared_finfo.dwVolumeSerialNumber;
+            lv->last_file_idx_hi = cleared_finfo.nFileIndexHigh;
+            lv->last_file_idx_lo = cleared_finfo.nFileIndexLow;
+            lv->have_file_id = true;
         }
-        if (lv) invalidate_status(lv);
+        reset_placeholder(lv, i18n_tr(L"（日志已清空）", L"(Log cleared)"));
+        invalidate_status(lv);
     }
     return ok;
 }

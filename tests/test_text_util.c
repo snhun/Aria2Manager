@@ -41,6 +41,16 @@ static void test_trim_head_to_budget(void) {
     assert(len == wcslen(L"aaa\nbbb\nccc\n"));
     assert(wcscmp(t, L"aaa\nbbb\nccc\n") == 0);
 
+    /* Empty and NULL inputs must not trigger pointer arithmetic on NULL. */
+    t = NULL;
+    len = 0;
+    assert(log_trim_head_to_budget(&t, &len, 100) == 1);
+    assert(t == NULL && len == 0);
+    t = NULL;
+    len = 5;
+    assert(log_trim_head_to_budget(&t, &len, 100) == 0);
+    assert(len == 0);
+
     /*
      * Budget of 0 with several lines: every whole line is dropped, because a
      * partial line must never be kept.
@@ -221,8 +231,10 @@ static void test_trim_utf8_tail(void) {
     buf[3] = (char)0xAC;   /* euro sign */
     assert(log_trim_incomplete_utf8_tail(buf, 4) == 4);
 
-    /* An empty buffer has nothing to inspect. */
+    /* An empty or NULL buffer has nothing to inspect. */
     assert(log_trim_incomplete_utf8_tail("", 0) == 0);
+    assert(log_trim_incomplete_utf8_tail(NULL, 0) == 0);
+    assert(log_trim_incomplete_utf8_tail(NULL, 5) == 0);
 
     /* A buffer that is nothing but an incomplete lead byte is trimmed to zero,
        which is the honest answer: there is no complete character to show. */

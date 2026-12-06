@@ -26,6 +26,11 @@ size_t log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget)
 
     const wchar_t *base = *text;
     const size_t total = *len;
+    if (total == 0) return 1;
+    if (!base) {
+        *len = 0;
+        return 0;
+    }
     size_t lines = 1;
 
     for (size_t i = 0; i < total; ++i) {
@@ -80,7 +85,7 @@ size_t log_trim_incomplete_utf8_tail(const char *buf, size_t len) {
      * middle of a sequence ("a" + a lead byte), and the old `len <= 3` guard
      * let exactly that through. Only an empty buffer has nothing to inspect.
      */
-    if (!buf || len == 0) return len;
+    if (!buf || len == 0) return 0;
 
     size_t back = 0;
     while (back < 3 && back < len) {
