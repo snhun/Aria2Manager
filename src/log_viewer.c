@@ -154,37 +154,50 @@ static void theme_release(LogViewer *lv) {
 static void theme_apply(LogViewer *lv, bool force) {
     LogTheme fresh;
     theme_resolve(&fresh);
-    if (!force && lv->theme_ready && fresh.dark == lv->theme.dark && lv->theme_dpi == lv->dpi) {
+    bool need_colors = force || !lv->theme_ready || (fresh.dark != lv->theme.dark);
+    bool need_fonts  = force || !lv->theme_ready || (lv->theme_dpi != lv->dpi);
+    if (!need_colors && !need_fonts) {
         return;
     }
-    lv->theme = fresh;
 
-    HBRUSH new_edit  = CreateSolidBrush(lv->theme.edit_bg);
-    HBRUSH new_win   = CreateSolidBrush(lv->theme.win_bg);
-    HBRUSH new_bar   = CreateSolidBrush(lv->theme.bar_bg);
-    HBRUSH new_frame = CreateSolidBrush(lv->theme.frame);
-    HFONT  new_font  = create_font(L"Consolas", 10, FW_NORMAL, lv->dpi, true);
-    HFONT  new_ui    = create_font(L"Segoe UI", 9, FW_NORMAL, lv->dpi, false);
-
-    if (lv->edit_hwnd && new_font) {
-        SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)new_font, TRUE);
+    if (need_colors) {
+        lv->theme = fresh;
+        HBRUSH new_edit  = CreateSolidBrush(lv->theme.edit_bg);
+        HBRUSH new_win   = CreateSolidBrush(lv->theme.win_bg);
+        HBRUSH new_bar   = CreateSolidBrush(lv->theme.bar_bg);
+        HBRUSH new_frame = CreateSolidBrush(lv->theme.frame);
+        if (lv->edit_hwnd) {
+            apply_edit_theme(lv->edit_hwnd, lv->theme.dark);
+        }
+        iswap_brush(&lv->brush_edit, new_edit);
+        iswap_brush(&lv->brush_win, new_win);
+        iswap_brush(&lv->brush_bar, new_bar);
+        iswap_brush(&lv->brush_frame, new_frame);
+        if (lv->hwnd) {
+            apply_title_theme(lv->hwnd, lv->theme.dark);
+        }
     }
-    if (lv->edit_hwnd) {
-        apply_edit_theme(lv->edit_hwnd, lv->theme.dark);
+
+    if (need_fonts) {
+        HFONT new_font = create_font(L"Consolas", 10, FW_NORMAL, lv->dpi, true);
+        HFONT new_ui   = create_font(L"Segoe UI", 9, FW_NORMAL, lv->dpi, false);
+        if (lv->edit_hwnd && new_font) {
+            SendMessageW(lv->edit_hwnd, WM_SETFONT, (WPARAM)new_font, TRUE);
+        }
+        iswap_font(&lv->font, new_font);
+        iswap_font(&lv->font_ui, new_ui);
+        lv->theme_dpi = lv->dpi;
     }
 
-    iswap_brush(&lv->brush_edit, new_edit);
-    iswap_brush(&lv->brush_win, new_win);
-    iswap_brush(&lv->brush_bar, new_bar);
-    iswap_brush(&lv->brush_frame, new_frame);
-    iswap_font(&lv->font, new_font);
-    iswap_font(&lv->font_ui, new_ui);
     lv->theme_ready = true;
-    lv->theme_dpi = lv->dpi;
 
     if (lv->hwnd) {
-        apply_title_theme(lv->hwnd, lv->theme.dark);
         InvalidateRect(lv->hwnd, NULL, FALSE);
+    }
+    if (need_colors && !need_fonts && lv->edit_hwnd) {
+        /* Parent uses WS_CLIPCHILDREN, so a color-only theme change must
+           explicitly repaint the edit control and its themed scrollbar. */
+        RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
     }
 }
 
@@ -558,6 +571,16 @@ static bool verify_tail_unchanged(HANDLE hfile, LONGLONG fsize, const LogViewer 
     return fnv1a_64(sample, rb) == lv->tail_hash;
 }
 
+static void clear_missing_log_view(LogViewer *lv) {
+    sync_menu_state(lv, false);
+    if (lv->has_real_content || lv->have_file_id) {
+        reset_read_cache(lv);
+        reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
+                                      L"(aria2.log not found yet; make sure aria2c is running)"));
+        invalidate_status(lv);
+    }
+}
+
 static void refresh_log_content(LogViewer *lv, bool initial_load) {
     if (!lv || !lv->edit_hwnd) return;
 
@@ -567,25 +590,18 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (!GetFileAttributesExW(lv->log_path, GetFileExInfoStandard, &fad)) {
             DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-                sync_menu_state(lv, false);
-                if (lv->has_real_content || lv->have_file_id) {
-                    reset_read_cache(lv);
-                    reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
-                                                  L"(aria2.log not found yet; make sure aria2c is running)"));
-                    invalidate_status(lv);
-                }
+                clear_missing_log_view(lv);
             }
             return;
         }
         if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            sync_menu_state(lv, false);
+            clear_missing_log_view(lv);
             return;
         }
         sync_menu_state(lv, true);
         LARGE_INTEGER meta_size;
         meta_size.u.HighPart = (LONG)fad.nFileSizeHigh;
         meta_size.u.LowPart = fad.nFileSizeLow;
-        lv->file_bytes = (uint64_t)meta_size.QuadPart;
         bool same_mtime = (fad.ftLastWriteTime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                            fad.ftLastWriteTime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
         if (meta_size.QuadPart == lv->last_offset.QuadPart) {
@@ -727,16 +743,14 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 }
                 /*
                  * Only render when there is something to render. An empty
-                 * result here cannot mean "the file is empty": that case
-                 * returns early at the `to_read == 0` branch above (an empty
-                 * file always leaves to_read at 0), so reaching this point with
-                 * nothing left means the tail window held no complete line.
-                 * Replacing the view with "(empty)" there would be wrong.
+                 * full_reload result (BOM-only, incomplete leading UTF-8 bytes
+                 * after truncation, or lone continuation bytes) must still
+                 * clear stale lines so later appends never concatenate onto an
+                 * older file's view.
                  */
                 if (text_len > 0) {
                     convert_and_render_log(lv, text, text_len, !full_reload);
-                } else if (full_reload && start_pos.QuadPart == 0 && valid_bytes > 0) {
-                    /* BOM-only file: show the empty placeholder instead of stale lines. */
+                } else if (full_reload) {
                     convert_and_render_log(lv, "", 0, false);
                 }
 
@@ -1088,10 +1102,12 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         if (!lv) return 0;
         if ((HWND)lparam == lv->edit_hwnd && HIWORD(wparam) == EN_VSCROLL) {
             /* Keep the "following / paused" indicator in sync with the scrollbar. */
-            bool following = edit_is_following(lv->edit_hwnd);
-            if (following != lv->follow) {
-                lv->follow = following;
-                invalidate_status(lv);
+            if (lv->has_real_content) {
+                bool following = edit_is_following(lv->edit_hwnd);
+                if (following != lv->follow) {
+                    lv->follow = following;
+                    invalidate_status(lv);
+                }
             }
             return 0;
         }
@@ -1212,9 +1228,10 @@ static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, con
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
         wc.hbrBackground = NULL; /* painted in WM_PAINT */
         wc.lpszClassName = LOG_VIEWER_CLASS;
-        if (RegisterClassExW(&wc)) {
-            g_class_registered = true;
+        if (!RegisterClassExW(&wc)) {
+            return;
         }
+        g_class_registered = true;
     }
 
     reset_viewer_state(lv);
@@ -1302,6 +1319,7 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
 
     if (ok && lv && lv->edit_hwnd && _wcsicmp(lv->log_path, log_path) == 0) {
         reset_read_cache(lv);
+        lv->needs_full_reload = false;
         if (have_finfo) {
             lv->last_mtime = cleared_finfo.ftLastWriteTime;
             store_file_id(lv, &cleared_finfo);

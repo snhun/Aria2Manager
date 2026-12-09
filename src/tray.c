@@ -123,14 +123,14 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     bool running = aria2_proc_is_running(proc);
     tray_update_status(tray, running);
     bool autostart = autostart_is_enabled();
-    DWORD exe_attr = (proc->aria2_exe[0] != L'\0')
-                         ? GetFileAttributesW(proc->aria2_exe)
-                         : INVALID_FILE_ATTRIBUTES;
-    bool exe_exists = (exe_attr != INVALID_FILE_ATTRIBUTES &&
-                       !(exe_attr & FILE_ATTRIBUTE_DIRECTORY));
 
     const WCHAR *status_text;
     if (!running) {
+        DWORD exe_attr = (proc->aria2_exe[0] != L'\0')
+                             ? GetFileAttributesW(proc->aria2_exe)
+                             : INVALID_FILE_ATTRIBUTES;
+        bool exe_exists = (exe_attr != INVALID_FILE_ATTRIBUTES &&
+                           !(exe_attr & FILE_ATTRIBUTE_DIRECTORY));
         status_text = exe_exists
             ? i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped")
             : i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");

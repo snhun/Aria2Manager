@@ -103,7 +103,7 @@ static void after_start_attempt(HWND hwnd, bool started) {
     }
     ensure_child_supervision(hwnd);
     tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
-    log_viewer_set_path(&g_app.log_viewer, g_app.proc.log_path);
+    log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
 }
 
 /*
@@ -228,7 +228,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             schedule_idle_mem_trim(hwnd);
         } else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) {
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
-            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, g_app.proc.log_path);
+            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, aria2_proc_active_log_path(&g_app.proc));
         }
         return 0;
 
@@ -252,6 +252,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
+        } else {
+            log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
         }
         schedule_idle_mem_trim(hwnd);
         return 0;
@@ -435,12 +437,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_TOGGLE_LOG_VIEWER:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
-            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, g_app.proc.log_path);
+            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, aria2_proc_active_log_path(&g_app.proc));
             break;
 
         case IDM_CLEAR_LOG:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
-            if (log_viewer_clear_file(&g_app.log_viewer, g_app.proc.log_path)) {
+            if (log_viewer_clear_file(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc))) {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"日志已清空", L"Log Cleared"),
                                   i18n_tr(L"aria2.log 已成功清空。", L"aria2.log has been cleared."),

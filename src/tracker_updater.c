@@ -408,6 +408,13 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
         return false;
     }
 
+    /* Sample the written metadata from the private temp file after closing it
+       and before renaming, so an external edit right after MoveFileExW cannot
+       masquerade as our own write and clear the stale-config marker. */
+    WIN32_FILE_ATTRIBUTE_DATA written_fad;
+    bool have_written_meta =
+        (GetFileAttributesExW(tmp_path, GetFileExInfoStandard, &written_fad) != FALSE);
+
     bool moved = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (MoveFileExW(tmp_path, conf_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -425,8 +432,7 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
         DeleteFileW(tmp_path);
         return false;
     }
-    WIN32_FILE_ATTRIBUTE_DATA written_fad;
-    if (GetFileAttributesExW(conf_path, GetFileExInfoStandard, &written_fad)) {
+    if (have_written_meta) {
         g_written_mtime = written_fad.ftLastWriteTime;
         g_written_size_low = written_fad.nFileSizeLow;
         g_written_size_high = written_fad.nFileSizeHigh;
@@ -493,6 +499,16 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     if (InterlockedCompareExchange(&g_updating, 1, 0) != 0) {
         return false;
     }
+    /* Reap any previous worker before starting a new one so we never abandon
+       or close the handle of a thread that is still winding down. */
+    if (g_worker_thread) {
+        if (WaitForSingleObject(g_worker_thread, TRACKER_REAP_WAIT_MS) != WAIT_OBJECT_0) {
+            InterlockedExchange(&g_updating, 0);
+            return false;
+        }
+        CloseHandle(g_worker_thread);
+        g_worker_thread = NULL;
+    }
     g_written_valid = false;
 
     TrackerJob *job = (TrackerJob *)calloc(1, sizeof(TrackerJob));
@@ -539,9 +555,6 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
         return false;
     }
 
-    if (g_worker_thread) {
-        CloseHandle(g_worker_thread);
-    }
     g_worker_thread = hthread;
     return true;
 }

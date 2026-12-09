@@ -175,6 +175,7 @@ static void resolve_base_paths(Aria2Proc *ctx) {
 }
 
 static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, WCHAR *out_w, size_t out_cap) {
+    if (out_cap == 0) return;
     char norm[ARIA2_CONF_PATH_MAX];
     size_t raw_len = strlen(utf8_path);
     if (raw_len >= sizeof(norm)) {
@@ -203,14 +204,14 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
         return;
     }
 
-    bool is_abs = (tmp[0] == L'\\' || (tmp[0] != L'\0' && tmp[1] == L':'));
+    bool has_drive = (((tmp[0] >= L'A' && tmp[0] <= L'Z') ||
+                       (tmp[0] >= L'a' && tmp[0] <= L'z')) &&
+                      tmp[1] == L':');
+    bool is_abs = (tmp[0] == L'\\' || has_drive);
     if (is_abs) {
         /* Bare drive specifier ("D:") means drive-current-dir in Win32, not root;
            canonicalize to "D:\" so directory checks and explorer open the root. */
-        bool bare_drive = (((tmp[0] >= L'A' && tmp[0] <= L'Z') ||
-                            (tmp[0] >= L'a' && tmp[0] <= L'z')) &&
-                           tmp[1] == L':' && tmp[2] == L'\0');
-        if (bare_drive) {
+        if (has_drive && tmp[2] == L'\0') {
             if (out_cap < 4) {
                 out_w[0] = L'\0';
                 return;
@@ -231,6 +232,14 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
             return;
         }
         memcpy(out_w, tmp, (size_t)need * sizeof(WCHAR));
+    } else if (tmp[0] == L'.' && tmp[1] == L'\0') {
+        /* "." or "./" resolves directly to base_dir instead of "base_dir\.". */
+        size_t blen = wcslen(base_dir);
+        if (blen + 1 > out_cap) {
+            out_w[0] = L'\0';
+            return;
+        }
+        memcpy(out_w, base_dir, (blen + 1) * sizeof(WCHAR));
     } else {
         int n = _snwprintf(out_w, out_cap, L"%ls%ls%ls", base_dir, base_dir_sep(base_dir), tmp);
         if (n < 0 || (size_t)n >= out_cap) {
@@ -942,6 +951,8 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     ctx->running_rpc_port = ctx->rpc_port;
     memcpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret));
     ctx->running_rpc_secret[sizeof(ctx->running_rpc_secret) - 1] = '\0';
+    wcsncpy(ctx->running_log_path, ctx->log_path, MAX_PATH - 1);
+    ctx->running_log_path[MAX_PATH - 1] = L'\0';
 
     InterlockedIncrement(&ctx->run_gen);
     InterlockedExchange(&ctx->shutting_down, 0);
@@ -1070,6 +1081,14 @@ void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap)
         wcsncpy(out_dir, ctx->base_dir, out_cap - 1);
     }
     out_dir[out_cap - 1] = L'\0';
+}
+
+const WCHAR *aria2_proc_active_log_path(const Aria2Proc *ctx) {
+    if (!ctx) return L"";
+    if (aria2_proc_is_running(ctx) && ctx->running_log_path[0] != L'\0') {
+        return ctx->running_log_path;
+    }
+    return ctx->log_path;
 }
 
 void aria2_proc_cleanup(Aria2Proc *ctx) {

@@ -29,6 +29,7 @@ typedef struct Aria2Proc {
     bool            running_rpc_secure;
     int             running_rpc_port;
     char            running_rpc_secret[ARIA2_CONF_SECRET_MAX];
+    WCHAR           running_log_path[MAX_PATH];
 
     /* Bumped on every aria2.conf reload; compared with the value captured at
        launch to tell whether the running process predates the current config. */
@@ -68,6 +69,7 @@ DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up);
 DWORD aria2_proc_on_start_failed(Aria2Proc *ctx, bool *out_gave_up);
 bool  aria2_proc_is_running(const Aria2Proc *ctx);
 void  aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap);
+const WCHAR *aria2_proc_active_log_path(const Aria2Proc *ctx);
 bool  aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv);
 void  aria2_proc_cleanup(Aria2Proc *ctx);
 
