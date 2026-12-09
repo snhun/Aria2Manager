@@ -433,6 +433,22 @@ static void test_parse_settings(void) {
     aria2_conf_parse_settings(huge, hp - 1, true, &st);
     assert(strlen(st.rpc_secret) == ARIA2_CONF_SECRET_MAX - 1);
 
+    /* An oversized value past ARIA2_CONF_PATH_MAX must still override and drop
+       an earlier value for the same key (not leave the stale earlier value). */
+    static char huge_override[ARIA2_CONF_PATH_MAX * 2 + 256];
+    size_t ho = (size_t)snprintf(huge_override, sizeof(huge_override),
+                                 "rpc-secret=keep_me_not\nlog=old.log\ndir=D:/dl\nrpc-secret=");
+    for (size_t i = 0; i < ARIA2_CONF_PATH_MAX + 32; ++i) huge_override[ho++] = 's';
+    ho += (size_t)snprintf(huge_override + ho, sizeof(huge_override) - ho, "\nlog=");
+    for (size_t i = 0; i < ARIA2_CONF_PATH_MAX + 32; ++i) huge_override[ho++] = 'l';
+    huge_override[ho++] = '\n';
+    huge_override[ho] = '\0';
+    aria2_conf_parse_settings(huge_override, ho, true, &st);
+    assert(st.rpc_secret[0] == '\0');
+    assert(!st.has_log);
+    assert(st.log_path[0] == '\0');
+    assert(strcmp(st.download_dir, "D:/dl") == 0);
+
     /*
      * A NUL byte inside the buffer ends the scan: the caller's read length may
      * exceed the text when the file contains embedded NULs, and everything past

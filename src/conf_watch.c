@@ -16,6 +16,9 @@
  * event, so shutdown stays immediate.
  */
 #define CONF_WATCH_DEBOUNCE_MS  250UL
+/* Bounded retries after a transient stat failure (e.g. AV/editor lock); zero
+   polling during normal idle waits. */
+#define CONF_WATCH_STAT_RETRIES 4U
 /* The watcher only stats one file and posts a message: a small stack
    reservation is plenty and keeps the address-space footprint minimal. */
 #define CONF_WATCH_STACK_BYTES  (64U * 1024U)
@@ -39,21 +42,22 @@ static DWORD    s_conf_size_hi = 0;
  * unrelated messages too), so a wake-up is only forwarded when aria2.conf itself
  * actually changed.
  */
-static bool conf_metadata_changed(void) {
+/* Returns 1 if aria2.conf changed, 0 if unchanged, -1 on transient stat error. */
+static int conf_metadata_changed(void) {
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(s_conf_path, GetFileExInfoStandard, &fad)) {
         DWORD err = GetLastError();
         if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
-            return false; /* transient stat error: do not report disappearance */
+            return -1; /* transient stat error: do not report disappearance */
         }
         bool was_present = s_conf_existed;
         s_conf_existed = false;
-        return was_present; /* report the disappearance exactly once */
+        return was_present ? 1 : 0; /* report the disappearance exactly once */
     }
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         bool was_present = s_conf_existed;
         s_conf_existed = false;
-        return was_present;
+        return was_present ? 1 : 0;
     }
 
     bool changed = !s_conf_existed ||
@@ -66,7 +70,7 @@ static bool conf_metadata_changed(void) {
     s_conf_write = fad.ftLastWriteTime;
     s_conf_size_lo = fad.nFileSizeLow;
     s_conf_size_hi = fad.nFileSizeHigh;
-    return changed;
+    return changed ? 1 : 0;
 }
 
 /*
@@ -78,26 +82,40 @@ static DWORD WINAPI watch_proc(LPVOID param) {
     HANDLE handles[2];
     handles[0] = s_change;
     handles[1] = s_abort;
+    unsigned int retry_left = 0;
 
     for (;;) {
-        DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        if (wait != WAIT_OBJECT_0) {
+        DWORD timeout = (retry_left > 0) ? CONF_WATCH_DEBOUNCE_MS : INFINITE;
+        DWORD wait = WaitForMultipleObjects(2, handles, FALSE, timeout);
+        if (wait == WAIT_OBJECT_0) {
+            if (WaitForSingleObject(s_abort, CONF_WATCH_DEBOUNCE_MS) != WAIT_TIMEOUT) {
+                break; /* abort signalled during the debounce pause */
+            }
+            /*
+             * Re-arm BEFORE reading metadata: if aria2.conf is edited while or
+             * right after we stat it, the handle becomes signalled again and the
+             * next iteration catches it. Calling FindNextChangeNotification after
+             * the stat would reset a change that landed in the gap and lose it.
+             */
+            if (!FindNextChangeNotification(s_change)) {
+                break;
+            }
+        } else if (wait == WAIT_TIMEOUT && retry_left > 0) {
+            retry_left--;
+        } else {
             break; /* abort signalled (or the handle was closed) */
         }
-        if (WaitForSingleObject(s_abort, CONF_WATCH_DEBOUNCE_MS) != WAIT_TIMEOUT) {
-            break; /* abort signalled during the debounce pause */
-        }
-        /*
-         * Re-arm BEFORE reading metadata: if aria2.conf is edited while or
-         * right after we stat it, the handle becomes signalled again and the
-         * next iteration catches it. Calling FindNextChangeNotification after
-         * the stat would reset a change that landed in the gap and lose it.
-         */
-        if (!FindNextChangeNotification(s_change)) {
-            break;
-        }
-        if (conf_metadata_changed() && s_notify_hwnd && IsWindow(s_notify_hwnd)) {
-            PostMessageW(s_notify_hwnd, WM_APP_CONF_CHANGED, 0, 0);
+
+        int st = conf_metadata_changed();
+        if (st < 0) {
+            if (wait == WAIT_OBJECT_0) {
+                retry_left = CONF_WATCH_STAT_RETRIES;
+            }
+        } else {
+            retry_left = 0;
+            if (st > 0 && s_notify_hwnd && IsWindow(s_notify_hwnd)) {
+                PostMessageW(s_notify_hwnd, WM_APP_CONF_CHANGED, 0, 0);
+            }
         }
     }
     return 0;

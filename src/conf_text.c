@@ -36,6 +36,64 @@ static bool copy_field(char *dst, size_t cap, const char *src) {
     return true;
 }
 
+/*
+ * Internal line splitter returning:
+ *   1  - valid key=value copied into out_key / out_val
+ *   0  - blank, comment, malformed, or key exceeds key_cap
+ *  -1  - valid key copied into out_key, but value exceeds val_cap
+ */
+static int split_line_n_status(const char *line, size_t line_len,
+                               char *out_key, size_t key_cap,
+                               char *out_val, size_t val_cap) {
+    if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return 0;
+
+    const char *end = line + line_len;
+    if (has_utf8_bom(line, line_len)) line += 3;
+
+    while (line < end && (*line == ' ' || *line == '\t')) line++;
+    if (line >= end || *line == '#') return 0;
+
+    const char *eq = (const char *)memchr(line, '=', (size_t)(end - line));
+    if (!eq) return 0;
+
+    const char *key_end = eq;
+    while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
+
+    size_t key_len = (size_t)(key_end - line);
+    /* cppcheck claims this is always true; it is not - "=value" reaches here
+       with key_end == line, and that must be rejected. Pinned by the edge-case
+       test in tests/test_conf_text.c. */
+    // cppcheck-suppress knownConditionTrueFalse
+    if (key_len == 0 || key_len + 1 > key_cap) return 0;
+
+    memcpy(out_key, line, key_len);
+    out_key[key_len] = '\0';
+
+    const char *val = eq + 1;
+    while (val < end && (*val == ' ' || *val == '\t')) val++;
+
+    const char *val_end = end;
+    while (val_end > val && (val_end[-1] == '\r' || val_end[-1] == '\n' ||
+                             val_end[-1] == ' ' || val_end[-1] == '\t')) {
+        val_end--;
+    }
+
+    /* Same false positive: a bare `dir="` (one quote character) must keep its
+       quote, which is exactly what the >= 2 test decides. */
+    // cppcheck-suppress knownConditionTrueFalse
+    if (val_end - val >= 2 && val[0] == '"' && val_end[-1] == '"') {
+        val++;
+        val_end--;
+    }
+
+    size_t val_len = (size_t)(val_end - val);
+    if (val_len + 1 > val_cap) return -1;
+
+    memcpy(out_val, val, val_len);
+    out_val[val_len] = '\0';
+    return 1;
+}
+
 void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                                Aria2ConfSettings *out) {
     if (!out) return;
@@ -77,7 +135,8 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
             continue;
         }
 
-        if (aria2_conf_split_line_n(p, line_len, key, sizeof(key), val, sizeof(val))) {
+        int split_rc = split_line_n_status(p, line_len, key, sizeof(key), val, sizeof(val));
+        if (split_rc == 1) {
             if (aria2_conf_key_equals(key, "enable-rpc")) {
                 out->rpc_enabled = parse_conf_bool(val, out->rpc_enabled);
             } else if (aria2_conf_key_equals(key, "rpc-secure")) {
@@ -116,6 +175,19 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                 } else {
                     out->input_file[0] = '\0';
                 }
+            }
+        } else if (split_rc < 0) {
+            /* An oversized later occurrence still overrides and drops an earlier
+               value, matching the shorter-overflow behaviour of copy_field(). */
+            if (aria2_conf_key_equals(key, "rpc-secret")) {
+                out->rpc_secret[0] = '\0';
+            } else if (aria2_conf_key_equals(key, "log")) {
+                out->has_log = false;
+                out->log_path[0] = '\0';
+            } else if (aria2_conf_key_equals(key, "dir")) {
+                out->download_dir[0] = '\0';
+            } else if (aria2_conf_key_equals(key, "input-file")) {
+                out->input_file[0] = '\0';
             }
         }
 
@@ -181,53 +253,7 @@ void aria2_normalize_win_path(char *path) {
 bool aria2_conf_split_line_n(const char *line, size_t line_len,
                              char *out_key, size_t key_cap,
                              char *out_val, size_t val_cap) {
-    if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return false;
-
-    const char *end = line + line_len;
-    if (has_utf8_bom(line, line_len)) line += 3;
-
-    while (line < end && (*line == ' ' || *line == '\t')) line++;
-    if (line >= end || *line == '#') return false;
-
-    const char *eq = (const char *)memchr(line, '=', (size_t)(end - line));
-    if (!eq) return false;
-
-    const char *key_end = eq;
-    while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
-
-    size_t key_len = (size_t)(key_end - line);
-    /* cppcheck claims this is always true; it is not - "=value" reaches here
-       with key_end == line, and that must be rejected. Pinned by the edge-case
-       test in tests/test_conf_text.c. */
-    // cppcheck-suppress knownConditionTrueFalse
-    if (key_len == 0 || key_len + 1 > key_cap) return false;
-
-    memcpy(out_key, line, key_len);
-    out_key[key_len] = '\0';
-
-    const char *val = eq + 1;
-    while (val < end && (*val == ' ' || *val == '\t')) val++;
-
-    const char *val_end = end;
-    while (val_end > val && (val_end[-1] == '\r' || val_end[-1] == '\n' ||
-                             val_end[-1] == ' ' || val_end[-1] == '\t')) {
-        val_end--;
-    }
-
-    /* Same false positive: a bare `dir="` (one quote character) must keep its
-       quote, which is exactly what the >= 2 test decides. */
-    // cppcheck-suppress knownConditionTrueFalse
-    if (val_end - val >= 2 && val[0] == '"' && val_end[-1] == '"') {
-        val++;
-        val_end--;
-    }
-
-    size_t val_len = (size_t)(val_end - val);
-    if (val_len + 1 > val_cap) return false;
-
-    memcpy(out_val, val, val_len);
-    out_val[val_len] = '\0';
-    return true;
+    return split_line_n_status(line, line_len, out_key, key_cap, out_val, val_cap) == 1;
 }
 
 bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,

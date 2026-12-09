@@ -568,7 +568,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
             DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
                 sync_menu_state(lv, false);
-                if (lv->has_real_content) {
+                if (lv->has_real_content || lv->have_file_id) {
                     reset_read_cache(lv);
                     reset_placeholder(lv, i18n_tr(L"（尚未生成 aria2.log 文件，请确认 aria2c 已启动）",
                                                   L"(aria2.log not found yet; make sure aria2c is running)"));
@@ -747,6 +747,9 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                     DWORD tail_len = (valid_bytes >= LOG_TAIL_HASH_BYTES) ? LOG_TAIL_HASH_BYTES : (DWORD)valid_bytes;
                     lv->tail_hash = fnv1a_64(buf + (valid_bytes - tail_len), tail_len);
                     lv->tail_hash_len = tail_len;
+                } else if (full_reload) {
+                    lv->tail_hash = 0;
+                    lv->tail_hash_len = 0;
                 }
             }
             if (heap_buf) free(buf);
@@ -1283,7 +1286,7 @@ void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path) {
 
 bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
     if (!log_path || !*log_path) return false;
-    HANDLE hfile = CreateFileW(log_path, GENERIC_WRITE,
+    HANDLE hfile = CreateFileW(log_path, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hfile == INVALID_HANDLE_VALUE) return false;

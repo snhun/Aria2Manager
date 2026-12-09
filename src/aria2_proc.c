@@ -205,6 +205,22 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
 
     bool is_abs = (tmp[0] == L'\\' || (tmp[0] != L'\0' && tmp[1] == L':'));
     if (is_abs) {
+        /* Bare drive specifier ("D:") means drive-current-dir in Win32, not root;
+           canonicalize to "D:\" so directory checks and explorer open the root. */
+        bool bare_drive = (((tmp[0] >= L'A' && tmp[0] <= L'Z') ||
+                            (tmp[0] >= L'a' && tmp[0] <= L'z')) &&
+                           tmp[1] == L':' && tmp[2] == L'\0');
+        if (bare_drive) {
+            if (out_cap < 4) {
+                out_w[0] = L'\0';
+                return;
+            }
+            out_w[0] = tmp[0];
+            out_w[1] = L':';
+            out_w[2] = L'\\';
+            out_w[3] = L'\0';
+            return;
+        }
         /*
          * Reject rather than truncate, exactly like the relative branch below:
          * a silently shortened path points at some *other* file, and the caller

@@ -489,7 +489,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
          * (WM_ENDSESSION with FALSE), otherwise it stays registered on the
          * window and keeps blocking later logoffs with a stale message.
          */
-        if (!g_app.cleaned_up && aria2_proc_is_running(&g_app.proc) &&
+        if (!g_app.cleaned_up && !g_app.shutdown_reason_set &&
+            aria2_proc_is_running(&g_app.proc) &&
             ShutdownBlockReasonCreate(hwnd, i18n_tr(L"正在保存 Aria2 下载会话...",
                                                     L"Saving Aria2 download session..."))) {
             g_app.shutdown_reason_set = true;
