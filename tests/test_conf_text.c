@@ -390,6 +390,12 @@ static void test_parse_settings(void) {
     const char *bad_port = "rpc-listen-port=70000\r\n";
     aria2_conf_parse_settings(bad_port, strlen(bad_port), true, &st);
     assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+    const char *signed_port = "rpc-listen-port=+6801\r\n";
+    aria2_conf_parse_settings(signed_port, strlen(signed_port), true, &st);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+    const char *spaced_port = "rpc-listen-port=\" 6801\"\r\n";
+    aria2_conf_parse_settings(spaced_port, strlen(spaced_port), true, &st);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
 
     /*
      * Regression: this used to be parsed with a per-line realloc that freed the

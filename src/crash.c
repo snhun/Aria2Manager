@@ -105,7 +105,8 @@ static void build_dump_path(WCHAR *out, size_t cap) {
  */
 static void prune_dumps(bool *out_have_recent) {
     WCHAR pattern[MAX_PATH];
-    if ((size_t)_snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX) >= MAX_PATH) {
+    int npat = _snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX);
+    if (npat < 0 || npat >= MAX_PATH) {
         return;
     }
     pattern[MAX_PATH - 1] = L'\0';
@@ -221,7 +222,8 @@ static void prune_dumps(bool *out_have_recent) {
     if (victims) {
         for (int i = 0; i < victim_count; ++i) {
             WCHAR full[MAX_PATH];
-            if ((size_t)_snwprintf(full, MAX_PATH, L"%ls\\%ls", s_dir, victims[i]) >= MAX_PATH) {
+            int nfull = _snwprintf(full, MAX_PATH, L"%ls\\%ls", s_dir, victims[i]);
+            if (nfull < 0 || nfull >= MAX_PATH) {
                 continue;
             }
             full[MAX_PATH - 1] = L'\0';
@@ -259,9 +261,13 @@ static void write_minidump(const WCHAR *path, EXCEPTION_POINTERS *ep) {
         info.ThreadId = GetCurrentThreadId();
         info.ExceptionPointers = ep;
         info.ClientPointers = FALSE;
-        write_dump(GetCurrentProcess(), GetCurrentProcessId(), file, CRASH_DUMP_TYPE,
-                   ep ? &info : NULL, NULL, NULL);
+        BOOL ok = write_dump(GetCurrentProcess(), GetCurrentProcessId(), file, CRASH_DUMP_TYPE,
+                             ep ? &info : NULL, NULL, NULL);
         CloseHandle(file);
+        if (!ok) {
+            /* Do not leave an empty/corrupt dump to trigger a bogus alert on next launch. */
+            DeleteFileW(path);
+        }
     }
 
     FreeLibrary(hdbg);
@@ -300,6 +306,7 @@ static bool set_dir_from(const WCHAR *base, const WCHAR *suffix) {
 
 void crash_handler_install(const WCHAR *app_dir) {
     s_dir[0] = L'\0';
+    s_have_previous_dump = false;
     if (!app_dir || !*app_dir) return;
 
     /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%.

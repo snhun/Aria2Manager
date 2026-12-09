@@ -173,7 +173,7 @@ static void resolve_base_paths(Aria2Proc *ctx) {
 }
 
 static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, WCHAR *out_w, size_t out_cap) {
-    char norm[2048];
+    char norm[ARIA2_CONF_PATH_MAX];
     size_t raw_len = strlen(utf8_path);
     if (raw_len >= sizeof(norm)) {
         out_w[0] = L'\0'; /* Refuse silently truncated paths instead of guessing */
@@ -314,6 +314,13 @@ static void note_unreadable_conf(Aria2Proc *ctx) {
  */
 static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *known) {
     if (!ctx) return;
+    if (ctx->conf_path[0] == L'\0') {
+        if (ctx->conf_exists) {
+            ctx->conf_generation++;
+        }
+        reset_conf_derived(ctx, false);
+        return;
+    }
 
     WIN32_FILE_ATTRIBUTE_DATA local;
     const WIN32_FILE_ATTRIBUTE_DATA *fad = known;
@@ -335,12 +342,12 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         return;
     }
 
-    ULONGLONG fsize = ((ULONGLONG)fad->nFileSizeHigh << 32) | (ULONGLONG)fad->nFileSizeLow;
+    ULONGLONG stat_size = ((ULONGLONG)fad->nFileSizeHigh << 32) | (ULONGLONG)fad->nFileSizeLow;
 
     /* An empty or oversized conf is accepted without parsing: the launch mode
        only needs "a conf exists", and slurping >512 KB is not worth the memory.
        The timestamps are recorded so the next refresh does not retry forever. */
-    if (fsize == 0 || fsize > ARIA2_CONF_MAX_BYTES) {
+    if (stat_size == 0 || stat_size > ARIA2_CONF_MAX_BYTES) {
         ctx->conf_generation++;
         reset_conf_derived(ctx, true);
         ctx->conf_mtime = fad->ftLastWriteTime;
@@ -354,6 +361,34 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hfile == INVALID_HANDLE_VALUE) {
         note_unreadable_conf(ctx);
+        return;
+    }
+
+    /*
+     * Query metadata from the open handle so the byte count we read and the
+     * timestamps we pin describe the exact same file instance even if
+     * aria2.conf was atomically replaced between stat and CreateFileW.
+     */
+    BY_HANDLE_FILE_INFORMATION finfo;
+    if (!GetFileInformationByHandle(hfile, &finfo)) {
+        CloseHandle(hfile);
+        note_unreadable_conf(ctx);
+        return;
+    }
+    if (finfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        CloseHandle(hfile);
+        ctx->conf_generation++;
+        reset_conf_derived(ctx, false);
+        return;
+    }
+    ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
+    if (fsize == 0 || fsize > ARIA2_CONF_MAX_BYTES) {
+        CloseHandle(hfile);
+        ctx->conf_generation++;
+        reset_conf_derived(ctx, true);
+        ctx->conf_mtime = finfo.ftLastWriteTime;
+        ctx->conf_size_low = finfo.nFileSizeLow;
+        ctx->conf_size_high = finfo.nFileSizeHigh;
         return;
     }
 
@@ -389,9 +424,9 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         aria2_conf_parse_settings(buf, bytes_read, true, &st);
         apply_conf_settings(ctx, &st);
     }
-    ctx->conf_mtime = fad->ftLastWriteTime;
-    ctx->conf_size_low = fad->nFileSizeLow;
-    ctx->conf_size_high = fad->nFileSizeHigh;
+    ctx->conf_mtime = finfo.ftLastWriteTime;
+    ctx->conf_size_low = finfo.nFileSizeLow;
+    ctx->conf_size_high = finfo.nFileSizeHigh;
 
     if (use_heap) free(buf);
 }
@@ -559,7 +594,8 @@ static bool parse_content_length_ci(const char *headers, size_t hdr_len, size_t 
                     val = val * 10 + digit;
                     v++;
                 }
-                if (!overflow) {
+                while (v < line_end && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
+                if (!overflow && v == line_end) {
                     *out_len = val;
                     return true;
                 }
@@ -613,7 +649,7 @@ static bool ensure_winsock(void) {
 }
 
 static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, DWORD timeout_ms) {
-    if (port <= 0 || port > 65535) port = 6800;
+    if (port <= 0 || port > 65535) port = ARIA2_CONF_DEFAULT_RPC_PORT;
     if (!ensure_winsock()) {
         return false;
     }
@@ -684,7 +720,7 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
 }
 
 static bool send_rpc_simple_method(const Aria2Proc *ctx, const char *method, DWORD timeout_ms) {
-    char esc_secret[512] = "";
+    char esc_secret[ARIA2_CONF_SECRET_MAX * 2] = "";
     if (ctx->running_rpc_secret[0] != '\0') {
         if (aria2_json_escape(ctx->running_rpc_secret, esc_secret, sizeof(esc_secret)) == (size_t)-1) {
             return false;
@@ -714,7 +750,7 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     if (!trackers_csv) return false;
     if (!rpc_secret) rpc_secret = "";
 
-    char esc_secret[512] = "";
+    char esc_secret[ARIA2_CONF_SECRET_MAX * 2] = "";
     size_t esc_secret_len = 0;
     if (rpc_secret[0] != '\0') {
         esc_secret_len = aria2_json_escape(rpc_secret, esc_secret, sizeof(esc_secret));
@@ -841,14 +877,6 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     }
     cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
 
-    /* Freeze the settings this process is being launched with. */
-    ctx->launch_conf_generation = ctx->conf_generation;
-    ctx->running_rpc_enabled = ctx->rpc_enabled;
-    ctx->running_rpc_secure = ctx->rpc_secure;
-    ctx->running_rpc_port = ctx->rpc_port;
-    memcpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret));
-    ctx->running_rpc_secret[sizeof(ctx->running_rpc_secret) - 1] = '\0';
-
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -869,6 +897,22 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     /* Prevent Win11 child inheritance of parent EcoQoS efficiency mode */
     aria2_set_process_ecoqos(pi.hProcess, false);
 
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        CloseHandle(pi.hThread);
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+
+    /* Freeze the settings this process was launched with. */
+    ctx->launch_conf_generation = ctx->conf_generation;
+    ctx->running_rpc_enabled = ctx->rpc_enabled;
+    ctx->running_rpc_secure = ctx->rpc_secure;
+    ctx->running_rpc_port = ctx->rpc_port;
+    memcpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret));
+    ctx->running_rpc_secret[sizeof(ctx->running_rpc_secret) - 1] = '\0';
+
     InterlockedIncrement(&ctx->run_gen);
     InterlockedExchange(&ctx->shutting_down, 0);
     ctx->process_handle = pi.hProcess;
@@ -878,9 +922,6 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
                                      on_process_exit_cb, ctx, INFINITE, WT_EXECUTEONLYONCE)) {
         ctx->wait_handle = NULL;
     }
-
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
     return true;
 }
 

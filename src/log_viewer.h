@@ -32,6 +32,8 @@ typedef struct LogViewer {
     HBRUSH          brush_frame;
     LogTheme        theme;
     int             dpi;
+    int             theme_dpi;
+    bool            theme_ready;
     WCHAR           log_path[MAX_PATH];
     LARGE_INTEGER   last_offset;
     FILETIME        last_mtime;
@@ -55,6 +57,7 @@ typedef struct LogViewer {
 
 void log_viewer_close(LogViewer *lv);
 void log_viewer_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);
+void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_is_open(const LogViewer *lv);
 

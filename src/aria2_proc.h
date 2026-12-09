@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdbool.h>
 
+#include "conf_text.h"
 #include "retry.h"
 
 typedef struct Aria2Proc {
@@ -27,7 +28,7 @@ typedef struct Aria2Proc {
     bool            running_rpc_enabled;
     bool            running_rpc_secure;
     int             running_rpc_port;
-    char            running_rpc_secret[256];
+    char            running_rpc_secret[ARIA2_CONF_SECRET_MAX];
 
     /* Bumped on every aria2.conf reload; compared with the value captured at
        launch to tell whether the running process predates the current config. */
@@ -43,7 +44,7 @@ typedef struct Aria2Proc {
     DWORD           conf_size_low;
     DWORD           conf_size_high;
     int             rpc_port;
-    char            rpc_secret[256];
+    char            rpc_secret[ARIA2_CONF_SECRET_MAX];
 
     WCHAR           base_dir[MAX_PATH];
     WCHAR           aria2_exe[MAX_PATH];

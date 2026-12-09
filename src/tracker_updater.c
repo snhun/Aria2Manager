@@ -55,7 +55,7 @@ typedef struct TrackerJob {
     FILETIME orig_mtime;
     DWORD    orig_size_low;
     DWORD    orig_size_high;
-    char     rpc_secret[256];
+    char     rpc_secret[ARIA2_CONF_SECRET_MAX];
     WCHAR    conf_path[MAX_PATH];
 } TrackerJob;
 

@@ -83,10 +83,12 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
             } else if (aria2_conf_key_equals(key, "rpc-secure")) {
                 out->rpc_secure = parse_conf_bool(val, out->rpc_secure);
             } else if (aria2_conf_key_equals(key, "rpc-listen-port")) {
-                char *num_end = NULL;
-                long port = strtol(val, &num_end, 10);
-                if (num_end && *num_end == '\0' && port > 0 && port <= 65535) {
-                    out->rpc_port = (int)port;
+                if (val[0] >= '0' && val[0] <= '9') {
+                    char *num_end = NULL;
+                    long port = strtol(val, &num_end, 10);
+                    if (num_end && *num_end == '\0' && port > 0 && port <= 65535) {
+                        out->rpc_port = (int)port;
+                    }
                 }
             } else if (aria2_conf_key_equals(key, "rpc-secret")) {
                 /*

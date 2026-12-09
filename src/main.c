@@ -37,6 +37,7 @@ typedef struct AppContext {
     unsigned int tray_retry_count;
     bool         cleaned_up;
     bool         shutdown_reason_set;
+    bool         startup_notice_shown;
 } AppContext;
 
 static AppContext g_app;
@@ -104,6 +105,53 @@ static void after_start_attempt(HWND hwnd, bool started) {
     tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
 }
 
+/*
+ * Surface one-shot start-up diagnostics (previous crash dump or degraded RPC
+ * mode) once the tray icon actually exists. At Windows logon Explorer may not
+ * be ready yet, so showing the balloon directly in wWinMain silently drops it;
+ * retrying here from IDT_TRAY_RETRY / TaskbarCreated guarantees delivery once.
+ */
+static void show_startup_notice_once(void) {
+    if (g_app.startup_notice_shown || g_app.cleaned_up || !g_app.tray.icon_added) return;
+    g_app.startup_notice_shown = true;
+
+    if (crash_handler_has_previous_dump()) {
+        WCHAR dump_dir[MAX_PATH];
+        WCHAR dump_msg[MAX_PATH + 64];
+        crash_handler_get_dir(dump_dir, MAX_PATH);
+        _snwprintf(dump_msg, sizeof(dump_msg) / sizeof(WCHAR),
+                   i18n_tr(L"已保存崩溃转储到 %ls，可用于定位问题。",
+                           L"A crash dump was saved to %ls for diagnosis."),
+                   dump_dir);
+        dump_msg[(sizeof(dump_msg) / sizeof(WCHAR)) - 1] = L'\0';
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
+                          dump_msg, true);
+    } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
+        /* Without RPC the process can only be killed on exit, which may lose the
+           unsaved part of aria2.session - worth saying once per run. */
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"aria2.conf 未启用 enable-rpc", L"enable-rpc Is Off in aria2.conf"),
+                          i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
+                                  L"aria2c will be terminated on exit; unsaved session progress may be lost."),
+                          true);
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_secure) {
+        /*
+         * RPC itself works, but this manager only speaks plain HTTP to loopback,
+         * so rpc-secure=true silently disables graceful shutdown and tracker
+         * hot-apply. That is the same kind of hidden degradation the tray status
+         * was changed to surface, so say it once instead of failing quietly.
+         */
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"aria2.conf 启用了 rpc-secure", L"rpc-secure Is On in aria2.conf"),
+                          i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，"
+                                  L"BT Tracker 也无法热生效。",
+                                  L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be "
+                                  L"terminated on exit and tracker changes cannot apply live."),
+                          true);
+    }
+}
+
 static void set_efficiency_mode(bool enable) {
     HANDLE self = GetCurrentProcess();
     SetPriorityClass(self, enable ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
@@ -158,7 +206,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (!g_app.cleaned_up) {
             KillTimer(hwnd, IDT_TRAY_RETRY);
             g_app.tray_retry_count = 0;
-            if (!tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+            if (tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+                show_startup_notice_once();
+            } else {
                 SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
             }
             schedule_idle_mem_trim(hwnd);
@@ -201,6 +251,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
+            log_viewer_set_path(&g_app.log_viewer, g_app.proc.log_path);
         }
         schedule_idle_mem_trim(hwnd);
         return 0;
@@ -300,9 +351,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                              (WPARAM)aria2_proc_current_gen(&g_app.proc), 0);
             }
         } else if (wparam == IDT_TRAY_RETRY) {
-            if (g_app.cleaned_up ||
-                tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc)) ||
-                ++g_app.tray_retry_count >= TRAY_RETRY_MAX_ATTEMPTS) {
+            if (g_app.cleaned_up) {
+                KillTimer(hwnd, IDT_TRAY_RETRY);
+                g_app.tray_retry_count = 0;
+            } else if (tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+                KillTimer(hwnd, IDT_TRAY_RETRY);
+                g_app.tray_retry_count = 0;
+                show_startup_notice_once();
+            } else if (++g_app.tray_retry_count >= TRAY_RETRY_MAX_ATTEMPTS) {
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
             }
@@ -371,6 +427,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_restart(&g_app.proc));
+            log_viewer_set_path(&g_app.log_viewer, g_app.proc.log_path);
             break;
 
         case IDM_TOGGLE_LOG_VIEWER:
@@ -429,9 +486,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
          * (WM_ENDSESSION with FALSE), otherwise it stays registered on the
          * window and keeps blocking later logoffs with a stale message.
          */
-        if (!g_app.cleaned_up && aria2_proc_is_running(&g_app.proc)) {
+        if (!g_app.cleaned_up && aria2_proc_is_running(&g_app.proc) &&
             ShutdownBlockReasonCreate(hwnd, i18n_tr(L"正在保存 Aria2 下载会话...",
-                                                    L"Saving Aria2 download session..."));
+                                                    L"Saving Aria2 download session..."))) {
             g_app.shutdown_reason_set = true;
         }
         return TRUE;
@@ -530,47 +587,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     /* Ask again rather than trusting the start result: aria2 may already have
        failed, and the icon should not claim more than the process handle does. */
-    if (!tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+    if (tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+        show_startup_notice_once();
+    } else {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
     }
 
     conf_watch_start(hwnd, g_app.proc.base_dir, g_app.proc.conf_path);
-
-    if (crash_handler_has_previous_dump()) {
-        WCHAR dump_dir[MAX_PATH];
-        WCHAR dump_msg[MAX_PATH + 64];
-        crash_handler_get_dir(dump_dir, MAX_PATH);
-        _snwprintf(dump_msg, sizeof(dump_msg) / sizeof(WCHAR),
-                   i18n_tr(L"已保存崩溃转储到 %ls，可用于定位问题。",
-                           L"A crash dump was saved to %ls for diagnosis."),
-                   dump_dir);
-        dump_msg[(sizeof(dump_msg) / sizeof(WCHAR)) - 1] = L'\0';
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
-                          dump_msg, true);
-    } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
-        /* Without RPC the process can only be killed on exit, which may lose the
-           unsaved part of aria2.session - worth saying once per run. */
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"aria2.conf 未启用 enable-rpc", L"enable-rpc Is Off in aria2.conf"),
-                          i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
-                                  L"aria2c will be terminated on exit; unsaved session progress may be lost."),
-                          true);
-    } else if (g_app.proc.conf_exists && g_app.proc.rpc_secure) {
-        /*
-         * RPC itself works, but this manager only speaks plain HTTP to loopback,
-         * so rpc-secure=true silently disables graceful shutdown and tracker
-         * hot-apply. That is the same kind of hidden degradation the tray status
-         * was changed to surface, so say it once instead of failing quietly.
-         */
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"aria2.conf 启用了 rpc-secure", L"rpc-secure Is On in aria2.conf"),
-                          i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，"
-                                  L"BT Tracker 也无法热生效。",
-                                  L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be "
-                                  L"terminated on exit and tracker changes cannot apply live."),
-                          true);
-    }
 
     set_efficiency_mode(true);
     schedule_idle_mem_trim(hwnd);

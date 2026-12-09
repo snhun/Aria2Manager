@@ -110,12 +110,11 @@ bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path
     if (conf_len >= MAX_PATH) return false;
 
     memcpy(s_conf_path, conf_path, (conf_len + 1) * sizeof(WCHAR));
-    s_conf_existed = false;
-    memset(&s_conf_write, 0, sizeof(s_conf_write));
-    s_conf_size_lo = 0;
-    s_conf_size_hi = 0;
-    (void)conf_metadata_changed(); /* baseline: only later changes are reported */
-
+    /*
+     * Arm the directory notification BEFORE sampling the baseline metadata so
+     * an edit landing in the start-up gap is never missed (same ordering
+     * invariant as FindNextChangeNotification in watch_proc).
+     */
     s_change = FindFirstChangeNotificationW(
         dir, FALSE,
         FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME);
@@ -130,6 +129,12 @@ bool conf_watch_start(HWND notify_hwnd, const WCHAR *dir, const WCHAR *conf_path
         s_change = NULL;
         return false;
     }
+
+    s_conf_existed = false;
+    memset(&s_conf_write, 0, sizeof(s_conf_write));
+    s_conf_size_lo = 0;
+    s_conf_size_hi = 0;
+    (void)conf_metadata_changed(); /* baseline: only later changes are reported */
 
     s_notify_hwnd = notify_hwnd;
     s_thread = CreateThread(NULL, CONF_WATCH_STACK_BYTES, watch_proc, NULL,
