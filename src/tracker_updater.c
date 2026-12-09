@@ -46,6 +46,10 @@ typedef BOOL      (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 static volatile LONG g_updating = 0;
 static volatile LONG g_abort = 0;
 static HANDLE        g_worker_thread = NULL; /* UI-thread owned */
+static bool          g_written_valid = false;
+static FILETIME      g_written_mtime;
+static DWORD         g_written_size_low = 0;
+static DWORD         g_written_size_high = 0;
 
 typedef struct TrackerJob {
     HWND     notify_hwnd;
@@ -65,6 +69,14 @@ static bool is_aborted(void) {
 
 bool tracker_updater_is_busy(void) {
     return InterlockedCompareExchange(&g_updating, 0, 0) != 0;
+}
+
+bool tracker_updater_matches_written_meta(const FILETIME *mtime, DWORD size_low, DWORD size_high) {
+    if (!mtime || tracker_updater_is_busy() || !g_written_valid) return false;
+    return mtime->dwLowDateTime == g_written_mtime.dwLowDateTime &&
+           mtime->dwHighDateTime == g_written_mtime.dwHighDateTime &&
+           size_low == g_written_size_low &&
+           size_high == g_written_size_high;
 }
 
 /*
@@ -211,10 +223,10 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
 
         DWORD status = 0;
         DWORD status_sz = sizeof(status);
-        pQueryHdr(hreq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
+        BOOL got_status = pQueryHdr(hreq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
 
-        if (status == 200) {
+        if (got_status && status == 200) {
             size_t cap = 16384;
             size_t len = 0;
             bool overflow = false;
@@ -297,47 +309,49 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
     HANDLE hfile = CreateFileW(conf_path, GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (hfile != INVALID_HANDLE_VALUE) {
-        BY_HANDLE_FILE_INFORMATION finfo;
-        if (!GetFileInformationByHandle(hfile, &finfo)) {
-            CloseHandle(hfile);
-            return false;
-        }
-        ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
-        if (fsize > ARIA2_CONF_MAX_BYTES) {
-            CloseHandle(hfile);
-            return false;
-        }
-        if (out_conf_untouched) {
-            *out_conf_untouched =
-                (finfo.ftLastWriteTime.dwLowDateTime == job->orig_mtime.dwLowDateTime &&
-                 finfo.ftLastWriteTime.dwHighDateTime == job->orig_mtime.dwHighDateTime &&
-                 finfo.nFileSizeLow == job->orig_size_low &&
-                 finfo.nFileSizeHigh == job->orig_size_high);
-        }
-        if (fsize > 0) {
-            old_conf = (char *)malloc((size_t)fsize + 1);
-            if (!old_conf) {
-                CloseHandle(hfile);
-                return false;
-            }
-            if (!read_file_exact(hfile, old_conf, (DWORD)fsize)) {
-                free(old_conf);
-                CloseHandle(hfile);
-                return false;
-            }
-            old_len = (size_t)fsize;
-            old_conf[old_len] = '\0';
-        }
-        CloseHandle(hfile);
-    } else {
+    if (hfile == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             if (out_no_conf) *out_no_conf = true;
-            return false;
         }
         return false;
     }
+
+    BY_HANDLE_FILE_INFORMATION finfo;
+    if (!GetFileInformationByHandle(hfile, &finfo)) {
+        CloseHandle(hfile);
+        return false;
+    }
+    ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
+    if (fsize > ARIA2_CONF_MAX_BYTES) {
+        CloseHandle(hfile);
+        return false;
+    }
+    FILETIME opened_mtime = finfo.ftLastWriteTime;
+    DWORD opened_size_low = finfo.nFileSizeLow;
+    DWORD opened_size_high = finfo.nFileSizeHigh;
+    if (out_conf_untouched) {
+        *out_conf_untouched =
+            (finfo.ftLastWriteTime.dwLowDateTime == job->orig_mtime.dwLowDateTime &&
+             finfo.ftLastWriteTime.dwHighDateTime == job->orig_mtime.dwHighDateTime &&
+             finfo.nFileSizeLow == job->orig_size_low &&
+             finfo.nFileSizeHigh == job->orig_size_high);
+    }
+    if (fsize > 0) {
+        old_conf = (char *)malloc((size_t)fsize + 1);
+        if (!old_conf) {
+            CloseHandle(hfile);
+            return false;
+        }
+        if (!read_file_exact(hfile, old_conf, (DWORD)fsize)) {
+            free(old_conf);
+            CloseHandle(hfile);
+            return false;
+        }
+        old_len = (size_t)fsize;
+        old_conf[old_len] = '\0';
+    }
+    CloseHandle(hfile);
 
     size_t out_cap = old_len + strlen(trackers) + 128;
     char *new_conf = (char *)malloc(out_cap);
@@ -361,6 +375,10 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
     /* Skip disk write + fsync when the tracker list is already identical. */
     if (unchanged) {
         free(new_conf);
+        g_written_mtime = opened_mtime;
+        g_written_size_low = opened_size_low;
+        g_written_size_high = opened_size_high;
+        g_written_valid = true;
         return true;
     }
 
@@ -406,6 +424,13 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
     if (!moved) {
         DeleteFileW(tmp_path);
         return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA written_fad;
+    if (GetFileAttributesExW(conf_path, GetFileExInfoStandard, &written_fad)) {
+        g_written_mtime = written_fad.ftLastWriteTime;
+        g_written_size_low = written_fad.nFileSizeLow;
+        g_written_size_high = written_fad.nFileSizeHigh;
+        g_written_valid = true;
     }
     return true;
 }
@@ -468,6 +493,7 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     if (InterlockedCompareExchange(&g_updating, 1, 0) != 0) {
         return false;
     }
+    g_written_valid = false;
 
     TrackerJob *job = (TrackerJob *)calloc(1, sizeof(TrackerJob));
     if (!job) {

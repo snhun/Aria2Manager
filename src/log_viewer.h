@@ -44,11 +44,13 @@ typedef struct LogViewer {
     bool            have_file_id;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
+    bool            utf8_tail_pending;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */
     unsigned int    line_num;
     bool            at_line_start;
     bool            has_real_content;
     bool            was_minimized;
+    bool            needs_full_reload;
     bool            follow;      /* last rendered view was following the tail */
     int             menu_file_state; /* -1 unknown, 0 missing, 1 present */
     RECT            last_rect;   /* session-only window geometry (never persisted) */

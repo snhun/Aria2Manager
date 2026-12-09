@@ -42,6 +42,12 @@ static int scale_du(int value, int dpi) {
     return MulDiv(value, dpi, 96);
 }
 
+static bool file_exists_w(const WCHAR *path) {
+    if (!path || path[0] == L'\0') return false;
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Theme                                                                      */
 /* ------------------------------------------------------------------------- */
@@ -225,6 +231,7 @@ static void reset_read_cache(LogViewer *lv) {
     lv->have_file_id = false;
     lv->tail_hash = 0;
     lv->tail_hash_len = 0;
+    lv->utf8_tail_pending = false;
     lv->file_bytes = 0;
 }
 
@@ -242,6 +249,7 @@ static void reset_viewer_state(LogViewer *lv) {
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->was_minimized = false;
+    lv->needs_full_reload = false;
     lv->follow = true;
     lv->menu_file_state = -1;
 }
@@ -401,6 +409,9 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             frozen = true;
             trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, wlen, &trimmed_lines);
             cur_len -= trimmed_chars;
+            if (cur_len == 0) {
+                lv->at_line_start = true;
+            }
         }
     }
 
@@ -679,12 +690,15 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 bool same_mtime_as_cached =
                     (cur_mtime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                      cur_mtime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
-                if (!full_reload && valid_bytes < (size_t)bytes_read &&
-                    start_pos.QuadPart + (LONGLONG)bytes_read == fsize.QuadPart &&
-                    same_mtime_as_cached) {
-                    /* File stopped changing with trailing non-UTF-8 bytes at EOF:
-                       accept them (as U+FFFD) so we do not spin every second. */
+                bool at_eof = (start_pos.QuadPart + (LONGLONG)bytes_read == fsize.QuadPart);
+                if (!full_reload && valid_bytes < (size_t)bytes_read && at_eof &&
+                    lv->utf8_tail_pending && same_mtime_as_cached) {
+                    /* File remained unchanged across a full poll with trailing non-UTF-8
+                       bytes at EOF: accept them (as U+FFFD) so we do not spin every second. */
                     valid_bytes = bytes_read;
+                    lv->utf8_tail_pending = false;
+                } else {
+                    lv->utf8_tail_pending = (valid_bytes < (size_t)bytes_read && at_eof);
                 }
                 buf[valid_bytes] = '\0';
                 const char *text = buf;
@@ -1019,7 +1033,12 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                 layout_children(lv);
                 if (lv->was_minimized) {
                     lv->was_minimized = false;
-                    refresh_log_content(lv, false);
+                    bool full = lv->needs_full_reload;
+                    lv->needs_full_reload = false;
+                    refresh_log_content(lv, full);
+                    if (full) {
+                        invalidate_status(lv);
+                    }
                     SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
                 }
             }
@@ -1058,11 +1077,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
            directly on the bar, not inside a submenu, so WM_INITMENU is what
            runs before they are activated. */
         if (!lv) return 0;
-        DWORD attr = (lv->log_path[0] != L'\0')
-                         ? GetFileAttributesW(lv->log_path)
-                         : INVALID_FILE_ATTRIBUTES;
-        bool have_file = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
-        sync_menu_state(lv, have_file);
+        sync_menu_state(lv, file_exists_w(lv->log_path));
         return 0;
     }
 
@@ -1082,10 +1097,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             log_viewer_clear_file(lv, lv->log_path);
             break;
         case LOG_BTN_OPEN_ID: {
-            DWORD attr = (lv->log_path[0] != L'\0')
-                             ? GetFileAttributesW(lv->log_path)
-                             : INVALID_FILE_ATTRIBUTES;
-            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (file_exists_w(lv->log_path)) {
                 shell_open_path(lv->log_path);
             }
             break;
@@ -1144,13 +1156,11 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                     WINDOWPLACEMENT wp;
                     wp.length = sizeof(wp);
                     if (GetWindowPlacement(hwnd, &wp)) {
-                        HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                        MONITORINFO mi;
-                        mi.cbSize = sizeof(mi);
-                        if (hmon && GetMonitorInfoW(hmon, &mi)) {
-                            OffsetRect(&wp.rcNormalPosition,
-                                       mi.rcWork.left - mi.rcMonitor.left,
-                                       mi.rcWork.top - mi.rcMonitor.top);
+                        /* rcNormalPosition uses workspace coords relative to the primary
+                           monitor's work area origin, independent of the minimized pos. */
+                        RECT work;
+                        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+                            OffsetRect(&wp.rcNormalPosition, (int)work.left, (int)work.top);
                         }
                         lv->last_rect = wp.rcNormalPosition;
                         lv->has_rect = true;
@@ -1217,7 +1227,9 @@ static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, con
         RECT last = lv->last_rect;
         int last_w = last.right - last.left;
         int last_h = last.bottom - last.top;
-        if (last_w >= scale_du(LOG_MIN_W_DU, dpi) && last_h >= scale_du(LOG_MIN_H_DU, dpi) &&
+        /* Check against 96-DPI minimums so a window closed on a 100% secondary
+           monitor is not rejected when the primary monitor is at 200% DPI. */
+        if (last_w >= LOG_MIN_W_DU && last_h >= LOG_MIN_H_DU &&
             MonitorFromRect(&last, MONITOR_DEFAULTTONULL) != NULL) {
             x = last.left;
             y = last.top;
@@ -1264,6 +1276,8 @@ void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path) {
     if (!minimized) {
         refresh_log_content(lv, true);
         invalidate_status(lv);
+    } else {
+        lv->needs_full_reload = true;
     }
 }
 

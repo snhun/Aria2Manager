@@ -94,12 +94,12 @@ size_t log_trim_incomplete_utf8_tail(const char *buf, size_t len) {
             return len;   /* ASCII: the buffer ends on a boundary */
         }
         if ((c & 0xC0) != 0x80) {
-            /* A lead byte: how long a sequence does it start? */
+            /* A lead byte (RFC 3629): how long a sequence does it start? */
             size_t expected = 1;
-            if ((c & 0xE0) == 0xC0) expected = 2;
-            else if ((c & 0xF0) == 0xE0) expected = 3;
-            else if ((c & 0xF8) == 0xF0) expected = 4;
-            else return len;   /* not a valid lead byte: leave it alone */
+            if (c >= 0xC2 && c <= 0xDF) expected = 2;
+            else if (c >= 0xE0 && c <= 0xEF) expected = 3;
+            else if (c >= 0xF0 && c <= 0xF4) expected = 4;
+            else return len;   /* overlong (0xC0-0xC1) or >U+10FFFF (0xF5-0xFF): invalid lead */
 
             size_t actual = back + 1;   /* continuation bytes seen + the lead */
             return (actual < expected) ? (len - actual) : len;

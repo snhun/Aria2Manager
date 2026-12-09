@@ -196,14 +196,14 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                                 TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
                                 pt.x, pt.y, tray->hwnd, NULL);
     tray->menu_open = false;
-
-    /* Required by the shell so the menu closes when the user clicks elsewhere. */
-    PostMessageW(tray->hwnd, WM_NULL, 0, 0);
-
     DestroyMenu(menu);
 
-    if (cmd != 0 && IsWindow(tray->hwnd)) {
-        PostMessageW(tray->hwnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+    if (IsWindow(tray->hwnd)) {
+        /* Required by the shell so the menu closes when the user clicks elsewhere. */
+        PostMessageW(tray->hwnd, WM_NULL, 0, 0);
+        if (cmd != 0) {
+            PostMessageW(tray->hwnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+        }
     }
 }
 

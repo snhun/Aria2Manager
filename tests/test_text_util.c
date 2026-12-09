@@ -244,6 +244,17 @@ static void test_trim_utf8_tail(void) {
        case the old `len <= 3` shortcut got wrong. */
     assert(log_trim_incomplete_utf8_tail("\xC3\xA9", 2) == 2);
     assert(log_trim_incomplete_utf8_tail("a\xC3", 2) == 1);
+
+    /* Four-byte UTF-8 sequences (e.g. U+1F600): incomplete tail is cut, complete is kept. */
+    assert(log_trim_incomplete_utf8_tail("a\xF0\x9F\x98", 4) == 1);
+    assert(log_trim_incomplete_utf8_tail("a\xF0\x9F\x98\x80", 5) == 5);
+
+    /* RFC 3629 invalid lead bytes (0xC0, 0xC1 overlong; 0xF5-0xFF > U+10FFFF) can never
+       start a valid UTF-8 sequence, so they must not be trimmed as incomplete. */
+    assert(log_trim_incomplete_utf8_tail("a\xC0", 2) == 2);
+    assert(log_trim_incomplete_utf8_tail("a\xC1", 2) == 2);
+    assert(log_trim_incomplete_utf8_tail("a\xF5\x80", 3) == 3);
+    assert(log_trim_incomplete_utf8_tail("a\xFF", 2) == 2);
 }
 
 static void test_format_bytes(void) {

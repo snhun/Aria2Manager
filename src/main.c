@@ -103,6 +103,7 @@ static void after_start_attempt(HWND hwnd, bool started) {
     }
     ensure_child_supervision(hwnd);
     tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+    log_viewer_set_path(&g_app.log_viewer, g_app.proc.log_path);
 }
 
 /*
@@ -251,7 +252,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
-            log_viewer_set_path(&g_app.log_viewer, g_app.proc.log_path);
         }
         schedule_idle_mem_trim(hwnd);
         return 0;
@@ -269,6 +269,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                               i18n_tr(L"Aria2 连续启动失败，已暂停自动重启。请检查 aria2.conf 或运行日志。",
                                       L"Aria2 failed repeatedly; auto-restart paused. Check aria2.conf or the log."),
                               true);
+            schedule_idle_mem_trim(hwnd);
         }
         return 0;
     }
@@ -296,8 +297,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                            count);
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
-            if (wparam == TRACKER_UPDATE_APPLIED) {
-                /* The rewrite came from us with no other pending conf edits: clear stale flag. */
+            if (wparam == TRACKER_UPDATE_APPLIED &&
+                tracker_updater_matches_written_meta(&g_app.proc.conf_mtime,
+                                                     g_app.proc.conf_size_low,
+                                                     g_app.proc.conf_size_high)) {
+                /* Only clear stale flag if the file on disk still matches what we wrote. */
                 aria2_proc_mark_conf_applied(&g_app.proc);
             }
             tray_show_balloon(&g_app.tray,
@@ -427,7 +431,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_restart(&g_app.proc));
-            log_viewer_set_path(&g_app.log_viewer, g_app.proc.log_path);
             break;
 
         case IDM_TOGGLE_LOG_VIEWER:

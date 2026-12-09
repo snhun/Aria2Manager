@@ -113,6 +113,8 @@ static void ensure_parent_dir_exists(const WCHAR *file_path) {
         s = wcschr(p, L'\\');
         if (!s) return;
         p = s + 1;
+    } else if (p[0] == L'\\') {
+        p += 1;
     }
 
     for (; *p; ++p) {
@@ -685,7 +687,19 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 bool headers_parsed = false;
                 bool have_cl = false;
                 size_t expected_total = 0;
+                ULONGLONG recv_start = GetTickCount64();
+                DWORD cur_rcvtimeo = timeout_ms;
                 while (total < sizeof(resp) - 1) {
+                    ULONGLONG elapsed = GetTickCount64() - recv_start;
+                    if (elapsed >= (ULONGLONG)timeout_ms) {
+                        break;
+                    }
+                    DWORD remain_ms = (DWORD)((ULONGLONG)timeout_ms - elapsed);
+                    if (remain_ms != cur_rcvtimeo) {
+                        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                                   (const char *)&remain_ms, sizeof(remain_ms));
+                        cur_rcvtimeo = remain_ms;
+                    }
                     int r = recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
                     if (r <= 0) break;
                     total += (size_t)r;
@@ -933,6 +947,7 @@ static void aria2_proc_stop(Aria2Proc *ctx) {
     if (!ctx) return;
 
     InterlockedExchange(&ctx->shutting_down, 1);
+    InterlockedIncrement(&ctx->run_gen);
 
     if (ctx->wait_handle) {
         UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);

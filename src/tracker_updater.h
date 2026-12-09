@@ -24,6 +24,13 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc);
 
 bool tracker_updater_is_busy(void);
 
+/*
+ * True when the given conf metadata still matches the exact file written by the
+ * last completed tracker update. Prevents clearing the stale-conf marker if the
+ * user edited aria2.conf between the atomic rename and WM_APP_TRACKERS_DONE.
+ */
+bool tracker_updater_matches_written_meta(const FILETIME *mtime, DWORD size_low, DWORD size_high);
+
 /* Reap completed worker thread handle immediately upon WM_APP_TRACKERS_DONE */
 void tracker_updater_reap_thread(void);
 
