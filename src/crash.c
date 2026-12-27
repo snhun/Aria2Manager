@@ -1,5 +1,6 @@
 #include "crash.h"
 #include "sys_dll.h"
+#include "win_io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -313,8 +314,7 @@ void crash_handler_install(const WCHAR *app_dir) {
        At a drive root the folder already ends with a separator (E:\ ), and
        appending another one produced a doubled separator in the dump path that
        also showed up verbatim in the start-up balloon. */
-    size_t app_len = wcslen(app_dir);
-    const WCHAR *suffix = (app_dir[app_len - 1] == L'\\') ? L"crashdumps" : L"\\crashdumps";
+    const WCHAR *suffix = (win_path_sep(app_dir)[0] == L'\0') ? L"crashdumps" : L"\\crashdumps";
     if (!set_dir_from(app_dir, suffix)) return;
 
     /*

@@ -1,52 +1,74 @@
-# Aria2 高性能低占用推荐配置（重命名为 aria2.conf 并与 Aria2Manager.exe、aria2c.exe 放在同目录）
+# =============================================================================
+# Aria2 推荐配置模板（第一性原理 + 费曼注释版）
+# 使用方法：将本文件重命名为 aria2.conf，与 Aria2Manager.exe、aria2c.exe 放在同一目录。
+# =============================================================================
 
-# ===== 目录、日志与会话持久化 =====
+# ===== 1. 目录、日志与会话持久化 =====
+# 下载文件保存位置（建议改为剩余空间充足的盘符，支持正斜杠 /）
 dir=D:/Downloads
+
+# 日志文件（相对路径以程序所在目录为基准；超过 8 MB 时下次启动自动轮转为 aria2.log.1）
 log=aria2.log
 log-level=notice
+
+# 会话文件：把未完成的下载任务清单定期写到硬盘，防止断电或重启丢失进度。
+# 原理：input-file 负责「启动时读入」，save-session 负责「运行中/退出时写出」，
+# 两者指向同一个文件即可闭环；若首次运行文件不存在，Aria2Manager 会自动补建空文件。
 input-file=aria2.session
 save-session=aria2.session
 save-session-interval=30
 force-save=false
 
-# ===== 磁盘 I/O 与内存优化 =====
-# 64MB 写缓存可大幅减少机械硬盘/SSD 随机写入
+# ===== 2. 磁盘 I/O 与内存优化 =====
+# 写缓存设为 64 MB：先把零碎下载块攒在内存里再顺序落盘，大幅减少机械硬盘寻道与 SSD 写入放大。
 disk-cache=64M
-# NTFS 下使用 falloc 瞬时预分配空间，兼顾速度与防碎片
+# NTFS 下使用 falloc 瞬时预分配磁盘空间：既避免下载到一半磁盘满，又减少文件碎片且不耗时。
 file-allocation=falloc
+# 断点续传 + 同名文件自动编号重命名，避免误覆盖已有文件。
 continue=true
 auto-file-renaming=true
 
-# ===== 并发与连接性能 =====
+# ===== 3. 并发与连接性能 =====
+# 同时下载任务数与单服务器连接数（过高容易被服务器限流/封 IP，5 × 16 是带宽与稳定的平衡点）
 max-concurrent-downloads=5
 max-connection-per-server=16
+# 单分片最小体积 4 MB，避免小文件被切得太碎反而拖慢速度
 min-split-size=4M
 split=16
+# 限速（0 表示不限速；如需限制可填例如 5M）
 max-overall-download-limit=0
 max-download-limit=0
 max-overall-upload-limit=0
 
-# ===== RPC 配置 =====
-# enable-rpc 必须为 true：管理器靠它优雅退出并刷盘会话，BT Tracker 热更新也走它
-# （Aria2 Explorer 等浏览器前端同样连接这个端口）
+# ===== 4. 本机 RPC 控制接口（极其重要） =====
+# 为什么必须开启 enable-rpc=true？
+#   1) 退出管理器或 Windows 关机时，管理器通过本机 RPC 通知 aria2c 优雅刷盘 aria2.session；
+#      如果关闭 RPC，管理器只能强杀进程，可能导致最近几十秒的下载进度丢失。
+#   2) 托盘「更新 BT Tracker」依赖 RPC 把新列表热加载到运行中的 aria2c，无需重启下载。
+#   3) AriaNg / Aria2 Explorer 等浏览器前端也通过这个端口管理任务。
 enable-rpc=true
 rpc-allow-origin-all=true
+# 仅监听 127.0.0.1 本机回环，防止局域网/公网他人控制你的下载器
 rpc-listen-all=false
 rpc-listen-port=6800
-# 建议取消下一行注释并设置自定义密钥：
-# rpc-secret=your_token_here
-# 注意：本管理器只通过明文 HTTP 连接本机 RPC，请不要启用 rpc-secure=true，
-# 否则优雅退出与 BT Tracker 热更新都会失效（托盘会明确提示该降级状态）。
 
-# ===== BT / DHT 调优 =====
+# 建议取消下一行注释并设置自定义密钥（配置后，AriaNg/浏览器插件需填写相同密钥）：
+# rpc-secret=your_token_here
+
+# 注意：Aria2Manager 只通过明文 HTTP 连接 127.0.0.1 本机回环，不支持 rpc-secure=true。
+# 若开启 rpc-secure=true，优雅退出与 Tracker 热更新都会失效（托盘图标悬停与菜单会明确提示）。
+
+# ===== 5. BT / DHT 调优 =====
 enable-dht=true
 bt-enable-lpd=true
 enable-peer-exchange=true
 bt-max-peers=80
+# 分享率达到 1.0 后停止做种（seed-time=0 表示下完即不做额外定时做种，按需调整）
 seed-ratio=1.0
 seed-time=0
 follow-torrent=true
+# 保存磁力链接解析出的种子元数据，重启后无需重新拉取元数据
 bt-save-metadata=true
 bt-load-saved-metadata=true
-# 可在托盘菜单点击「更新 BT Tracker」自动写入并热生效：
+# 留空即可：启动后右键托盘点击「更新 BT Tracker」会自动从多镜像源拉取、去重并热生效
 bt-tracker=

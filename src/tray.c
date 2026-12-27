@@ -1,6 +1,7 @@
 #include "tray.h"
 #include "i18n.h"
 #include "resource.h"
+#include "win_io.h"
 
 #include <shellapi.h>
 #include <stdio.h>
@@ -23,25 +24,78 @@ static bool format_self_quoted_path(WCHAR *out_buf, size_t out_cap) {
     return true;
 }
 
-static HICON select_tray_icon(const TrayState *tray, bool running) {
-    if (running) {
+static TrayVisualState compute_visual_state(const Aria2Proc *proc) {
+    if (!proc || !aria2_proc_is_running(proc)) {
+        if (proc && aria2_proc_is_manual_stopped(proc)) {
+            return TRAY_STATE_MANUAL_STOPPED;
+        }
+        if (proc && !win_file_exists(proc->aria2_exe)) {
+            return TRAY_STATE_MISSING_EXE;
+        }
+        if (proc && aria2_proc_retry_gave_up(proc)) {
+            return TRAY_STATE_GAVE_UP;
+        }
+        return TRAY_STATE_STOPPED;
+    }
+    if (!proc->running_rpc_enabled) {
+        return TRAY_STATE_RUNNING_NO_RPC;
+    }
+    if (proc->running_rpc_secure) {
+        return TRAY_STATE_RUNNING_RPC_SECURE;
+    }
+    if (aria2_proc_conf_stale(proc)) {
+        return TRAY_STATE_RUNNING_STALE;
+    }
+    return TRAY_STATE_RUNNING;
+}
+
+static bool state_is_running(TrayVisualState st) {
+    return st == TRAY_STATE_RUNNING ||
+           st == TRAY_STATE_RUNNING_NO_RPC ||
+           st == TRAY_STATE_RUNNING_RPC_SECURE ||
+           st == TRAY_STATE_RUNNING_STALE;
+}
+
+static HICON select_tray_icon(const TrayState *tray, TrayVisualState st) {
+    if (state_is_running(st)) {
         return tray->icon_running;
     }
     return tray->icon_stopped ? tray->icon_stopped : tray->icon_running;
 }
 
-static void fill_nid(const TrayState *tray, bool running, NOTIFYICONDATAW *nid) {
+static const WCHAR *select_tray_tip(TrayVisualState st) {
+    switch (st) {
+    case TRAY_STATE_RUNNING:
+        return i18n_tr(L"Aria2 管理器 - 运行中", L"Aria2 Manager - Running");
+    case TRAY_STATE_RUNNING_NO_RPC:
+        return i18n_tr(L"Aria2 管理器 - 运行中（未启用 RPC）",
+                       L"Aria2 Manager - Running (RPC off)");
+    case TRAY_STATE_RUNNING_RPC_SECURE:
+        return i18n_tr(L"Aria2 管理器 - 运行中（rpc-secure 启用）",
+                       L"Aria2 Manager - Running (rpc-secure on)");
+    case TRAY_STATE_RUNNING_STALE:
+        return i18n_tr(L"Aria2 管理器 - 运行中（配置已变更，需重启）",
+                       L"Aria2 Manager - Running (config changed)");
+    case TRAY_STATE_MISSING_EXE:
+        return i18n_tr(L"Aria2 管理器 - 未找到 aria2c.exe", L"Aria2 Manager - aria2c.exe Not Found");
+    case TRAY_STATE_GAVE_UP:
+        return i18n_tr(L"Aria2 管理器 - 已暂停自动重启", L"Aria2 Manager - Auto-restart paused");
+    case TRAY_STATE_MANUAL_STOPPED:
+        return i18n_tr(L"Aria2 管理器 - 已手动停止", L"Aria2 Manager - Stopped (manual)");
+    default:
+        return i18n_tr(L"Aria2 管理器 - 已停止", L"Aria2 Manager - Stopped");
+    }
+}
+
+static void fill_nid(const TrayState *tray, TrayVisualState st, NOTIFYICONDATAW *nid) {
     memset(nid, 0, sizeof(*nid));
     nid->cbSize = sizeof(*nid);
     nid->hWnd = tray->hwnd;
     nid->uID = 1;
     nid->uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid->uCallbackMessage = WM_APP_TRAYICON;
-    nid->hIcon = select_tray_icon(tray, running);
-    wcsncpy(nid->szTip,
-            running ? i18n_tr(L"Aria2 管理器 - 运行中", L"Aria2 Manager - Running")
-                    : i18n_tr(L"Aria2 管理器 - 已停止", L"Aria2 Manager - Stopped"),
-            (sizeof(nid->szTip) / sizeof(WCHAR)) - 1);
+    nid->hIcon = select_tray_icon(tray, st);
+    wcsncpy(nid->szTip, select_tray_tip(st), (sizeof(nid->szTip) / sizeof(WCHAR)) - 1);
 }
 
 void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
@@ -52,6 +106,7 @@ void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
     int cx = GetSystemMetrics(SM_CXSMICON);
     int cy = GetSystemMetrics(SM_CYSMICON);
 
+    /* 使用 LR_SHARED 共享图标句柄：系统自动复用，退出时无需 DestroyIcon。 */
     tray->icon_running = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON),
                                            IMAGE_ICON, cx, cy, LR_SHARED);
     if (!tray->icon_running) {
@@ -62,29 +117,31 @@ void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
                                            IMAGE_ICON, cx, cy, LR_SHARED);
 }
 
-bool tray_add_or_restore(TrayState *tray, bool running) {
+bool tray_add_or_restore(TrayState *tray, const Aria2Proc *proc) {
     if (!tray || !tray->hwnd) return false;
+    TrayVisualState st = compute_visual_state(proc);
     NOTIFYICONDATAW nid;
-    fill_nid(tray, running, &nid);
+    fill_nid(tray, st, &nid);
     BOOL ok = Shell_NotifyIconW(NIM_ADD, &nid);
     if (!ok) {
         ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
     tray->icon_added = (ok != FALSE);
     if (tray->icon_added) {
-        tray->last_running = running;
+        tray->last_state = st;
     }
     return tray->icon_added;
 }
 
-void tray_update_status(TrayState *tray, bool running) {
+void tray_update_status(TrayState *tray, const Aria2Proc *proc) {
     if (!tray || !tray->icon_added) return;
-    if (tray->last_running == running) return;
+    TrayVisualState st = compute_visual_state(proc);
+    if (tray->last_state == st) return;
     NOTIFYICONDATAW nid;
-    fill_nid(tray, running, &nid);
+    fill_nid(tray, st, &nid);
     nid.uFlags = NIF_ICON | NIF_TIP;
     if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
-        tray->last_running = running;
+        tray->last_state = st;
     }
 }
 
@@ -107,13 +164,7 @@ void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bo
 
 void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool tracker_busy) {
     if (!tray || !tray->hwnd || !proc) return;
-    /*
-     * TrackPopupMenuEx runs a nested modal loop, so this window keeps receiving
-     * messages while the menu is displayed - including further tray clicks.
-     * Without this guard a second click opens a second menu on top of the first,
-     * and the two frames then both post WM_COMMAND, so a single "Exit" can be
-     * handled twice against a window that is already being destroyed.
-     */
+    /* 防止嵌套模态循环期间二次右键叠出第二份菜单。 */
     if (tray->menu_open) return;
 
     HMENU menu = CreatePopupMenu();
@@ -121,25 +172,23 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     tray->menu_open = true;
 
     bool running = aria2_proc_is_running(proc);
-    tray_update_status(tray, running);
+    tray_update_status(tray, proc);
     bool autostart = autostart_is_enabled();
 
     const WCHAR *status_text;
     if (!running) {
-        DWORD exe_attr = (proc->aria2_exe[0] != L'\0')
-                             ? GetFileAttributesW(proc->aria2_exe)
-                             : INVALID_FILE_ATTRIBUTES;
-        bool exe_exists = (exe_attr != INVALID_FILE_ATTRIBUTES &&
-                           !(exe_attr & FILE_ATTRIBUTE_DIRECTORY));
-        status_text = exe_exists
-            ? i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped")
-            : i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");
+        if (!win_file_exists(proc->aria2_exe)) {
+            status_text = i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");
+        } else if (aria2_proc_is_manual_stopped(proc)) {
+            status_text = i18n_tr(L"状态：Aria2 已手动停止", L"Status: Aria2 Stopped (manual)");
+        } else if (aria2_proc_retry_gave_up(proc)) {
+            status_text = i18n_tr(L"状态：连续失败，已暂停自动重启", L"Status: Auto-restart paused (check config)");
+        } else {
+            status_text = i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped");
+        }
     } else if (!proc->running_rpc_enabled) {
-        /* Degraded mode: no graceful shutdown, no tracker hot-apply. */
         status_text = i18n_tr(L"状态：Aria2 运行中（未启用 RPC）", L"Status: Aria2 Running (RPC off)");
     } else if (proc->running_rpc_secure) {
-        /* RPC is up but only over HTTPS, which this manager cannot speak to:
-           same two capabilities are lost, so the tray must say so too. */
         status_text = i18n_tr(L"状态：Aria2 运行中（rpc-secure 启用，无法管理）",
                               L"Status: Aria2 Running (rpc-secure on, not manageable)");
     } else {
@@ -157,10 +206,19 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                 tracker_busy
                     ? i18n_tr(L"正在更新 BT Tracker...", L"Updating BT Trackers...")
                     : i18n_tr(L"更新 BT Tracker", L"Update BT Trackers"));
-    AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2,
-                aria2_proc_conf_stale(proc)
-                    ? i18n_tr(L"重启 Aria2（应用新配置）", L"Restart Aria2 (apply new config)")
-                    : i18n_tr(L"重启 Aria2", L"Restart Aria2"));
+
+    if (running) {
+        AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2,
+                    aria2_proc_conf_stale(proc)
+                        ? i18n_tr(L"重启 Aria2（应用新配置）", L"Restart Aria2 (apply new config)")
+                        : i18n_tr(L"重启 Aria2", L"Restart Aria2"));
+        AppendMenuW(menu, MF_STRING, IDM_STOP_ARIA2,
+                    i18n_tr(L"停止 Aria2", L"Stop Aria2"));
+    } else {
+        AppendMenuW(menu, MF_STRING, IDM_RESTART_ARIA2,
+                    i18n_tr(L"启动 Aria2", L"Start Aria2"));
+    }
+
     AppendMenuW(menu, MF_STRING, IDM_OPEN_APP_DIR,
                 i18n_tr(L"打开程序目录", L"Open Program Folder"));
 
@@ -169,7 +227,9 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                 log_open
                     ? i18n_tr(L"关闭日志窗口", L"Close Log Window")
                     : i18n_tr(L"查看运行日志 (aria2.log)", L"View Log (aria2.log)"));
-    AppendMenuW(menu, MF_STRING, IDM_CLEAR_LOG,
+    bool log_exists = win_file_exists(aria2_proc_active_log_path(proc));
+    AppendMenuW(menu, MF_STRING | (log_exists ? 0 : (MF_DISABLED | MF_GRAYED)),
+                IDM_CLEAR_LOG,
                 i18n_tr(L"清空日志 (aria2.log)", L"Clear Log (aria2.log)"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -185,12 +245,8 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     SetForegroundWindow(tray->hwnd);
 
     /*
-     * TPM_RETURNCMD keeps the selection synchronous instead of letting Windows
-     * dispatch WM_COMMAND from inside this call. Without it, choosing "Exit"
-     * runs shutdown_and_exit() -> DestroyWindow() while this frame is still
-     * alive, and the PostMessageW below would then target a destroyed window.
-     * Returning the command here means the caller's message loop runs it only
-     * after the menu is gone and this function has returned.
+     * TPM_RETURNCMD 让菜单选择先同步返回，再通过 PostMessage 交给主消息循环处理，
+     * 避免选「退出」时在 TrackPopupMenuEx 栈帧尚未返回前就 DestroyWindow。
      */
     UINT cmd = TrackPopupMenuEx(menu,
                                 TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
@@ -199,7 +255,7 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     DestroyMenu(menu);
 
     if (IsWindow(tray->hwnd)) {
-        /* Required by the shell so the menu closes when the user clicks elsewhere. */
+        /* Windows 托盘规范要求发送 WM_NULL，否则点击菜单外区域可能无法正确收起菜单。 */
         PostMessageW(tray->hwnd, WM_NULL, 0, 0);
         if (cmd != 0) {
             PostMessageW(tray->hwnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
@@ -218,6 +274,7 @@ void tray_cleanup(TrayState *tray) {
         Shell_NotifyIconW(NIM_DELETE, &nid);
         tray->icon_added = false;
     }
+    tray->last_state = TRAY_STATE_UNKNOWN;
     tray->icon_running = NULL;
     tray->icon_stopped = NULL;
 }

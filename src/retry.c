@@ -23,7 +23,7 @@ uint32_t aria2_retry_on_failure(Aria2Retry *r, bool *out_gave_up) {
 
     uint32_t delay = r->delay_ms;
     uint32_t next = r->delay_ms * 2U;
-    /* Guard the doubling against overflow before clamping. */
+    /* 防止翻倍时 uint32 溢出回绕后再做上限截断。 */
     r->delay_ms = (next < r->delay_ms || next > ARIA2_RETRY_MAX_DELAY_MS)
                       ? ARIA2_RETRY_MAX_DELAY_MS
                       : next;
@@ -45,8 +45,7 @@ bool aria2_retry_gave_up(const Aria2Retry *r) {
     return r && r->failures >= ARIA2_RETRY_MAX_FAILURES;
 }
 
-bool aria2_retry_rearm(Aria2Retry *r) {
-    if (!aria2_retry_gave_up(r)) return false;
-    aria2_retry_reset(r);
-    return true;
+bool aria2_retry_has_failures(const Aria2Retry *r) {
+    return r && r->failures > 0U;
 }
+

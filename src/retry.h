@@ -9,16 +9,18 @@ extern "C" {
 #endif
 
 /*
- * Restart policy for the aria2 child process, factored out of aria2_proc.c so
- * it can be exercised without Win32.
+ * Aria2 子进程异常重启退避策略（纯可移植状态机，零 Win32 依赖）
  *
- * The policy has three parts:
- *   - a start that survives ARIA2_RETRY_STABLE_MS is considered healthy and
- *     resets the budget;
- *   - otherwise each consecutive failure doubles the delay, capped at
- *     ARIA2_RETRY_MAX_DELAY_MS;
- *   - after ARIA2_RETRY_MAX_FAILURES consecutive failures the policy gives up
- *     and stops scheduling restarts until something re-arms it.
+ * 第一性原理设计：
+ * 为什么不能「一退出就立刻无限重启」？
+ * 如果 aria2.conf 写错了参数，aria2c 会在 10 毫秒内闪退；无限秒重启会瞬间打满
+ * CPU 和磁盘日志。因此重启策略由三条规则组成：
+ *   1. 健康重置：只要进程连续存活 >= ARIA2_RETRY_STABLE_MS（60 秒），就视为上次
+ *      运行正常，清零失败计数并恢复初始延迟；
+ *   2. 指数退避：短命闪退时，每次等待时间翻倍（1s -> 2s -> 4s -> 8s -> 16s），
+ *      上限为 ARIA2_RETRY_MAX_DELAY_MS（30 秒）；
+ *   3. 熔断停机：连续失败达到 ARIA2_RETRY_MAX_FAILURES（5 次）后自动停手，避免
+ *      无意义空转，直到用户修复 aria2.conf 或手动点击启动/重启。
  */
 
 #define ARIA2_RETRY_STABLE_MS       (60U * 1000U)
@@ -27,43 +29,37 @@ extern "C" {
 #define ARIA2_RETRY_MAX_FAILURES    5U
 
 typedef struct Aria2Retry {
-    uint32_t delay_ms;      /* delay to use for the next attempt */
-    uint32_t failures;      /* consecutive failures since the last healthy run */
+    uint32_t delay_ms;      /* 下一次重试前应等待的毫秒数 */
+    uint32_t failures;      /* 自上次健康运行以来的连续失败次数 */
 } Aria2Retry;
 
 void aria2_retry_init(Aria2Retry *r);
 
-/* Forget the failure history: the next attempt starts from the initial delay. */
+/* 清零失败记录，下次尝试从初始延迟重新开始。 */
 void aria2_retry_reset(Aria2Retry *r);
 
 /*
- * Record one failed attempt (process exited too early, or CreateProcess failed).
- * Returns the delay before the next attempt, or 0 when the budget is exhausted.
+ * 记录一次启动/运行失败（CreateProcess 失败或进程启动后过早退出）。
+ * 返回下一次重试前的等待毫秒数；若重试预算已耗尽，返回 0 并将 *out_gave_up 置 true。
  *
- * The exhausting failure still returns a delay: the last retry is worth making
- * after the longest backoff, so the budget is only reported as exhausted by the
- * *next* call, which returns 0 and sets *out_gave_up. That is the call a caller
- * acts on (it schedules nothing and reports once), so a failure that ends in
- * "auto-restart paused" is never announced while a restart is still pending.
+ * 设计要点：第 5 次失败仍会返回最后一次退避延迟（给它最后一次机会），
+ * 只有当这次尝试也失败后，*下一次*调用才会返回 0 并触发「已暂停自动重启」提示，
+ * 确保提示只在真正停止重试的那一刻弹出一次。
  */
 uint32_t aria2_retry_on_failure(Aria2Retry *r, bool *out_gave_up);
 
 /*
- * Record that the process ran for `uptime_ms`. A run at or beyond
- * ARIA2_RETRY_STABLE_MS clears the history and asks for an immediate restart;
- * a shorter run counts as a failure and returns the backoff delay.
+ * 记录子进程本次存活时长 uptime_ms：
+ *   - >= 60 秒：重置历史并返回初始延迟（1 秒后重启）；
+ *   - <  60 秒：按一次失败计入指数退避。
  */
 uint32_t aria2_retry_on_exit(Aria2Retry *r, uint64_t uptime_ms, bool *out_gave_up);
 
-/* True once the budget is exhausted and restarts are suspended. */
+/* 是否已经触发熔断（达到最大连续失败次数）。 */
 bool aria2_retry_gave_up(const Aria2Retry *r);
 
-/*
- * Clear the give-up latch so a repaired configuration can be retried. Returns
- * true only when the latch was actually set, so callers do not restart a
- * healthy process just because a file changed.
- */
-bool aria2_retry_rearm(Aria2Retry *r);
+/* 是否正处于失败退避或已熔断状态（failures > 0）。 */
+bool aria2_retry_has_failures(const Aria2Retry *r);
 
 #ifdef __cplusplus
 }

@@ -19,8 +19,8 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 # ---------------------------------------------------------------------------
-# The application itself (Windows only; the unit tests below build everywhere,
-# which is what lets the Linux CI job exercise the portable parsing code).
+# 主程序（仅 Windows 目标；下方的可移植单元测试可在任意宿主平台编译运行，
+# 以便 Linux CI 用 ASan/UBSan 持续验证核心解析与协议逻辑）。
 # ---------------------------------------------------------------------------
 if(WIN32)
     add_executable(Aria2Manager WIN32
@@ -32,6 +32,7 @@ if(WIN32)
         src/tracker_updater.c
         src/conf_text.c
         src/retry.c
+        src/rpc_proto.c
         src/text_util.c
         src/shell_open.c
         src/tray.c
@@ -81,27 +82,26 @@ if(WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
-# Unit tests: `cmake --build <dir> && ctest --test-dir <dir> --output-on-failure`
+# 可移植单元测试：cmake -B build-tests && cmake --build build-tests && ctest --test-dir build-tests --output-on-failure
 # ---------------------------------------------------------------------------
-#
-# The tests only cover the portable modules, so they are built on the host. A
-# cross build (CMAKE_CROSSCOMPILING) would produce Windows binaries that this
-# machine cannot run, and CI asks for the product only; gating them here keeps
-# `-DARIA2_BUILD_TESTS=OFF` and plain cross builds from compiling them at all.
 option(ARIA2_BUILD_TESTS "Build the portable unit tests" ON)
 
 if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     enable_testing()
 
-    # Each test links exactly the one portable module it covers.
-    foreach(_mod conf_text retry text_util)
-        add_executable(test_${_mod} tests/test_${_mod}.c src/${_mod}.c)
-        target_compile_definitions(test_${_mod} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    function(aria2_add_unit_test name)
+        add_executable(test_${name} tests/test_${name}.c ${ARGN})
+        target_compile_definitions(test_${name} PRIVATE _CRT_SECURE_NO_WARNINGS)
         if(MSVC)
-            target_compile_options(test_${_mod} PRIVATE /W4)
+            target_compile_options(test_${name} PRIVATE /utf-8 /W4)
         else()
-            target_compile_options(test_${_mod} PRIVATE -Wall -Wextra)
+            target_compile_options(test_${name} PRIVATE -Wall -Wextra)
         endif()
-        add_test(NAME ${_mod} COMMAND test_${_mod})
-    endforeach()
+        add_test(NAME ${name} COMMAND test_${name})
+    endfunction()
+
+    aria2_add_unit_test(conf_text src/conf_text.c)
+    aria2_add_unit_test(retry     src/retry.c)
+    aria2_add_unit_test(rpc_proto src/rpc_proto.c src/conf_text.c)
+    aria2_add_unit_test(text_util src/text_util.c)
 endif()

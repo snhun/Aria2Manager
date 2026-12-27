@@ -8,9 +8,9 @@
 /* Initial de-duplication capacity; the set doubles as the load factor rises. */
 #define TRACKER_HASH_SLOTS      1024U
 
-/* Length-bounded UTF-8 BOM test shared by the raw-buffer parsing paths. */
-static bool has_utf8_bom(const char *s, size_t len) {
-    return len >= 3 &&
+/* 长度受限的 UTF-8 BOM (EF BB BF) 检测，供配置解析与日志查看器共用。 */
+bool aria2_has_utf8_bom(const char *s, size_t len) {
+    return s && len >= 3 &&
            (unsigned char)s[0] == 0xEF &&
            (unsigned char)s[1] == 0xBB &&
            (unsigned char)s[2] == 0xBF;
@@ -48,7 +48,7 @@ static int split_line_n_status(const char *line, size_t line_len,
     if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return 0;
 
     const char *end = line + line_len;
-    if (has_utf8_bom(line, line_len)) line += 3;
+    if (aria2_has_utf8_bom(line, line_len)) line += 3;
 
     while (line < end && (*line == ' ' || *line == '\t')) line++;
     if (line >= end || *line == '#') return 0;
@@ -113,7 +113,7 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
     if (!end) end = text + len;
 
     const char *p = text;
-    if (has_utf8_bom(text, (size_t)(end - text))) p += 3;
+    if (aria2_has_utf8_bom(text, (size_t)(end - text))) p += 3;
 
     char key[64];
     char val[ARIA2_CONF_PATH_MAX];
@@ -175,6 +175,12 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                 } else {
                     out->input_file[0] = '\0';
                 }
+            } else if (aria2_conf_key_equals(key, "save-session")) {
+                if (val[0] != '\0') {
+                    copy_field(out->save_session, sizeof(out->save_session), val);
+                } else {
+                    out->save_session[0] = '\0';
+                }
             }
         } else if (split_rc < 0) {
             /* An oversized later occurrence still overrides and drops an earlier
@@ -188,6 +194,8 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                 out->download_dir[0] = '\0';
             } else if (aria2_conf_key_equals(key, "input-file")) {
                 out->input_file[0] = '\0';
+            } else if (aria2_conf_key_equals(key, "save-session")) {
+                out->save_session[0] = '\0';
             }
         }
 
@@ -274,23 +282,49 @@ bool aria2_conf_key_equals(const char *key, const char *name) {
     return *key == '\0' && *name == '\0';
 }
 
+static bool is_bt_tracker_scheme(const char *s, size_t len) {
+    static const char *const kSchemes[] = { "http", "https", "udp", "ws", "wss" };
+    for (size_t i = 0; i < sizeof(kSchemes) / sizeof(kSchemes[0]); ++i) {
+        const char *ref = kSchemes[i];
+        size_t rlen = strlen(ref);
+        if (len != rlen) continue;
+        bool match = true;
+        for (size_t k = 0; k < rlen; ++k) {
+            if (tolower((unsigned char)s[k]) != (unsigned char)ref[k]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+/*
+ * 严格校验单条 BT Tracker URI：
+ *   1. 仅放行 Aria2 实际支持的 5 种 Tracker 协议（http/https/udp/ws/wss）；
+ *   2. 拒绝控制字符及 HTML/脚本常见非法字符（" ' < > \ `），防止镜像返回
+ *      HTTP 200 的 CDN 质询页或门户劫持 HTML 时把网页碎片误判为合法 Tracker；
+ *   3. 要求 "://" 后紧跟非分隔符主机字符。
+ */
 static bool is_valid_tracker_token(const char *tok, size_t tok_len) {
     size_t sep = 0;
     for (size_t k = 0; k < tok_len; ++k) {
         unsigned char c = (unsigned char)tok[k];
-        if (c < 0x21 || c == 0x7F) return false;
+        if (c < 0x21 || c == 0x7F ||
+            c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\' || c == '`') {
+            return false;
+        }
         if (sep == 0 && k + 2 < tok_len && tok[k] == ':' && tok[k + 1] == '/' && tok[k + 2] == '/') {
             sep = k;
         }
     }
-    if (sep == 0 || sep + 3 >= tok_len || !isalpha((unsigned char)tok[0])) {
+    if (sep == 0 || sep + 3 >= tok_len || !is_bt_tracker_scheme(tok, sep)) {
         return false;
     }
-    for (size_t k = 1; k < sep; ++k) {
-        unsigned char c = (unsigned char)tok[k];
-        if (!isalnum(c) && c != '+' && c != '-' && c != '.') {
-            return false;
-        }
+    unsigned char host0 = (unsigned char)tok[sep + 3];
+    if (host0 == '/' || host0 == ':' || host0 == '?' || host0 == '#') {
+        return false;
     }
     return true;
 }
@@ -403,7 +437,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
 
     size_t out_len = 0;
     size_t count = 0;
-    size_t i = has_utf8_bom(raw, raw_len) ? 3 : 0;
+    size_t i = aria2_has_utf8_bom(raw, raw_len) ? 3 : 0;
     bool at_line_start = true;
 
     while (i < raw_len) {
@@ -528,6 +562,7 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     size_t eol_len = (eol[0] == '\r') ? 2 : 1;
 
     const char *p = conf_text;
+    /* 短路求值确保在 0/1/2 字节短串上不会越过 '\0' 越界读取。 */
     if ((unsigned char)p[0] == 0xEF &&
         (unsigned char)p[1] == 0xBB &&
         (unsigned char)p[2] == 0xBF) {

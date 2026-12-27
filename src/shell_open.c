@@ -1,4 +1,5 @@
 #include "shell_open.h"
+#include "win_io.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -12,7 +13,7 @@ void shell_open_path(const WCHAR *path) {
     if (n == 0 || n >= MAX_PATH) return;
 
     WCHAR explorer_exe[MAX_PATH + 16];
-    const WCHAR *sep = (win_dir[n - 1] == L'\\') ? L"" : L"\\";
+    const WCHAR *sep = win_path_sep(win_dir);
     int n1 = _snwprintf(explorer_exe, sizeof(explorer_exe) / sizeof(WCHAR), L"%ls%lsexplorer.exe", win_dir, sep);
     if (n1 < 0 || (size_t)n1 >= sizeof(explorer_exe) / sizeof(WCHAR)) return;
 

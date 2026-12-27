@@ -15,6 +15,7 @@
 #include "shell_open.h"
 #include "tracker_updater.h"
 #include "tray.h"
+#include "win_io.h"
 
 #define IDLE_MEM_TRIM_DELAY_MS  5000UL
 #define TRAY_RETRY_INTERVAL_MS  1500UL
@@ -102,7 +103,7 @@ static void after_start_attempt(HWND hwnd, bool started) {
         schedule_start_retry_or_report(hwnd);
     }
     ensure_child_supervision(hwnd);
-    tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+    tray_update_status(&g_app.tray, &g_app.proc);
     log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
 }
 
@@ -128,6 +129,13 @@ static void show_startup_notice_once(void) {
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
                           dump_msg, true);
+    } else if (!aria2_proc_is_running(&g_app.proc) && !win_file_exists(g_app.proc.aria2_exe)) {
+        /* 第一性原理：缺少核心可执行文件时立即告知用户，避免静默等待 31 秒退避耗尽。 */
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"未找到 aria2c.exe", L"aria2c.exe Not Found"),
+                          i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“重启 Aria2”。",
+                                  L"aria2c.exe is missing from the app folder. Place it next to this program and click Restart Aria2."),
+                          true);
     } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
         /* Without RPC the process can only be killed on exit, which may lose the
            unsaved part of aria2.session - worth saying once per run. */
@@ -207,7 +215,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (!g_app.cleaned_up) {
             KillTimer(hwnd, IDT_TRAY_RETRY);
             g_app.tray_retry_count = 0;
-            if (tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+            if (tray_add_or_restore(&g_app.tray, &g_app.proc)) {
                 show_startup_notice_once();
             } else {
                 SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
@@ -236,6 +244,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         schedule_idle_mem_trim(hwnd);
         return 0;
 
+    case WM_APP_ALREADY_RUNNING:
+        if (g_app.cleaned_up) return 0;
+        if (!g_app.tray.icon_added) {
+            tray_add_or_restore(&g_app.tray, &g_app.proc);
+        }
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"Aria2 管理器已在运行", L"Aria2 Manager Already Running"),
+                          i18n_tr(L"程序已在系统托盘后台运行，右键托盘图标可打开菜单。",
+                                  L"Already running in the system tray. Right-click the tray icon to open the menu."),
+                          false);
+        schedule_idle_mem_trim(hwnd);
+        return 0;
+
     case WM_APP_CONF_CHANGED:
         if (g_app.cleaned_up) return 0;
         /* Re-stat only: the cache reloads itself when mtime/size actually moved. */
@@ -248,11 +269,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
          * until they notice and click Restart - the retry loop was supposed to
          * cover this.
          */
-        if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_rearm_if_gave_up(&g_app.proc)) {
+        if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_should_retry_on_conf_change(&g_app.proc)) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
         } else {
+            tray_update_status(&g_app.tray, &g_app.proc);
             log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
         }
         schedule_idle_mem_trim(hwnd);
@@ -262,7 +284,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (g_app.cleaned_up) return 0;
         bool gave_up = false;
         DWORD delay_ms = aria2_proc_on_exited(&g_app.proc, wparam, &gave_up);
-        tray_update_status(&g_app.tray, aria2_proc_is_running(&g_app.proc));
+        tray_update_status(&g_app.tray, &g_app.proc);
         if (delay_ms > 0) {
             SetTimer(hwnd, IDT_RESTART_BACKOFF, delay_ms, NULL);
         } else if (gave_up) {
@@ -306,6 +328,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 /* Only clear stale flag if the file on disk still matches what we wrote. */
                 aria2_proc_mark_conf_applied(&g_app.proc);
             }
+            tray_update_status(&g_app.tray, &g_app.proc);
             tray_show_balloon(&g_app.tray,
                               i18n_tr(L"BT Tracker 更新成功", L"BT Trackers Updated"),
                               msg_buf, false);
@@ -360,7 +383,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             if (g_app.cleaned_up) {
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
-            } else if (tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+            } else if (tray_add_or_restore(&g_app.tray, &g_app.proc)) {
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
                 show_startup_notice_once();
@@ -381,10 +404,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             break;
         }
         case IDM_EDIT_CONFIG: {
-            DWORD attr = (g_app.proc.conf_path[0] != L'\0')
-                             ? GetFileAttributesW(g_app.proc.conf_path)
-                             : INVALID_FILE_ATTRIBUTES;
-            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (win_file_exists(g_app.proc.conf_path)) {
                 shell_open_path(g_app.proc.conf_path);
             } else {
                 tray_show_balloon(&g_app.tray,
@@ -433,6 +453,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_restart(&g_app.proc));
+            break;
+
+        case IDM_STOP_ARIA2:
+            KillTimer(hwnd, IDT_RESTART_BACKOFF);
+            KillTimer(hwnd, IDT_CHILD_POLL);
+            aria2_proc_stop_manual(&g_app.proc);
+            tray_update_status(&g_app.tray, &g_app.proc);
             break;
 
         case IDM_TOGGLE_LOG_VIEWER:
@@ -538,12 +565,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     HANDLE mutex = CreateMutexW(NULL, TRUE, kMutexName);
     DWORD mutex_err = GetLastError();
-    if (mutex && mutex_err == ERROR_ALREADY_EXISTS) {
-        CloseHandle(mutex);
-        return 0;
-    }
-    if (!mutex && mutex_err == ERROR_ACCESS_DENIED) {
-        /* Another instance (e.g. elevated) already owns the mutex. */
+    if ((mutex && mutex_err == ERROR_ALREADY_EXISTS) ||
+        (!mutex && mutex_err == ERROR_ACCESS_DENIED)) {
+        /* 通知已运行的实例弹出托盘提示，避免用户重复双击时毫无反馈。 */
+        HWND existing = FindWindowW(kWindowClass, NULL);
+        if (existing) {
+            PostMessageW(existing, WM_APP_ALREADY_RUNNING, 0, 0);
+        }
+        if (mutex) CloseHandle(mutex);
         return 0;
     }
 
@@ -580,6 +609,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     crash_handler_install(g_app.proc.base_dir);
 
     tray_init(&g_app.tray, hwnd, hinst);
+    /*
+     * 当用户以管理员权限运行本程序时，UIPI 默认拦截来自普通权限 Explorer（重启后
+     * 广播 TaskbarCreated）或非提权第二实例（WM_APP_ALREADY_RUNNING）的消息；
+     * 显式放行这两条无害通知可确保提权场景下托盘恢复与重复启动提醒同样可靠。
+     */
+    ChangeWindowMessageFilterEx(hwnd, WM_APP_ALREADY_RUNNING, MSGFLT_ALLOW, NULL);
+    if (g_app.tray.taskbar_created_msg != 0) {
+        ChangeWindowMessageFilterEx(hwnd, g_app.tray.taskbar_created_msg, MSGFLT_ALLOW, NULL);
+    }
 
     /*
      * Start aria2 before the icon so the icon reflects the real state, but do
@@ -593,7 +631,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     /* Ask again rather than trusting the start result: aria2 may already have
        failed, and the icon should not claim more than the process handle does. */
-    if (tray_add_or_restore(&g_app.tray, aria2_proc_is_running(&g_app.proc))) {
+    if (tray_add_or_restore(&g_app.tray, &g_app.proc)) {
         show_startup_notice_once();
     } else {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
@@ -606,6 +644,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     MSG msg = {0};
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (log_viewer_handle_message(&g_app.log_viewer, &msg)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

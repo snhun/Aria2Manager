@@ -63,4 +63,13 @@ void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_is_open(const LogViewer *lv);
 
+/*
+ * 在主消息循环 TranslateMessage 之前拦截日志窗口的快捷键：
+ *   - Ctrl+A：全选日志（弥补 Win32 原生多行 EDIT 控件不支持 Ctrl+A 的历史缺陷）
+ *   - Esc：关闭日志窗口并立即释放缓冲内存
+ *   - F5：立刻刷新日志而不必等待 1 秒定时器
+ * 若消息已消费返回 true，主循环直接跳过后续派发。
+ */
+bool log_viewer_handle_message(LogViewer *lv, const MSG *msg);
+
 #endif /* ARIA2_LOG_VIEWER_H */

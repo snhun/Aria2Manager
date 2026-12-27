@@ -75,6 +75,17 @@ static void test_tracker_sanitizer_and_conf_updater(void) {
     assert(count == 3);
     assert(strcmp(clean, "udp://tracker1.example:80/announce,https://tracker2.example/announce,wss://tracker3.example/ws") == 0);
 
+    /* Reject non-BT schemes, empty host, and HTML challenge/portal fragments. */
+    const char *html_junk =
+        "<!DOCTYPE html><html><body>"
+        "<script src=\"https://cdn.example/c.js\"></script>"
+        "ftp://files.example/a javascript://void(0) http:///nohost "
+        "https://bad.example/a\"b https://bad.example/<tag>"
+        "</body></html>";
+    char junk_clean[128];
+    assert(aria2_sanitize_trackers(html_junk, strlen(html_junk), junk_clean, sizeof(junk_clean)) == 0);
+    assert(junk_clean[0] == '\0');
+
     /* Stress test O(N) hash table + overflow fallback (900 unique + 200 duplicates) */
     size_t big_cap = 96 * 1024;
     char *big_raw = (char *)malloc(big_cap);
@@ -248,6 +259,12 @@ static void test_bom_short_buffers(void) {
     assert(aria2_sanitize_trackers("\xEF", 1, out, sizeof(out)) == 0);
     assert(aria2_sanitize_trackers("\xEF\xBB", 2, out, sizeof(out)) == 0);
     assert(aria2_sanitize_trackers("\xEF\xBB\xBF" "udp://a.example:80/x", 22, out, sizeof(out)) == 1);
+
+    /* Direct aria2_has_utf8_bom boundary checks. */
+    assert(!aria2_has_utf8_bom(NULL, 3));
+    assert(!aria2_has_utf8_bom("\xEF\xBB", 2));
+    assert(aria2_has_utf8_bom("\xEF\xBB\xBF", 3));
+    assert(!aria2_has_utf8_bom("abc", 3));
 }
 
 static void test_tracker_dedup_across_growth(void) {
@@ -343,6 +360,7 @@ static void test_parse_settings(void) {
         "dir=D:/Downloads\r\n"
         "log=aria2.log\r\n"
         "input-file=aria2.session\r\n"
+        "save-session=sessions/aria2.session\r\n"
         "enable-rpc=true\r\n"
         "rpc-secret=s3cr3t\r\n"
         "rpc-listen-port=6801\r\n";
@@ -355,6 +373,7 @@ static void test_parse_settings(void) {
     assert(strcmp(st.log_path, "aria2.log") == 0);
     assert(strcmp(st.download_dir, "D:/Downloads") == 0);
     assert(strcmp(st.input_file, "aria2.session") == 0);
+    assert(strcmp(st.save_session, "sessions/aria2.session") == 0);
 
     /* `log=-` means "no log file" and must not be taken as a path. */
     const char *no_log = "log=-\r\nenable-rpc=false\r\n";

@@ -3,6 +3,7 @@
 #include "sys_dll.h"
 #include "conf_text.h"
 #include "version.h"
+#include "win_io.h"
 
 #include <winhttp.h>
 #include <stdio.h>
@@ -19,8 +20,23 @@
 #define LOCAL_WINHTTP_PROTO_TLS1_2          0x00000800UL
 #define LOCAL_WINHTTP_PROTO_TLS1_3          0x00002000UL
 
-#define TRACKER_HOST                        L"cf.trackerslist.com"
-#define TRACKER_PATH                        L"/all_aria2.txt"
+/*
+ * 多镜像源回退列表（第一性原理：单源易受区域网络波动或 CDN 故障影响，
+ * 且 HTTP 200 不等于内容有效——如 CDN 质询页或门户劫持会返回 HTML）。
+ * 按顺序尝试，每个镜像的正文在循环内立即经 aria2_sanitize_trackers() 校验，
+ * 仅当提取出至少 1 条合法 Tracker 时才停止回退；主源正常时零额外开销，
+ * 每次切换前均检查取消标志。
+ */
+typedef struct TrackerMirror {
+    const WCHAR *host;
+    const WCHAR *path;
+} TrackerMirror;
+
+static const TrackerMirror kTrackerMirrors[] = {
+    { L"cf.trackerslist.com",    L"/all_aria2.txt" },
+    { L"fastly.jsdelivr.net",    L"/gh/XIU2/TrackersListCollection/all_aria2.txt" },
+    { L"raw.githubusercontent.com", L"/XIU2/TrackersListCollection/master/all_aria2.txt" },
+};
 #define MAX_TRACKER_BYTES                   (256 * 1024)
 /* Shutdown budget: the worker's own WinHTTP timeouts total 10 s, but the UI
    thread must not block that long on exit. Whatever is still running then is
@@ -30,6 +46,11 @@
    message right before `return 0`, so a 0 ms check often races its teardown
    and leaves the handle open until the next update or exit. */
 #define TRACKER_REAP_WAIT_MS                50UL
+/* 后台抓包与写配置仅需轻量栈空间，显式预约 256 KB 代替默认 1 MB 以降低虚拟内存占用。 */
+#define TRACKER_WORKER_STACK_BYTES          (256U * 1024U)
+#ifndef STACK_SIZE_PARAM_IS_A_RESERVATION
+#define STACK_SIZE_PARAM_IS_A_RESERVATION   0x00010000UL
+#endif
 
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL      (WINAPI *PFN_WinHttpSetTimeouts)(HINTERNET, int, int, int, int);
@@ -119,33 +140,9 @@ void tracker_updater_cancel(void) {
     }
 }
 
-static bool read_file_exact(HANDLE hfile, char *buf, DWORD to_read) {
-    DWORD total = 0;
-    while (total < to_read) {
-        DWORD chunk = 0;
-        if (!ReadFile(hfile, buf + total, to_read - total, &chunk, NULL) || chunk == 0) {
-            return false;
-        }
-        total += chunk;
-    }
-    return true;
-}
-
-static bool write_file_exact(HANDLE hfile, const char *buf, DWORD to_write) {
-    DWORD total = 0;
-    while (total < to_write) {
-        DWORD chunk = 0;
-        if (!WriteFile(hfile, buf + total, to_write - total, &chunk, NULL) || chunk == 0) {
-            return false;
-        }
-        total += chunk;
-    }
-    return true;
-}
-
-static bool fetch_https_text(char **out_buf, size_t *out_len) {
-    *out_buf = NULL;
-    *out_len = 0;
+static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
+    *out_clean = NULL;
+    *out_count = 0;
 
     if (is_aborted()) return false;
 
@@ -187,9 +184,10 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
     }
     if (!hsession) goto cleanup;
 
-    pTimeouts(hsession, 5000, 8000, 8000, 10000);
+    /* 单镜像超时控制在 4s 解析 / 5s 连接 / 5s 发送 / 8s 接收，兼顾响应速度与容错。 */
+    pTimeouts(hsession, 4000, 5000, 5000, 8000);
 
-    /* Explicitly enable TLS 1.2/1.3 so Windows 7 can negotiate HTTPS reliably */
+    /* 显式开启 TLS 1.2/1.3，确保 Windows 7 也能正常握手现代 HTTPS 镜像。 */
     if (pSetOpt) {
         DWORD protos = LOCAL_WINHTTP_PROTO_TLS1_2 | LOCAL_WINHTTP_PROTO_TLS1_3;
         if (!pSetOpt(hsession, LOCAL_WINHTTP_OPT_SECURE_PROTOCOLS, &protos, sizeof(protos))) {
@@ -198,87 +196,118 @@ static bool fetch_https_text(char **out_buf, size_t *out_len) {
         }
     }
 
-    if (is_aborted()) goto cleanup;
+    const size_t mirror_count = sizeof(kTrackerMirrors) / sizeof(kTrackerMirrors[0]);
+    for (size_t m = 0; m < mirror_count && !ok && !is_aborted(); ++m) {
+        hconnect = pConnect(hsession, kTrackerMirrors[m].host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!hconnect || is_aborted()) {
+            if (hconnect) { pClose(hconnect); hconnect = NULL; }
+            continue;
+        }
 
-    hconnect = pConnect(hsession, TRACKER_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hconnect || is_aborted()) goto cleanup;
+        hreq = pOpenReq(hconnect, L"GET", kTrackerMirrors[m].path,
+                        NULL, WINHTTP_NO_REFERER,
+                        WINHTTP_DEFAULT_ACCEPT_TYPES,
+                        WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
+        if (!hreq) {
+            pClose(hconnect);
+            hconnect = NULL;
+            continue;
+        }
 
-    hreq = pOpenReq(hconnect, L"GET", TRACKER_PATH,
-                    NULL, WINHTTP_NO_REFERER,
-                    WINHTTP_DEFAULT_ACCEPT_TYPES,
-                    WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH);
-    if (!hreq) goto cleanup;
+        /* Win 8.1+ 请求 gzip/deflate 自动解压（传输体积减少约 75%），Win 7 静默忽略。 */
+        if (pSetOpt) {
+            DWORD decomp = LOCAL_WINHTTP_DECOMP_GZIP_DEFLATE;
+            pSetOpt(hreq, LOCAL_WINHTTP_OPT_DECOMPRESSION, &decomp, sizeof(decomp));
+        }
 
-    /* Ask for gzip/deflate on Win 8.1+ (~75% smaller transfer); ignored on Win 7. */
-    if (pSetOpt) {
-        DWORD decomp = LOCAL_WINHTTP_DECOMP_GZIP_DEFLATE;
-        pSetOpt(hreq, LOCAL_WINHTTP_OPT_DECOMPRESSION, &decomp, sizeof(decomp));
-    }
+        if (!is_aborted() &&
+            pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                     WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            !is_aborted() &&
+            pRecvResp(hreq, NULL)) {
 
-    if (!is_aborted() &&
-        pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        !is_aborted() &&
-        pRecvResp(hreq, NULL)) {
+            DWORD status = 0;
+            DWORD status_sz = sizeof(status);
+            BOOL got_status = pQueryHdr(hreq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
 
-        DWORD status = 0;
-        DWORD status_sz = sizeof(status);
-        BOOL got_status = pQueryHdr(hreq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX);
-
-        if (got_status && status == 200) {
-            size_t cap = 16384;
-            size_t len = 0;
-            bool overflow = false;
-            bool read_err = false;
-            char *buf = (char *)malloc(cap);
-            if (buf) {
-                DWORD avail = 0;
-                while (!is_aborted()) {
-                    if (!pQueryAv(hreq, &avail)) {
-                        read_err = true;
-                        break;
-                    }
-                    if (avail == 0) {
-                        break;
-                    }
-                    if ((size_t)avail > MAX_TRACKER_BYTES - 1 - len) {
-                        overflow = true;
-                        break;
-                    }
-                    if (len + (size_t)avail + 1 > cap) {
-                        size_t new_cap = cap * 2;
-                        while (new_cap < len + (size_t)avail + 1) new_cap *= 2;
-                        if (new_cap > MAX_TRACKER_BYTES) new_cap = MAX_TRACKER_BYTES;
-                        char *nb = (char *)realloc(buf, new_cap);
-                        if (!nb) {
-                            free(buf);
-                            buf = NULL;
+            if (got_status && status == 200) {
+                size_t cap = 16384;
+                char *buf = (char *)malloc(cap);
+                if (buf) {
+                    size_t len = 0;
+                    bool overflow = false;
+                    bool read_err = false;
+                    DWORD avail = 0;
+                    while (!is_aborted()) {
+                        if (!pQueryAv(hreq, &avail)) {
+                            read_err = true;
                             break;
                         }
-                        buf = nb;
-                        cap = new_cap;
+                        if (avail == 0) {
+                            break;
+                        }
+                        if ((size_t)avail > MAX_TRACKER_BYTES - 1 - len) {
+                            overflow = true;
+                            break;
+                        }
+                        if (len + (size_t)avail + 1 > cap) {
+                            size_t new_cap = cap * 2;
+                            while (new_cap < len + (size_t)avail + 1) new_cap *= 2;
+                            if (new_cap > MAX_TRACKER_BYTES) new_cap = MAX_TRACKER_BYTES;
+                            char *nb = (char *)realloc(buf, new_cap);
+                            if (!nb) {
+                                free(buf);
+                                buf = NULL;
+                                break;
+                            }
+                            buf = nb;
+                            cap = new_cap;
+                        }
+                        DWORD read_bytes = 0;
+                        if (!pReadData(hreq, buf + len, avail, &read_bytes)) {
+                            read_err = true;
+                            break;
+                        }
+                        if (read_bytes == 0) {
+                            break;
+                        }
+                        len += read_bytes;
                     }
-                    DWORD read_bytes = 0;
-                    if (!pReadData(hreq, buf + len, avail, &read_bytes)) {
-                        read_err = true;
-                        break;
+                    if (!is_aborted() && !overflow && !read_err && buf && len > 0) {
+                        buf[len] = '\0';
+                        /*
+                         * 净化后的列表永远不长于原始正文（只做子集提取与分隔符折叠），
+                         * 立即在镜像循环内校验：若镜像返回了 HTTP 200 的 HTML 拦截页，
+                         * count == 0 会释放缓冲并自动回退到下一个镜像。
+                         */
+                        char *clean = (char *)malloc(len + 1);
+                        if (clean) {
+                            size_t count = aria2_sanitize_trackers(buf, len, clean, len + 1);
+                            free(buf);
+                            buf = NULL;
+                            if (count > 0) {
+                                *out_clean = clean;
+                                *out_count = count;
+                                ok = true;
+                            } else {
+                                free(clean);
+                            }
+                        } else {
+                            free(buf);
+                            buf = NULL;
+                        }
+                    } else {
+                        free(buf);
                     }
-                    if (read_bytes == 0) {
-                        break;
-                    }
-                    len += read_bytes;
-                }
-                if (!is_aborted() && !overflow && !read_err && buf && len > 0) {
-                    buf[len] = '\0';
-                    *out_buf = buf;
-                    *out_len = len;
-                    ok = true;
-                } else {
-                    free(buf);
                 }
             }
         }
+
+        pClose(hreq);
+        hreq = NULL;
+        pClose(hconnect);
+        hconnect = NULL;
     }
 
 cleanup:
@@ -343,7 +372,8 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
             CloseHandle(hfile);
             return false;
         }
-        if (!read_file_exact(hfile, old_conf, (DWORD)fsize)) {
+        DWORD read_got = 0;
+        if (!win_read_file_exact(hfile, old_conf, (DWORD)fsize, &read_got) || read_got != (DWORD)fsize) {
             free(old_conf);
             CloseHandle(hfile);
             return false;
@@ -396,7 +426,7 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
         free(new_conf);
         return false;
     }
-    bool wrote = write_file_exact(htmp, new_conf, (DWORD)new_len);
+    bool wrote = win_write_file_exact(htmp, new_conf, (DWORD)new_len);
     if (wrote) {
         FlushFileBuffers(htmp);
     }
@@ -446,43 +476,25 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
     WPARAM status = TRACKER_UPDATE_FAILED;
     size_t tracker_count = 0;
 
-    char *raw = NULL;
-    size_t raw_len = 0;
-    bool fetched = fetch_https_text(&raw, &raw_len);
-    if (fetched && !is_aborted()) {
-        /*
-         * The sanitized list is never longer than the raw feed: it is a subset
-         * of it with the separators collapsed, so one buffer of the same size
-         * is enough. (It used to be allocated twice and then both copies were
-         * held at once.)
-         */
-        char *clean = (char *)malloc(raw_len + 1);
-        if (clean) {
-            tracker_count = aria2_sanitize_trackers(raw, raw_len, clean, raw_len + 1);
-            free(raw);
-            raw = NULL;
-
-            if (tracker_count > 0 && !is_aborted()) {
-                bool no_conf = false;
-                bool conf_untouched = false;
-                if (write_updated_conf_atomic(job, clean, &no_conf, &conf_untouched) && !is_aborted()) {
-                    bool rpc_ok = job->can_rpc &&
-                                  aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
-                    if (rpc_ok) {
-                        status = (job->conf_was_clean && conf_untouched)
-                                     ? TRACKER_UPDATE_APPLIED
-                                     : TRACKER_UPDATE_APPLIED_STALE;
-                    } else {
-                        status = TRACKER_UPDATE_CONF_ONLY;
-                    }
-                } else if (no_conf) {
-                    status = TRACKER_UPDATE_NO_CONF;
-                }
+    char *clean = NULL;
+    if (fetch_and_sanitize_trackers(&clean, &tracker_count) && tracker_count > 0 && !is_aborted()) {
+        bool no_conf = false;
+        bool conf_untouched = false;
+        if (write_updated_conf_atomic(job, clean, &no_conf, &conf_untouched) && !is_aborted()) {
+            bool rpc_ok = job->can_rpc &&
+                          aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
+            if (rpc_ok) {
+                status = (job->conf_was_clean && conf_untouched)
+                             ? TRACKER_UPDATE_APPLIED
+                             : TRACKER_UPDATE_APPLIED_STALE;
+            } else {
+                status = TRACKER_UPDATE_CONF_ONLY;
             }
-            free(clean);
+        } else if (no_conf) {
+            status = TRACKER_UPDATE_NO_CONF;
         }
     }
-    free(raw);
+    free(clean);
 
     HWND hwnd = job->notify_hwnd;
     free(job);
@@ -548,7 +560,7 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     wcsncpy(job->conf_path, proc->conf_path, MAX_PATH - 1);
     job->conf_path[MAX_PATH - 1] = L'\0';
 
-    HANDLE hthread = CreateThread(NULL, 0, tracker_worker_proc, job, 0, NULL);
+    HANDLE hthread = CreateThread(NULL, TRACKER_WORKER_STACK_BYTES, tracker_worker_proc, job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!hthread) {
         free(job);
         InterlockedExchange(&g_updating, 0);

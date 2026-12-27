@@ -2,8 +2,10 @@
 #include "i18n.h"
 #include "resource.h"
 #include "shell_open.h"
+#include "conf_text.h"
 #include "sys_dll.h"
 #include "text_util.h"
+#include "win_io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +24,8 @@
 #define LOG_BTN_OPEN_ID         3002
 #define LOG_BTN_END_ID          3003
 #define LOG_BTN_COPY_ID         3004
+#define LOG_BTN_REFRESH_ID      3005
+#define LOG_BTN_SELECT_ALL_ID   3006
 
 /* Layout metrics expressed in 96-DPI units */
 #define LOG_PAD_DU              8
@@ -40,12 +44,6 @@ static bool g_class_registered = false;
 static int scale_du(int value, int dpi) {
     if (dpi <= 0) dpi = 96;
     return MulDiv(value, dpi, 96);
-}
-
-static bool file_exists_w(const WCHAR *path) {
-    if (!path || path[0] == L'\0') return false;
-    DWORD attr = GetFileAttributesW(path);
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -218,12 +216,18 @@ static uint64_t fnv1a_64(const char *data, size_t len) {
 /* Log tail engine                                                            */
 /* ------------------------------------------------------------------------- */
 
+static void sync_menu_state(LogViewer *lv, bool file_exists);
+
 static void reset_placeholder(LogViewer *lv, const WCHAR *placeholder) {
     lv->line_num = 1;
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->follow = true;
     SetWindowTextW(lv->edit_hwnd, placeholder);
+    /* 状态机单一事实来源：一旦切回占位提示，立刻同步置灰“全选/复制全部”。 */
+    if (lv->menu_file_state >= 0) {
+        sync_menu_state(lv, (lv->menu_file_state & 1) != 0);
+    }
 }
 
 /*
@@ -269,13 +273,17 @@ static void reset_viewer_state(LogViewer *lv) {
 
 static void sync_menu_state(LogViewer *lv, bool file_exists) {
     if (!lv || !lv->hwnd) return;
-    int want = file_exists ? 1 : 0;
+    bool has_content = lv->has_real_content;
+    int want = (file_exists ? 1 : 0) | (has_content ? 2 : 0);
     if (lv->menu_file_state == want) return;
     HMENU menubar = GetMenu(lv->hwnd);
     if (!menubar) return;
-    UINT state = MF_BYCOMMAND | (file_exists ? MF_ENABLED : MF_GRAYED);
-    EnableMenuItem(menubar, LOG_BTN_CLEAR_ID, state);
-    EnableMenuItem(menubar, LOG_BTN_OPEN_ID, state);
+    UINT file_state = MF_BYCOMMAND | (file_exists ? MF_ENABLED : MF_GRAYED);
+    UINT content_state = MF_BYCOMMAND | (has_content ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(menubar, LOG_BTN_CLEAR_ID, file_state);
+    EnableMenuItem(menubar, LOG_BTN_OPEN_ID, file_state);
+    EnableMenuItem(menubar, LOG_BTN_COPY_ID, content_state);
+    EnableMenuItem(menubar, LOG_BTN_SELECT_ALL_ID, content_state);
     DrawMenuBar(lv->hwnd);
     lv->menu_file_state = want;
 }
@@ -499,6 +507,10 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
             lv->follow = true;
             lv->has_real_content = true;
+            /* 首次加载到真实日志后立刻点亮“全选/复制全部”，无需等待用户打开菜单。 */
+            if (lv->menu_file_state >= 0) {
+                sync_menu_state(lv, (lv->menu_file_state & 1) != 0);
+            }
             invalidate_status(lv);
         } else if (o > 0 || frozen) {
             /* Only freeze (and repaint in one go) when the view actually shifts. */
@@ -721,10 +733,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 size_t text_len = valid_bytes;
 
                 if (full_reload) {
-                    if (start_pos.QuadPart == 0 && text_len >= 3 &&
-                        (unsigned char)text[0] == 0xEF &&
-                        (unsigned char)text[1] == 0xBB &&
-                        (unsigned char)text[2] == 0xBF) {
+                    if (start_pos.QuadPart == 0 && aria2_has_utf8_bom(text, text_len)) {
                         text += 3;
                         text_len -= 3;
                     } else if (start_pos.QuadPart > 0) {
@@ -897,14 +906,18 @@ static void layout_children(LogViewer *lv) {
 
 static int query_window_dpi(HWND hwnd) {
     typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
-    HMODULE huser = GetModuleHandleW(L"user32.dll");
-    if (huser) {
-        PFN_GetDpiForWindow pGetDpi =
-            (PFN_GetDpiForWindow)(ULONG_PTR)GetProcAddress(huser, "GetDpiForWindow");
-        if (pGetDpi && hwnd) {
-            UINT dpi = pGetDpi(hwnd);
-            if (dpi > 0) return (int)dpi;
+    static PFN_GetDpiForWindow s_get_dpi = NULL;
+    static bool s_dpi_resolved = false;
+    if (!s_dpi_resolved) {
+        s_dpi_resolved = true;
+        HMODULE huser = GetModuleHandleW(L"user32.dll");
+        if (huser) {
+            s_get_dpi = (PFN_GetDpiForWindow)(ULONG_PTR)GetProcAddress(huser, "GetDpiForWindow");
         }
+    }
+    if (s_get_dpi && hwnd) {
+        UINT dpi = s_get_dpi(hwnd);
+        if (dpi > 0) return (int)dpi;
     }
 
     int dpi = 96;
@@ -945,8 +958,13 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 
             HMENU extra = CreatePopupMenu();
             if (extra) {
+                AppendMenuW(extra, MF_STRING, LOG_BTN_REFRESH_ID,
+                            i18n_tr(L"立即刷新\tF5", L"Refresh\tF5"));
                 AppendMenuW(extra, MF_STRING, LOG_BTN_END_ID,
                             i18n_tr(L"跳到最新", L"Jump to Latest"));
+                AppendMenuW(extra, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(extra, MF_STRING, LOG_BTN_SELECT_ALL_ID,
+                            i18n_tr(L"全选\tCtrl+A", L"Select All\tCtrl+A"));
                 AppendMenuW(extra, MF_STRING, LOG_BTN_COPY_ID,
                             i18n_tr(L"复制全部", L"Copy All"));
                 if (!AppendMenuW(menubar, MF_POPUP, (UINT_PTR)extra, i18n_tr(L"编辑", L"Edit"))) {
@@ -1094,7 +1112,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
            directly on the bar, not inside a submenu, so WM_INITMENU is what
            runs before they are activated. */
         if (!lv) return 0;
-        sync_menu_state(lv, file_exists_w(lv->log_path));
+        sync_menu_state(lv, win_file_exists(lv->log_path));
         return 0;
     }
 
@@ -1116,7 +1134,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             log_viewer_clear_file(lv, lv->log_path);
             break;
         case LOG_BTN_OPEN_ID: {
-            if (file_exists_w(lv->log_path)) {
+            if (win_file_exists(lv->log_path)) {
                 shell_open_path(lv->log_path);
             }
             break;
@@ -1130,7 +1148,19 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             invalidate_status(lv);
             break;
         }
+        case LOG_BTN_REFRESH_ID:
+            refresh_log_content(lv, false);
+            invalidate_status(lv);
+            break;
+        case LOG_BTN_SELECT_ALL_ID:
+            if (lv->edit_hwnd && lv->has_real_content) {
+                SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
+                SetFocus(lv->edit_hwnd);
+            }
+            break;
         case LOG_BTN_COPY_ID: {
+            /* 防止在空日志/未生成日志的占位提示下误覆盖用户剪贴板。 */
+            if (!lv->has_real_content) break;
             DWORD sel_s = 0, sel_e = 0;
             SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_s, (LPARAM)&sel_e);
             int first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
@@ -1332,4 +1362,27 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
 
 bool log_viewer_is_open(const LogViewer *lv) {
     return lv && lv->hwnd && IsWindow(lv->hwnd);
+}
+
+bool log_viewer_handle_message(LogViewer *lv, const MSG *msg) {
+    if (!lv || !msg || !log_viewer_is_open(lv)) return false;
+    if (msg->message != WM_KEYDOWN) return false;
+    if (msg->hwnd != lv->hwnd && msg->hwnd != lv->edit_hwnd) return false;
+
+    if (msg->wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+        (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+        (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        if (lv->edit_hwnd && lv->has_real_content) {
+            SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
+            return true;
+        }
+    } else if (msg->wParam == VK_ESCAPE) {
+        PostMessageW(lv->hwnd, WM_CLOSE, 0, 0);
+        return true;
+    } else if (msg->wParam == VK_F5) {
+        refresh_log_content(lv, false);
+        invalidate_status(lv);
+        return true;
+    }
+    return false;
 }

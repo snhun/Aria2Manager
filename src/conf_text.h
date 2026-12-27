@@ -8,76 +8,82 @@
 extern "C" {
 #endif
 
-/* Longest single conf line the parser will consider; bounds the line buffer. */
+/*
+ * aria2.conf 纯文本解析与重写模块（零 Win32 依赖）
+ *
+ * 第一性原理设计：
+ * 读取配置分成两件彼此正交的事：
+ *   1. 「解码文本」：把字节流里的 key=value 解析为结构化字段（本模块负责）；
+ *   2. 「落盘解析」：把相对路径拼到程序所在目录（由 aria2_proc.c 负责）。
+ * 拆开之后，长行、UTF-8 BOM、重复键、超长值、Tracker 去重等最容易藏 Bug 的
+ * 文本边界逻辑，无需 Windows 环境即可在 Linux CI 中通过 ASan/UBSan 彻底验证。
+ */
+
+/* 单行解析上限：超出此长度的行整行跳过，防止畸形大行撑爆缓冲区。 */
 #define ARIA2_CONF_LINE_MAX_BYTES   (64 * 1024)
-/* Longest path-like value kept from the file. Matches the converter in
-   aria2_proc.c, which refuses anything at or beyond this size. */
+/* 路径类字段最大保留长度，与 aria2_proc.c 的路径转换缓冲区一致。 */
 #define ARIA2_CONF_PATH_MAX         2048
 #define ARIA2_CONF_SECRET_MAX       256
 #define ARIA2_CONF_DEFAULT_RPC_PORT 6800
-/* Largest aria2.conf that is parsed or rewritten. One limit for both readers:
-   the cache and the tracker rewriter used to spell it separately. */
+/* 管理器愿意读取或重写的 aria2.conf 文件大小上限（统一缓存与重写器口径）。 */
 #define ARIA2_CONF_MAX_BYTES        (512 * 1024)
 
 /*
- * The subset of aria2.conf this manager cares about, decoded into plain char
- * strings. Paths stay exactly as written in the file: resolving them against
- * the program folder is an OS concern and belongs to aria2_proc.c, which keeps
- * this parser portable (and therefore unit-testable off Windows).
+ * 管理器关心的 aria2.conf 字段子集（UTF-8 原文，不做磁盘路径拼接）。
  */
 typedef struct Aria2ConfSettings {
     bool rpc_enabled;
     bool rpc_secure;
     int  rpc_port;
     char rpc_secret[ARIA2_CONF_SECRET_MAX];
-    bool has_log;                             /* the file declared a log target */
-    char log_path[ARIA2_CONF_PATH_MAX];       /* as written, may be relative */
+    bool has_log;                             /* 配置中是否显式指定了有效日志文件 */
+    char log_path[ARIA2_CONF_PATH_MAX];       /* 配置原文，可能为相对路径 */
     char download_dir[ARIA2_CONF_PATH_MAX];
     char input_file[ARIA2_CONF_PATH_MAX];
+    char save_session[ARIA2_CONF_PATH_MAX];
 } Aria2ConfSettings;
 
+/* 判断长度为 len 的字节切片是否以 UTF-8 BOM (EF BB BF) 开头。 */
+bool aria2_has_utf8_bom(const char *s, size_t len);
+
 /*
- * Scan `len` bytes of aria2.conf text into `out`. `conf_exists` only decides the
- * defaults: without a file aria2 is launched with --enable-rpc, so RPC counts as
- * enabled; with one it must be asked for explicitly, as aria2 itself requires.
+ * 扫描长度为 len 的 aria2.conf 文本并填充到 out。
+ * conf_exists 仅决定默认值：无配置文件时管理器会用 --enable-rpc 启动 aria2c，
+ * 因此默认 rpc_enabled=true；有配置文件时与 aria2 自身规则一致，必须显式开启。
  *
- * Later occurrences of a key win, a value that does not fit its field is dropped
- * rather than truncated (a half path or half secret silently misbehaves), and a
- * line longer than ARIA2_CONF_LINE_MAX_BYTES is skipped whole.
+ * 规则：同名键后出现者覆盖前者；超过字段容量的值直接丢弃（绝不静默截断，
+ * 避免半截密钥或半截路径引发隐蔽故障）；超过 ARIA2_CONF_LINE_MAX_BYTES 的行整行跳过。
  */
 void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                                Aria2ConfSettings *out);
 
-/* Normalize a decoded Windows path (slashes, drive prefix, quotes, UNC). */
+/* 规范化 Windows 路径（统一反斜杠、去除包裹引号、折叠多余分隔符、保留盘符根与 UNC 前缀）。 */
 void aria2_normalize_win_path(char *path);
 
 /*
- * Split one aria2.conf line into its trimmed key and value.
- * Skips a UTF-8 BOM, surrounding blanks, a trailing CR/LF and one pair of
- * wrapping double quotes. Returns false for blank/comment/malformed lines.
+ * 将单行 aria2.conf 拆分为去空白的 key 与 value。
+ * 自动跳过 UTF-8 BOM、首尾空白、行尾 CR/LF 与最外层一对双引号。
+ * 空行、注释行、缺少等号或超出容量时返回 false。
  */
 bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
                            char *out_val, size_t val_cap);
 
-/*
- * Same, for a line that is not NUL-terminated (a slice of a larger buffer).
- * The input is never written to, so callers can parse a whole file in place.
- */
+/* 同上，适用于无需 '\0' 结尾的内存切片（绝不修改输入缓冲区）。 */
 bool aria2_conf_split_line_n(const char *line, size_t line_len,
                              char *out_key, size_t key_cap,
                              char *out_val, size_t val_cap);
 
-/* Case-insensitive, exact-length comparison of two aria2.conf keys. */
+/* 大小写不敏感且长度严格相等的键名比较。 */
 bool aria2_conf_key_equals(const char *key, const char *name);
 
-/* Sanitize a raw tracker list into a clean comma-separated string. */
+/* 清洗原始 Tracker 列表（去注释、校协议、O(N) 哈希去重），输出逗号分隔列表并返回条数。 */
 size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, size_t out_cap);
 
-/* Update or insert `key=new_value` in an aria2.conf text buffer. */
+/* 在内存中替换或追加 `key=new_value`（保留原文件 BOM 与换行符风格，清理重复同名键）。 */
 size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
                                        const char *new_value, char *out_buf, size_t out_cap);
 
-/* Escape a UTF-8 string for safe embedding inside a JSON double-quoted string literal. */
+/* 将 UTF-8 字符串转义为可安全嵌入 JSON 双引号字面量的文本（跳过控制字符）。 */
 size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap);
 
 #ifdef __cplusplus
