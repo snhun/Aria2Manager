@@ -1,28 +1,43 @@
 # =============================================================================
 # Aria2 推荐配置模板（第一性原理 + 费曼注释版）
 # 使用方法：将本文件重命名为 aria2.conf，与 Aria2Manager.exe、aria2c.exe 放在同一目录。
+# 编码要求：请保存为 UTF-8 或 ANSI 纯文本；不要用 PowerShell 默认 Out-File 存成 UTF-16，
+#           否则 Tracker 更新为保护配置不被截断会拒绝改写（需先另存为 UTF-8/ANSI）。
 # =============================================================================
 
 # ===== 1. 目录、日志与会话持久化 =====
-# 下载文件保存位置（建议改为剩余空间充足的盘符，支持正斜杠 /）
-dir=D:/Downloads
+# 下载文件保存位置。子进程 aria2c 的工作目录就是程序所在目录，因此 ./downloads 会落到
+# 「程序目录\downloads」下，没有 D 盘的单盘电脑也能开箱即用。
+# 想存到其它盘，请改成绝对路径（支持正斜杠 / 或反斜杠 \），例如 D:/Downloads。
+dir=./downloads
 
-# 日志文件（相对路径以程序所在目录为基准；超过 8 MB 时下次启动自动轮转为 aria2.log.1）
+# 日志文件（相对路径以程序所在目录为基准；超过 8 MB 时下次启动自动轮转为 aria2.log.1）。
+# 请写具体文件名；若留空（log=）或指向目录（如 log=.），管理器不会把它当作日志文件，
+# 也不会启用托盘「查看运行日志」入口。
 log=aria2.log
 log-level=notice
 
 # 会话文件：把未完成的下载任务清单定期写到硬盘，防止断电或重启丢失进度。
 # 原理：input-file 负责「启动时读入」，save-session 负责「运行中/退出时写出」，
-# 两者指向同一个文件即可闭环；若首次运行文件不存在，Aria2Manager 会自动补建空文件。
+# 两者指向同一个独立会话文件即可闭环；若首次运行文件不存在，Aria2Manager 会自动补建空文件。
+# 注意三种边界情况（管理器为保护你的数据不会擅自改写规则）：
+#   1) 若你只写自定义 input-file（如 input-file=mylinks.txt）而注释掉/省略 save-session，
+#      管理器既不能用保存结果覆写你的 URL 清单，也不会另写一个下次启动根本不会读取的旁挂
+#      session 文件（「存而不用」），因此视为不启用自动会话保存。需要退出自动续传时，
+#      请让 input-file 与 save-session 指向同一个独立会话文件（模板默认即此闭环）。
+#   2) 显式写 save-session=（空值）表示主动关闭自动保存，管理器不会注入默认保存路径。
+#   3) 两个键都不写时，管理器默认都落到程序目录下的 aria2.session。
 input-file=aria2.session
 save-session=aria2.session
 save-session-interval=30
 force-save=false
 
 # ===== 2. 磁盘 I/O 与内存优化 =====
-# 写缓存设为 64 MB：先把零碎下载块攒在内存里再顺序落盘，大幅减少机械硬盘寻道与 SSD 写入放大。
+# 写缓存设为 64 MB：先把零碎下载块攒在内存里合并再落盘，减少机械硬盘频繁寻道与 SSD 小写入放大
+# （多任务同时高速下载时这部分内存会实际占用，内存紧张可自行调小如 16M）。
 disk-cache=64M
-# 文件预分配策略：Windows 下 trunc/prealloc 最通用（falloc 在普通非管理员权限的 Windows 进程中可能回退或受限）。
+# 文件预分配策略：Windows 下 trunc/prealloc 最通用（falloc 在 Windows 上需要卷管理/管理员特权，
+# 普通用户权限下可能回退或失败）。
 file-allocation=trunc
 # 断点续传 + 同名文件自动编号重命名，避免误覆盖已有文件。
 continue=true
@@ -41,21 +56,35 @@ max-download-limit=0
 max-overall-upload-limit=0
 
 # ===== 4. 本机 RPC 控制接口（极其重要） =====
-# 为什么必须开启 enable-rpc=true？
-#   1) 退出管理器或 Windows 关机时，管理器通过本机 RPC 通知 aria2c 优雅刷盘 aria2.session；
-#      如果关闭 RPC，管理器只能强杀进程，可能导致最近几十秒的下载进度丢失。
+# 为什么建议保持 enable-rpc=true？
+#   1) 退出管理器或 Windows 关机时，管理器通过本机 RPC 通知 aria2c 优雅刷盘会话文件；
+#      如果关闭 RPC，管理器无法通过 RPC 刷盘，只能快速结束进程，可能丢失最近未落盘的进度。
 #   2) 托盘「更新 BT Tracker」依赖 RPC 把新列表热加载到运行中的 aria2c，无需重启下载。
 #   3) AriaNg / Aria2 Explorer 等浏览器前端也通过这个端口管理任务。
 enable-rpc=true
-# 默认关闭跨域访问（CORS），防止任意网页在未设 rpc-secret 时操控本机 aria2c。
-# 若需配合 AriaNg 等网页前端使用，请先在下方设置强密钥 rpc-secret，再改为 true。
+# 安全边界说明（务必看懂）：
+#   rpc-allow-origin-all=false 关闭跨域响应头（CORS），只阻止网页 JS「读取」跨源响应，
+#   单靠它不能阻止恶意网页用 text/plain 简单请求向 http://127.0.0.1:6800/jsonrpc 盲发
+#   JSON-RPC 命令（CSRF：浏览器拦得住读响应，拦不住请求送达执行）。
+#   Aria2Manager 的托管保护：当 enable-rpc=true、rpc-secure=false、rpc-allow-origin-all=false
+#   且下方未填写 rpc-secret 时，管理器每次启动 aria2c 都会自动生成一个 32 位十六进制随机
+#   rpc-secret 并通过命令行传给 aria2c，管理器自身的 saveSession / shutdown / Tracker 热更新
+#   也会自动携带该 token——因此默认本机使用已能抵御网页盲发伪造 RPC。代价是该随机 token
+#   不写入配置文件，外部网页前端（AriaNg 等）不知道它、无法直接连入。
 rpc-allow-origin-all=false
-# 仅监听 127.0.0.1 本机回环，防止局域网/公网他人控制你的下载器
+# 仅监听 127.0.0.1 本机回环，防止局域网/公网其它机器连接你的下载器
 rpc-listen-all=false
 rpc-listen-port=6800
 
-# 建议取消下一行注释并设置自定义密钥（配置后，AriaNg/浏览器插件需填写相同密钥）：
-# rpc-secret=your_token_here
+# 如需让 AriaNg 等外部网页前端连接、或要把 rpc-allow-origin-all 改为 true，
+# 请取消下一行注释设置强随机自定义密钥（并在 AriaNg 里填写同一个 token）：
+# rpc-secret=please_change_to_a_long_random_token
+# 设置自定义 rpc-secret 后管理器会原样使用它，不再用自动随机密钥覆盖。开启跨源
+# （rpc-allow-origin-all=true）后任何网站都能向本端口发跨源请求并读取响应，
+# 开启跨源后强烈建议必须设好强自定义密钥再使用。
+# rpc-secret 长度建议控制在 1–255 字节：管理器内部缓冲上限为 255 字节，超长值会被标记
+# rpc_secret_overflow，管理器不会把解析失败的空密钥误当「无密钥」去请求（否则会认证失败、
+# 无法通过 RPC 优雅刷盘）。aria2 自身虽允许更长密钥，但为管理器闭环请用 1–255 字节随机串。
 
 # 注意：Aria2Manager 只通过明文 HTTP 连接 127.0.0.1 本机回环，不支持 rpc-secure=true。
 # 若开启 rpc-secure=true，优雅退出与 Tracker 热更新都会失效（托盘图标悬停与菜单会明确提示）。
@@ -65,11 +94,14 @@ enable-dht=true
 bt-enable-lpd=true
 enable-peer-exchange=true
 bt-max-peers=80
-# 分享率达到 1.0 后停止做种（seed-time=0 表示下完即不做额外定时做种，按需调整）
+# 默认「下载完成后立即停止做种」：aria2 官方语义里 seed-time=0 就是禁用做种（下完即停），
+# 且 seed-time 与 seed-ratio 是「任一条件满足即停种」关系，因此下面两行组合并不是做种到分享率 1.0。
+# 想保种到分享率 1.0：注释掉下一行的 seed-time=0（只保留 seed-ratio=1.0）；
+# 想限时做种：把 seed-time 改成分钟数（例如 seed-time=120 表示做种 120 分钟）。
 seed-ratio=1.0
 seed-time=0
 follow-torrent=true
-# 保存磁力链接解析出的种子元数据，重启后无需重新拉取元数据
+# 保存磁力链接解析出的种子元数据，重启后无需重新拉取元数据（.torrent 保存在 dir 目录下）
 bt-save-metadata=true
 bt-load-saved-metadata=true
 # 留空即可：启动后右键托盘点击「更新 BT Tracker」会自动从多镜像源拉取、去重并热生效

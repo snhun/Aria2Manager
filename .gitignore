@@ -15,6 +15,11 @@ dist/
 aria2.conf
 aria2.log
 aria2.log.1
+aria2.log.*
 aria2.session
 aria2.conf.tmp
+aria2.conf.*.tmp
 crashdumps/
+
+# Default download directory from aria2.conf.example (dir=./downloads)
+downloads/
