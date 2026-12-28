@@ -98,8 +98,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: 安装 MinGW-w64
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: 安装 MinGW-w64 与 cppcheck
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 cppcheck
       - name: 交叉编译（零警告）
         run: |
           cmake -B build-mingw -DCMAKE_BUILD_TYPE=Release -DAPP_VERSION=${{ needs.prepare.outputs.version }} \
@@ -110,13 +110,8 @@ jobs:
             -DARIA2_BUILD_TESTS=OFF
           cmake --build build-mingw
 
-  static-analysis:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: 静态分析
+      - name: 静态分析（cppcheck 严格门禁）
         run: |
-          sudo apt-get update && sudo apt-get install -y cppcheck
           cppcheck --enable=style,warning,performance,portability --platform=win64 \
                    --error-exitcode=1 --inline-suppr --quiet \
                    --suppress=missingIncludeSystem --std=c11 \
@@ -124,8 +119,16 @@ jobs:
                    -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -D_CRT_SECURE_NO_WARNINGS \
                    src/
 
+      - name: 上传 MinGW Release 二进制供打包
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: mingw-release-exe
+          path: build-mingw/Aria2Manager.exe
+          if-no-files-found: error
+          retention-days: 7
+
   build-and-release:
-    needs: [prepare, unit-test, cross-compile, static-analysis]
+    needs: [prepare, unit-test, cross-compile]
     runs-on: windows-latest
     # GitHub runner requires literal permission levels (no expressions).
     # Write is scoped to this job only; tag/Release mutations are gated on
@@ -137,7 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: 编译与 Windows 单元测试（MSVC x64）
+      - name: MSVC `/W4 /WX` 编译验证与 Windows 单元测试
         shell: pwsh
         run: |
           $ErrorActionPreference = 'stop'; $PSNativeCommandUseErrorActionPreference = $true
@@ -146,14 +149,20 @@ jobs:
           cmake --build build --config Release --verbose
           ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
+      - name: 下载经门禁的 MinGW Release 二进制
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: mingw-release-exe
+          path: dist-mingw
+
       - name: 打包与校验和
         shell: pwsh
         run: |
           $ErrorActionPreference = 'stop'; $PSNativeCommandUseErrorActionPreference = $true
           $ver = $env:CLEAN_VER
           New-Item -ItemType Directory -Force -Path "dist\pkg" | Out-Null
-          Copy-Item "build\Release\Aria2Manager.exe" "dist\Aria2Manager.exe"
-          Copy-Item "build\Release\Aria2Manager.exe" "dist\pkg\Aria2Manager.exe"
+          Copy-Item "dist-mingw\Aria2Manager.exe" "dist\Aria2Manager.exe"
+          Copy-Item "dist-mingw\Aria2Manager.exe" "dist\pkg\Aria2Manager.exe"
           Copy-Item "aria2.conf.example" "dist\pkg\aria2.conf.example"
           Copy-Item "README.md" "dist\pkg\README.md"
           Copy-Item "LICENSE" "dist\pkg\LICENSE"
@@ -225,7 +234,7 @@ jobs:
           ## 产物与校验
 
           - **下载选择**：`Aria2Manager.exe`（单文件主程序）或完整压缩包 `Aria2Manager-v__VER__-win64.zip`（含 `aria2.conf.example`、README 与 LICENSE）；校验清单见 `SHA256SUMS.txt`。
-          - **链接与体积**：MSVC `/MT` 静态链接 CRT，零 `VCRUNTIME140.dll` 依赖，本包 EXE 实际大小 **__SIZE__ KiB**（较动态 CRT 版本略大，换来干净系统免安装运行库直接运行）。
+          - **链接与体积**：MinGW 构建链接系统自带的 msvcrt.dll，仅依赖 Windows 系统 DLL（无 VCRUNTIME140.dll 依赖，免运行库安装），本包 EXE 实际大小 **__SIZE__ KiB**。
           - **构建溯源**：提交 [`__SHA__`](__URL__)（tag `v__VER__`）。
           - **SHA-256 校验**：Windows 可运行 `certutil -hashfile Aria2Manager.exe SHA256`，将输出与 `SHA256SUMS.txt` 中 `Aria2Manager.exe` 一行比对。
           '@

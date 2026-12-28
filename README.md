@@ -2,7 +2,7 @@
 
 ## 中文介绍
 
-**Aria2Manager 是给 `aria2c.exe` 配的纯 C11 + Win32 单文件绿色托盘管家**：官方 MSVC Release 采用 `/MT` 静态 CRT（零 `VCRUNTIME140.dll` 依赖，体积约两百多 KB，干净系统双击即跑）；MinGW 本地构建约 120 KB（仅链接系统 `msvcrt.dll` 等系统 DLL）。
+**Aria2Manager 是给 `aria2c.exe` 配的纯 C11 + Win32 单文件绿色托盘管家**：官方 Release 采用 MinGW 构建链接系统自带的 `msvcrt.dll`（约 125 KB / 122 KiB 量级，只依赖 Windows 系统 DLL、零第三方运行库安装）；CI 同时保留 MSVC `/W4 /WX` 编译与 Windows 单元测试门禁，本地也可用 `build_msvc.bat` 编出 `/MT` 静态 CRT 独立 EXE。
 
 <!-- release-notes:start -->
 ### 快速上手与亮点
@@ -50,8 +50,8 @@
 
 ## English
 
-**Aria2Manager is a tiny C11 + Win32 supervisor for `aria2c.exe`.** MSVC `/MT` CRT: no `VCRUNTIME140.dll`, ~200+ KB EXE; MinGW ~120 KB (system DLLs
-  only).
+**Aria2Manager is a tiny C11 + Win32 supervisor for `aria2c.exe`.** Official Release EXE: MinGW linking system `msvcrt.dll` (~125 KB / ~122 KiB,
+  system DLLs only, zero runtime install); CI also runs MSVC `/W4 /WX` build & Windows tests; local `build_msvc.bat` builds `/MT` static CRT EXE.
 
 - **Silent, no orphans**: `CREATE_NO_WINDOW` + Job Object (`KILL_ON_JOB_CLOSE`); force-killing the manager never orphans `aria2c`.
 - **Save before exit**: bounded RPC `saveSession` then `shutdown` (well under Windows' 5 s limit), kill fallback, honest status notices.
@@ -78,7 +78,7 @@
 
 ## 构建、测试与发布 / Build, Test & Release
 
-- **Windows 构建**：运行 `build_msvc.bat`（MSVC x64，`/MT` 静态 CRT）或 `build_mingw.bat`（MinGW-w64，链接系统 `msvcrt.dll` 体积更小），均可传版本参数（如 `build_msvc.bat 1.1.3`）；脚本会预检依赖并把 exe 复制到当前目录（注意别覆盖正在运行的实例）。
+- **Windows 构建**：`build_mingw.bat`（MinGW 构建，链接系统 `msvcrt.dll`，与官方 Release 一致）或 `build_msvc.bat`（本地 MSVC `/MT` 静态 CRT 构建，保留给习惯 MSVC 的开发者），均可传版本参数（如 `build_mingw.bat 1.1.3`）；脚本会预检依赖并把 exe 复制到当前目录（注意别覆盖正在运行的实例）。
 - **跨平台单测**：纯 C 4 模块测试 + 非 Windows 第 5 组 `proc_mock`（模拟 Win32/Winsock 回归停机时序；Windows 为 4 组）：
 
   ```bash
@@ -87,7 +87,7 @@
   ctest --test-dir build-tests --output-on-failure --no-tests=error
   ```
 
-- **CI 与发布**：push(`main`)/PR 自动跑测试与交叉编译/静态检查（不发布 Release）；手动 `workflow_dispatch` 构建产物并可选发布。
+- **CI 与发布**：push(`main`)/PR 自动跑门禁（不发布 Release）：`cross-compile` 一个 job 内完成 MinGW `-Werror` 交叉编译与 cppcheck 严格检查（合并 apt 安装减少 runner/更新冗余）并上传 MinGW EXE，`unit-test` 跑 Linux Debug/ASan；`build-and-release` 在 Windows 上跑 MSVC `/W4 /WX` 编译与单测后下载该 MinGW EXE 打包，手动 `workflow_dispatch` 可选发布。
 - **版本与 tag 溯源**：版本须为 ASCII `X.Y.Z`（每段 `0..65535`、禁前导零，可带单个 `v` 前缀）；远端 tag 若已存在必须指向当前构建 commit，拒绝跨提交覆盖（含 `allow_overwrite=true`）；发布全局串行，低版本不抢占 `Latest`。
 - **Release Notes 生成**：顶部放手动填写的 `release_notes`，主体取 README 的 `release-notes` 标记块（缺失或顺序错误即报错终止），底部自动附精确 EXE 体积、提交链接与 SHA-256 校验提示。
 
