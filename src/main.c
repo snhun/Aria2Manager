@@ -124,16 +124,20 @@ static void refresh_conf_and_apply(HWND hwnd) {
     if (g_app.cleaned_up) return;
     /* 目录监听已确认 aria2.conf 发生写入，绕过 mtime+size 捷径直接按内容哈希核对。 */
     unsigned int prev_gen = g_app.proc.conf_generation;
+    bool prev_oversized = g_app.proc.conf_oversized;
     aria2_proc_refresh_conf_force(&g_app.proc);
     /*
      * Only a real content/existence change (conf_generation bump) may re-arm
      * the retry backoff. A plain touch or a degraded-mode poll must never
-     * clear the circuit-breaker failures and cause a restart loop.
+     * clear the circuit-breaker failures and cause a restart loop. Oversized
+     * refusal leaves failures==0, so shrinking below 512KB re-arms once too
+     * (never when manually stopped, never while still oversized).
      */
     if (g_app.proc.conf_generation != prev_gen &&
         !g_app.proc.conf_oversized &&
         !aria2_proc_is_running(&g_app.proc) &&
-        aria2_proc_should_retry_on_conf_change(&g_app.proc)) {
+        !aria2_proc_is_manual_stopped(&g_app.proc) &&
+        (aria2_proc_should_retry_on_conf_change(&g_app.proc) || prev_oversized)) {
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
         after_start_attempt(hwnd, aria2_proc_start(&g_app.proc), false);
     } else {
@@ -242,7 +246,7 @@ static void cleanup_once(void) {
 
     set_efficiency_mode(false);
     tracker_updater_cancel_begin();
-    conf_watch_stop();                 /* bounded cancel: non-blocking normally, <= 2 s worst case */
+    conf_watch_stop();                 /* bounded cancel: non-blocking normally, <= 1 s worst case */
 
     aria2_proc_cleanup(&g_app.proc);   /* critical: flush aria2.session */
 

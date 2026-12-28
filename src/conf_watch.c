@@ -7,7 +7,7 @@
 #define CONF_WATCH_DEBOUNCE_MS        250U
 #define CONF_WATCH_ERROR_RETRY_MS     50U
 #define CONF_WATCH_DEGRADED_POLL_MS   3000U
-#define CONF_WATCH_CANCEL_WAIT_MS     2000UL
+#define CONF_WATCH_CANCEL_WAIT_MS     1000UL
 
 typedef enum WatchTimerMode {
     WATCH_TIMER_NONE = 0,
@@ -314,8 +314,8 @@ void conf_watch_handle_broken(HWND hwnd) {
 
 /*
  * 有界回收辅助：先脱离全局会话指针再取消旧会话。
- * - 正常路径：CancelIo / CancelIoEx + 最多 2s WaitForSingleObject，收割后关闭句柄并 free(sess)；
- * - 超时分支（防 UAF 核心）：2s 后事件仍未触发，说明内核/过滤驱动仍可能向 sess->ov、sess->buf
+ * - 正常路径：CancelIo / CancelIoEx + 最多 1s WaitForSingleObject，收割后关闭句柄并 free(sess)；
+ * - 超时分支（防 UAF 核心）：1s 后事件仍未触发，说明内核/过滤驱动仍可能向 sess->ov、sess->buf
  *   写数据并稍后触发 sess->hev。此时关闭 hdir/hev 或 free(sess) 都可能引发驱动回调 UAF；
  *   因此直接丢弃引用、故意泄漏这一块 4KB+ 会话内存与两个句柄（仅极端驱动卡死路径发生，
  *   最终由 ExitProcess 统一回收），后续 conf_watch_start 只会 calloc 全新的 WatchSession，

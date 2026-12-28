@@ -48,7 +48,7 @@ void conf_watch_on_signaled(HWND hwnd);
 bool conf_watch_on_debounce_timer(HWND hwnd);
 
 /*
- * 最终停止：取消挂起 I/O（最多有界等待 2 秒；超时则隔离放弃旧会话内存与句柄，绝不产生
+ * 最终停止：取消挂起 I/O（最多有界等待 1 秒；超时则隔离放弃旧会话内存与句柄，绝不产生
  * UAF）、KillTimer、释放状态并置位 s_final_stopped。此后 on_idle_timer / on_signaled /
  * handle_broken 均不会再重启监听，直到下次显式调用 conf_watch_start。
  * 用于 cleanup_once() 正常退出；非致命的运行期句柄失效请改用 conf_watch_handle_broken。
