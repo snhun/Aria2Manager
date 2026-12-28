@@ -9,9 +9,10 @@
  *     检查创建、限额设置与进程分配返回值；若系统限制导致隔离失效，持久暴露降级状态。
  *   - 零线程池监管：直接把 process_handle 交给主循环的 MsgWaitForMultipleObjectsEx 等待，
  *     避免 RegisterWaitForSingleObject 提前拉起 Windows 线程池并常驻额外线程与内存。
- *   - 退出保数据：配置未显式禁用 save-session 时自动补齐 aria2.session 闭环；正常退出
- *     或 Windows 关机时，先发 aria2.saveSession 确认落盘，再发 aria2.shutdown ->
- *     aria2.forceShutdown，超时后兜底强杀，整体控制在 Windows 5 秒关机时限内。
+ *   - 退出保数据：配置未显式禁用 save-session 且未单独指定 input-file 时自动补齐
+ *     aria2.session 读写闭环；正常退出或 Windows 关机时，在单一单调 deadline 预算内
+ *     先调用 aria2.saveSession 同步落盘，再发 aria2.shutdown 并短等（上游 shutdown 本身
+ *     延迟 3 秒才停机，不空等、不发无效的 forceShutdown），最后 TerminateProcess 兜底。
  *   - 运行期快照分离：aria2c 只在启动瞬间读取 aria2.conf；热重载后新配置和当前运行
  *     进程的配置可能不同，因此必须保留 running_* 快照供 RPC 通信和日志追踪使用。
  */
@@ -42,6 +43,8 @@ typedef struct Aria2Proc {
     bool            running_rpc_secure;
     bool            running_has_save_session;
     bool            running_job_protected;
+    bool            running_rpc_secret_overflow; /* 配置 secret 超长被丢弃：不发空 token RPC */
+    bool            running_rpc_secret_autogen;  /* 本次运行由管理器自动生成回环随机密钥 */
     int             running_rpc_port;
     char            running_rpc_secret[ARIA2_CONF_SECRET_MAX];
     WCHAR           running_log_path[MAX_PATH];
@@ -51,6 +54,7 @@ typedef struct Aria2Proc {
     unsigned int    launch_conf_generation;
     uint64_t        conf_content_hash;
     bool            conf_hash_valid;
+    unsigned int    conf_missing_streak; /* 连续观测到 conf 不存在的次数（防抖原子替换间隙） */
 
     /* 单趟解析的 aria2.conf 缓存（按 mtime + size 增量校验，未变则零 I/O） */
     bool            conf_exists;
@@ -65,6 +69,7 @@ typedef struct Aria2Proc {
     bool            rpc_enabled;
     bool            rpc_secure;
     bool            rpc_allow_origin_all;
+    bool            rpc_secret_overflow;
     FILETIME        conf_mtime;
     DWORD           conf_size_low;
     DWORD           conf_size_high;

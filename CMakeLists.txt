@@ -1,11 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 
 set(APP_VERSION "1.1.3" CACHE STRING "Release version (MAJOR.MINOR.PATCH)")
-string(REGEX MATCH "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)$" _ver_match "${APP_VERSION}")
+string(REGEX MATCH "^v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" _ver_match "${APP_VERSION}")
 if(_ver_match)
     set(APP_VER_MAJOR "${CMAKE_MATCH_1}")
     set(APP_VER_MINOR "${CMAKE_MATCH_2}")
     set(APP_VER_PATCH "${CMAKE_MATCH_3}")
+    foreach(_ver_part APP_VER_MAJOR APP_VER_MINOR APP_VER_PATCH)
+        string(LENGTH "${${_ver_part}}" _ver_part_len)
+        if(_ver_part_len GREATER 5)
+            message(FATAL_ERROR "Invalid APP_VERSION '${APP_VERSION}': component ${_ver_part} exceeds 5 digits")
+        endif()
+    endforeach()
+    if("${APP_VER_MAJOR}" GREATER "65535" OR "${APP_VER_MINOR}" GREATER "65535" OR "${APP_VER_PATCH}" GREATER "65535")
+        message(FATAL_ERROR "Invalid APP_VERSION '${APP_VERSION}': each component must be <= 65535")
+    endif()
 else()
     message(FATAL_ERROR "Invalid APP_VERSION '${APP_VERSION}': expected MAJOR.MINOR.PATCH (e.g. 1.1.3)")
 endif()
@@ -57,12 +66,14 @@ if(WIN32)
     )
 
     if(MSVC)
+        # Replace CMake's default Release /O2 with /O1 up front to avoid D9025 option override warnings.
+        string(REPLACE "/O2" "/O1" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
         # 静态链接 CRT（/MT），兑现“单文件绿色、零 VCRUNTIME140.dll 依赖”承诺；Debug 仍可正常调试。
         set_property(TARGET Aria2Manager PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(Aria2Manager PRIVATE
             /utf-8 /W4 /WX
-            $<$<NOT:$<CONFIG:Debug>>:/O1 /GL /Gy /Gw /GF /Zc:inline>
+            $<$<NOT:$<CONFIG:Debug>>:/GL /Gy /Gw /GF /Zc:inline>
         )
         target_link_options(Aria2Manager PRIVATE
             /SUBSYSTEM:WINDOWS /MANIFEST:NO
@@ -72,10 +83,12 @@ if(WIN32)
     else()
         target_compile_options(Aria2Manager PRIVATE
             -finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra
-            $<$<NOT:$<CONFIG:Debug>>:-DNDEBUG -Os -ffunction-sections -fdata-sections>
+            # Release already defines NDEBUG via CMake toolchain flags; keep size-oriented -Os.
+            $<$<NOT:$<CONFIG:Debug>>:-Os -ffunction-sections -fdata-sections>
         )
         target_link_options(Aria2Manager PRIVATE
-            -municode -mwindows
+            # add_executable(... WIN32) already supplies -mwindows for MinGW.
+            -municode
             $<$<NOT:$<CONFIG:Debug>>:-s -Wl,--gc-sections>
         )
         set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
@@ -105,4 +118,22 @@ if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
     aria2_add_unit_test(retry     src/retry.c)
     aria2_add_unit_test(rpc_proto src/rpc_proto.c src/conf_text.c)
     aria2_add_unit_test(text_util src/text_util.c)
+
+    if(NOT WIN32)
+        # Win32/Winsock mock 回归测试：通过 tests/mock_win 桩头文件编译，绝不能在
+        # 真实 Windows SDK 下构建（否则真实 windows.h 与 mock 定义冲突）。
+        # 新增此类「直接 #include 被测 .c」的白盒测试时，只列测试源文件，不再重复添加被测 .c。
+        add_executable(test_proc_mock tests/test_proc_mock.c
+            src/conf_text.c src/rpc_proto.c src/retry.c)
+        target_include_directories(test_proc_mock PRIVATE tests/mock_win src)
+        target_compile_definitions(test_proc_mock PRIVATE _CRT_SECURE_NO_WARNINGS)
+        if(MSVC)
+            target_compile_options(test_proc_mock PRIVATE /utf-8 /W4 /WX)
+        else()
+            target_compile_options(test_proc_mock PRIVATE -Wall -Wextra)
+        endif()
+        set_property(TARGET test_proc_mock PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        add_test(NAME proc_mock COMMAND test_proc_mock)
+    endif()
 endif()
