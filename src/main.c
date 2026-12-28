@@ -99,7 +99,12 @@ static void ensure_child_supervision(HWND hwnd) {
  * while; routing every attempt through here makes that omission impossible.
  */
 static void after_start_attempt(HWND hwnd, bool started) {
-    if (!started) {
+    if (started) {
+        KillTimer(hwnd, IDT_RESTART_BACKOFF);
+        if (!aria2_proc_needs_poll(&g_app.proc)) {
+            KillTimer(hwnd, IDT_CHILD_POLL);
+        }
+    } else {
         schedule_start_retry_or_report(hwnd);
     }
     ensure_child_supervision(hwnd);
@@ -358,8 +363,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             }
         } else if (wparam == IDT_IDLE_MEM_TRIM) {
             KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
-            if (!g_app.cleaned_up && !log_viewer_is_open(&g_app.log_viewer)) {
-                reclaim_idle_memory();
+            if (!g_app.cleaned_up) {
+                /* Reap any worker thread handle whose 50 ms join raced on WM_APP_TRACKERS_DONE. */
+                tracker_updater_reap_thread();
+                if (!log_viewer_is_active(&g_app.log_viewer)) {
+                    reclaim_idle_memory();
+                }
             }
         } else if (wparam == IDT_CHILD_POLL) {
             if (g_app.cleaned_up || !aria2_proc_needs_poll(&g_app.proc)) {
@@ -576,6 +585,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 0;
     }
 
+    /* Process-wide hardening: fail fast on heap corruption and drop CWD from DLL search. */
+    HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
+    SetDllDirectoryW(L"");
     SetProcessShutdownParameters(0x280, 0);
 
     g_app.hinst = hinst;

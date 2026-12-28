@@ -165,8 +165,9 @@ bool aria2_rpc_verify_http_response(const char *resp, size_t total) {
     const char *eol = mem_find(resp, total, "\r\n", 2);
     if (!eol) return false;
 
-    const char *sp = (const char *)memchr(resp, ' ', (size_t)(eol - resp));
-    if (!sp || (size_t)(eol - sp) < 4 || memcmp(sp, " 200", 4) != 0 ||
+    /* resp[8] == ' ' is already verified above; check status code directly at offset 8. */
+    const char *sp = resp + 8;
+    if ((size_t)(eol - sp) < 4 || memcmp(sp, " 200", 4) != 0 ||
         ((size_t)(eol - sp) > 4 && sp[4] != ' ')) {
         return false;
     }

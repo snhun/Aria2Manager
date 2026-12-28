@@ -485,7 +485,9 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
             out_buf[out_len++] = ',';
         }
         size_t tok_off = out_len;
-        memcpy(out_buf + out_len, tok, tok_len);
+        /* Use memmove so out_buf == raw (in-place sanitization) is strictly UB-free:
+           each kept token starts at or after out_len, so unread bytes are never clobbered. */
+        memmove(out_buf + out_len, tok, tok_len);
         out_len += tok_len;
         count++;
 
@@ -617,6 +619,22 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     }
 
     return out_pos;
+}
+
+size_t aria2_json_escaped_len(const char *src) {
+    if (!src) return 0;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; ++p) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            n += 2;
+        } else if (c < 0x20 || c == 0x7F) {
+            continue;
+        } else {
+            n += 1;
+        }
+    }
+    return n;
 }
 
 size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap) {

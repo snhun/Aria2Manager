@@ -75,6 +75,18 @@ static void test_tracker_sanitizer_and_conf_updater(void) {
     assert(count == 3);
     assert(strcmp(clean, "udp://tracker1.example:80/announce,https://tracker2.example/announce,wss://tracker3.example/ws") == 0);
 
+    /* In-place sanitization (out_buf == raw) must match out-of-place without UB. */
+    char inplace[512];
+    size_t raw_len = strlen(raw);
+    memcpy(inplace, raw, raw_len + 1);
+    assert(aria2_sanitize_trackers(inplace, raw_len, inplace, sizeof(inplace)) == 3);
+    assert(strcmp(inplace, clean) == 0);
+
+    /* Single token starting at offset 0 with zero leading whitespace (self-overlap). */
+    char self_tok[64] = "udp://solo.example:80/announce";
+    assert(aria2_sanitize_trackers(self_tok, strlen(self_tok), self_tok, sizeof(self_tok)) == 1);
+    assert(strcmp(self_tok, "udp://solo.example:80/announce") == 0);
+
     /* Reject non-BT schemes, empty host, and HTML challenge/portal fragments. */
     const char *html_junk =
         "<!DOCTYPE html><html><body>"
@@ -509,6 +521,18 @@ int main(void) {
     test_tracker_edge_cases();
     test_conf_updater_edge_cases();
     test_json_escape();
+    /* Verify aria2_json_escaped_len matches aria2_json_escape across edge inputs. */
+    {
+        const char *cases[] = {
+            "", "plain_token", "a\"b\\c", "ctrl\x01\x1f\x7fok", "\xE4\xB8\xAD\"\\"
+        };
+        assert(aria2_json_escaped_len(NULL) == 0);
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            char esc_buf[64];
+            size_t got = aria2_json_escape(cases[ci], esc_buf, sizeof(esc_buf));
+            assert(got == aria2_json_escaped_len(cases[ci]));
+        }
+    }
     test_bom_short_buffers();
     test_tracker_dedup_across_growth();
     test_long_values();

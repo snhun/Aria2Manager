@@ -22,6 +22,9 @@
 /* The watcher only stats one file and posts a message: a small stack
    reservation is plenty and keeps the address-space footprint minimal. */
 #define CONF_WATCH_STACK_BYTES  (64U * 1024U)
+#ifndef STACK_SIZE_PARAM_IS_A_RESERVATION
+#define STACK_SIZE_PARAM_IS_A_RESERVATION 0x00010000UL
+#endif
 
 static HWND    s_notify_hwnd = NULL;
 static HANDLE  s_change = NULL;   /* FindFirstChangeNotification handle */

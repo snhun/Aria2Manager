@@ -49,8 +49,10 @@ void shell_open_path(const WCHAR *path) {
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
 
+    /* Use win_dir as CWD so explorer.exe does not inherit and hold a lock on
+       the portable app directory (e.g. when running from a removable drive). */
     if (CreateProcessW(explorer_exe, cmdline, NULL, NULL, FALSE,
-                       NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi)) {
+                       NORMAL_PRIORITY_CLASS, NULL, win_dir, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }

@@ -133,16 +133,41 @@ bool tray_add_or_restore(TrayState *tray, const Aria2Proc *proc) {
     return tray->icon_added;
 }
 
-void tray_update_status(TrayState *tray, const Aria2Proc *proc) {
-    if (!tray || !tray->icon_added) return;
-    TrayVisualState st = compute_visual_state(proc);
-    if (tray->last_state == st) return;
+static const WCHAR *select_menu_status(TrayVisualState st) {
+    switch (st) {
+    case TRAY_STATE_RUNNING:
+        return i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running");
+    case TRAY_STATE_RUNNING_NO_RPC:
+        return i18n_tr(L"状态：Aria2 运行中（未启用 RPC）", L"Status: Aria2 Running (RPC off)");
+    case TRAY_STATE_RUNNING_RPC_SECURE:
+        return i18n_tr(L"状态：Aria2 运行中（rpc-secure 启用，无法管理）",
+                       L"Status: Aria2 Running (rpc-secure on, not manageable)");
+    case TRAY_STATE_RUNNING_STALE:
+        return i18n_tr(L"状态：Aria2 运行中（配置已变更）", L"Status: Aria2 Running (config changed)");
+    case TRAY_STATE_MISSING_EXE:
+        return i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");
+    case TRAY_STATE_MANUAL_STOPPED:
+        return i18n_tr(L"状态：Aria2 已手动停止", L"Status: Aria2 Stopped (manual)");
+    case TRAY_STATE_GAVE_UP:
+        return i18n_tr(L"状态：连续失败，已暂停自动重启", L"Status: Auto-restart paused (check config)");
+    default:
+        return i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped");
+    }
+}
+
+static void tray_apply_visual_state(TrayState *tray, TrayVisualState st) {
+    if (!tray || !tray->icon_added || tray->last_state == st) return;
     NOTIFYICONDATAW nid;
     fill_nid(tray, st, &nid);
     nid.uFlags = NIF_ICON | NIF_TIP;
     if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
         tray->last_state = st;
     }
+}
+
+void tray_update_status(TrayState *tray, const Aria2Proc *proc) {
+    if (!tray || !tray->icon_added) return;
+    tray_apply_visual_state(tray, compute_visual_state(proc));
 }
 
 void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error) {
@@ -171,30 +196,13 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     if (!menu) return;
     tray->menu_open = true;
 
-    bool running = aria2_proc_is_running(proc);
-    tray_update_status(tray, proc);
+    /* 单一事实来源：一次计算同时驱动托盘图标与菜单状态栏，消除重复磁盘 stat 与状态分歧。 */
+    TrayVisualState st = compute_visual_state(proc);
+    bool running = state_is_running(st);
+    tray_apply_visual_state(tray, st);
     bool autostart = autostart_is_enabled();
 
-    const WCHAR *status_text;
-    if (!running) {
-        if (!win_file_exists(proc->aria2_exe)) {
-            status_text = i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");
-        } else if (aria2_proc_is_manual_stopped(proc)) {
-            status_text = i18n_tr(L"状态：Aria2 已手动停止", L"Status: Aria2 Stopped (manual)");
-        } else if (aria2_proc_retry_gave_up(proc)) {
-            status_text = i18n_tr(L"状态：连续失败，已暂停自动重启", L"Status: Auto-restart paused (check config)");
-        } else {
-            status_text = i18n_tr(L"状态：Aria2 已停止", L"Status: Aria2 Stopped");
-        }
-    } else if (!proc->running_rpc_enabled) {
-        status_text = i18n_tr(L"状态：Aria2 运行中（未启用 RPC）", L"Status: Aria2 Running (RPC off)");
-    } else if (proc->running_rpc_secure) {
-        status_text = i18n_tr(L"状态：Aria2 运行中（rpc-secure 启用，无法管理）",
-                              L"Status: Aria2 Running (rpc-secure on, not manageable)");
-    } else {
-        status_text = i18n_tr(L"状态：Aria2 运行中", L"Status: Aria2 Running");
-    }
-    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, status_text);
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, select_menu_status(st));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
     AppendMenuW(menu, MF_STRING, IDM_OPEN_DOWNLOAD_DIR,

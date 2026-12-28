@@ -76,12 +76,16 @@ bool aria2_conf_split_line_n(const char *line, size_t line_len,
 /* 大小写不敏感且长度严格相等的键名比较。 */
 bool aria2_conf_key_equals(const char *key, const char *name);
 
-/* 清洗原始 Tracker 列表（去注释、校协议、O(N) 哈希去重），输出逗号分隔列表并返回条数。 */
+/* 清洗原始 Tracker 列表（去注释、校协议、O(N) 哈希去重），输出逗号分隔列表并返回条数。
+ * 允许 out_buf == raw 原地清洗（输出长度严格不大于已扫描的输入前缀），避免双份大缓冲。 */
 size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, size_t out_cap);
 
 /* 在内存中替换或追加 `key=new_value`（保留原文件 BOM 与换行符风格，清理重复同名键）。 */
 size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
                                        const char *new_value, char *out_buf, size_t out_cap);
+
+/* 计算 aria2_json_escape() 对 src 产生的精确字节数（不含 '\0'），供调用方按需精确分配。 */
+size_t aria2_json_escaped_len(const char *src);
 
 /* 将 UTF-8 字符串转义为可安全嵌入 JSON 双引号字面量的文本（跳过控制字符）。 */
 size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap);

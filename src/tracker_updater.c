@@ -277,25 +277,22 @@ static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
                     if (!is_aborted() && !overflow && !read_err && buf && len > 0) {
                         buf[len] = '\0';
                         /*
-                         * 净化后的列表永远不长于原始正文（只做子集提取与分隔符折叠），
-                         * 立即在镜像循环内校验：若镜像返回了 HTTP 200 的 HTML 拦截页，
-                         * count == 0 会释放缓冲并自动回退到下一个镜像。
+                         * 原地净化（消除双份 256 KB 峰值分配）：净化后的列表严格不长于
+                         * 原始正文；立即在镜像循环内校验，若镜像返回 HTML 质询页则
+                         * count == 0，释放缓冲并回退到下一个镜像。
                          */
-                        char *clean = (char *)malloc(len + 1);
-                        if (clean) {
-                            size_t count = aria2_sanitize_trackers(buf, len, clean, len + 1);
-                            free(buf);
-                            buf = NULL;
-                            if (count > 0) {
-                                *out_clean = clean;
-                                *out_count = count;
-                                ok = true;
-                            } else {
-                                free(clean);
+                        size_t count = aria2_sanitize_trackers(buf, len, buf, len + 1);
+                        if (count > 0) {
+                            size_t clean_len = strlen(buf);
+                            if (cap > clean_len + 4096) {
+                                char *shrunk = (char *)realloc(buf, clean_len + 1);
+                                if (shrunk) buf = shrunk;
                             }
+                            *out_clean = buf;
+                            *out_count = count;
+                            ok = true;
                         } else {
                             free(buf);
-                            buf = NULL;
                         }
                     } else {
                         free(buf);

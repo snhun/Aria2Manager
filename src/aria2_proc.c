@@ -715,12 +715,17 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     if (!rpc_secret) rpc_secret = "";
 
     size_t secret_len = strlen(rpc_secret);
-    size_t trk_len = strlen(trackers_csv);
-    if (secret_len > ARIA2_CONF_SECRET_MAX || trk_len > (SIZE_MAX - 256 - secret_len * 2) / 2) {
+    if (secret_len > ARIA2_CONF_SECRET_MAX) {
+        return false;
+    }
+    /* 按转义后的精确字节数分配，避免对已净化的 Tracker 列表盲目双倍分配堆内存。 */
+    size_t esc_secret_len = aria2_json_escaped_len(rpc_secret);
+    size_t esc_trk_len = aria2_json_escaped_len(trackers_csv);
+    if (esc_trk_len > SIZE_MAX - 256 - esc_secret_len) {
         return false;
     }
 
-    size_t cap = trk_len * 2 + secret_len * 2 + 256;
+    size_t cap = esc_trk_len + esc_secret_len + 256;
     char *body = (char *)malloc(cap);
     if (!body) return false;
 

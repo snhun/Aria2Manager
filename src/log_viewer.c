@@ -381,8 +381,10 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
      * becomes one U+FFFD), so `len` units are always enough and the text is
      * converted in a single pass instead of a sizing pass plus a real one.
      */
-    WCHAR stack_wbuf[512];
-    WCHAR stack_norm[1024];
+    /* Align with refresh_log_content's 2048-byte stack read buffer so typical
+       <= 2 KB incremental ticks complete with zero heap allocations. */
+    WCHAR stack_wbuf[2048];
+    WCHAR stack_norm[3072];
     bool heap_wbuf = (len + 1 > sizeof(stack_wbuf) / sizeof(WCHAR));
     WCHAR *wbuf = heap_wbuf ? (WCHAR *)malloc((len + 1) * sizeof(WCHAR)) : stack_wbuf;
     if (!wbuf) return;
@@ -421,14 +423,22 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
         auto_follow = (sel_start == sel_end) && edit_is_at_bottom(lv->edit_hwnd);
 
+        size_t est_lines = 1;
+        for (int i = 0; i < wlen; ++i) {
+            if (wbuf[i] == L'\n') est_lines++;
+        }
+        long long est_incoming = (long long)wlen + (long long)est_lines * 10LL;
         cur_len = GetWindowTextLengthW(lv->edit_hwnd);
-        if ((long long)cur_len + (long long)wlen > LOG_TRIM_THRESHOLD) {
+        if ((long long)cur_len + est_incoming > LOG_TRIM_THRESHOLD) {
             /* Redraw stays off until the append below finishes: re-enabling it
                here would repaint the half-updated control and then repaint again
                once the new lines land. */
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             frozen = true;
-            trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, wlen, &trimmed_lines);
+            int trim_need = (est_incoming > LOG_TRIM_THRESHOLD)
+                                ? LOG_TRIM_THRESHOLD
+                                : (int)est_incoming;
+            trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, trim_need, &trimmed_lines);
             cur_len -= trimmed_chars;
             if (cur_len == 0) {
                 lv->at_line_start = true;
@@ -476,7 +486,10 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         }
         for (size_t i = 0; i < head_len; ++i) {
             WCHAR ch = head[i];
-            if (ch == L'\r') {
+            /* Skip CR (normalized to CRLF below) and embedded NULs (e.g. sparse
+               holes left when aria2c keeps writing after SetEndOfFile truncation),
+               otherwise SetWindowTextW / EM_REPLACESEL would stop at the first NUL. */
+            if (ch == L'\r' || ch == L'\0') {
                 continue;
             }
             if (ch == L'\n') {
@@ -497,21 +510,26 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         norm[o] = L'\0';
 
         if (!do_append) {
-            /* Full replacement: freeze, then invalidate client + scrollbar together. */
-            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
-            SetWindowTextW(lv->edit_hwnd, norm);
-            int end_len = GetWindowTextLengthW(lv->edit_hwnd);
-            SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
-            SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
-            SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
-            RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
-            lv->follow = true;
-            lv->has_real_content = true;
-            /* 首次加载到真实日志后立刻点亮“全选/复制全部”，无需等待用户打开菜单。 */
-            if (lv->menu_file_state >= 0) {
-                sync_menu_state(lv, (lv->menu_file_state & 1) != 0);
+            if (o == 0) {
+                reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
+                invalidate_status(lv);
+            } else {
+                /* Full replacement: freeze, then invalidate client + scrollbar together. */
+                SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
+                SetWindowTextW(lv->edit_hwnd, norm);
+                int end_len = GetWindowTextLengthW(lv->edit_hwnd);
+                SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
+                SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
+                SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
+                lv->follow = true;
+                lv->has_real_content = true;
+                /* 首次加载到真实日志后立刻点亮“全选/复制全部”，无需等待用户打开菜单。 */
+                if (lv->menu_file_state >= 0) {
+                    sync_menu_state(lv, (lv->menu_file_state & 1) != 0);
+                }
+                invalidate_status(lv);
             }
-            invalidate_status(lv);
         } else if (o > 0 || frozen) {
             /* Only freeze (and repaint in one go) when the view actually shifts. */
             if (!auto_follow && !frozen) {
@@ -856,19 +874,24 @@ static void paint_frame(LogViewer *lv, HDC hdc, const RECT *rc_paint) {
         if (have_bar) {
             ExcludeClipRect(hdc, bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom);
         }
-        FillRect(hdc, &rc, lv->brush_win);
+        HBRUSH fallback = (HBRUSH)GetStockObject(lv->theme.dark ? BLACK_BRUSH : WHITE_BRUSH);
+        HBRUSH b_win   = lv->brush_win   ? lv->brush_win   : fallback;
+        HBRUSH b_frame = lv->brush_frame ? lv->brush_frame : (HBRUSH)GetStockObject(GRAY_BRUSH);
+        FillRect(hdc, &rc, b_win);
         if (border.right > border.left && border.bottom > border.top) {
-            FrameRect(hdc, &border, lv->brush_frame);
+            FrameRect(hdc, &border, b_frame);
         }
         if (have_bar) {
             RECT sep = { bar_rc.left, bar_rc.top - gap / 2, bar_rc.right, bar_rc.top - gap / 2 + 1 };
-            FillRect(hdc, &sep, lv->brush_frame);
+            FillRect(hdc, &sep, b_frame);
         }
         RestoreDC(hdc, saved);
     }
 
     if (have_bar) {
-        FillRect(hdc, &bar_rc, lv->brush_bar);
+        HBRUSH b_bar = lv->brush_bar ? lv->brush_bar
+                                     : (HBRUSH)GetStockObject(lv->theme.dark ? BLACK_BRUSH : WHITE_BRUSH);
+        FillRect(hdc, &bar_rc, b_bar);
         paint_status_text(lv, hdc, &bar_rc);
     }
 }
@@ -1064,6 +1087,9 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             if (wparam == SIZE_MINIMIZED) {
                 lv->was_minimized = true;
                 KillTimer(hwnd, LOG_REFRESH_TIMER_ID);
+                if (lv->owner_hwnd && IsWindow(lv->owner_hwnd)) {
+                    PostMessageW(lv->owner_hwnd, WM_APP_LOG_CLOSED, 0, 0);
+                }
             } else {
                 layout_children(lv);
                 if (lv->was_minimized) {
@@ -1216,6 +1242,11 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                     }
                 }
             }
+            if (lv->edit_hwnd) {
+                /* Detach custom HFONT before deleting it so the child EDIT never
+                   holds a dangling font handle during teardown. */
+                SendMessageW(lv->edit_hwnd, WM_SETFONT, 0, FALSE);
+            }
             theme_release(lv);
             lv->edit_hwnd = NULL;
             lv->hwnd = NULL;
@@ -1233,6 +1264,17 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 /* ------------------------------------------------------------------------- */
 /* Public API                                                                 */
 /* ------------------------------------------------------------------------- */
+
+static void format_log_window_title(const WCHAR *log_path, WCHAR *out, size_t cap) {
+    const WCHAR *base = L"aria2.log";
+    if (log_path && log_path[0] != L'\0') {
+        const WCHAR *slash = wcsrchr(log_path, L'\\');
+        base = (slash && slash[1] != L'\0') ? (slash + 1) : log_path;
+    }
+    _snwprintf(out, cap, L"%ls · %ls",
+               i18n_tr(L"Aria2 运行日志", L"Aria2 Log"), base);
+    out[cap - 1] = L'\0';
+}
 
 static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (!lv || !log_path) return;
@@ -1288,9 +1330,11 @@ static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, con
         }
     }
 
+    WCHAR title[MAX_PATH + 32];
+    format_log_window_title(lv->log_path, title, sizeof(title) / sizeof(WCHAR));
     HWND hwnd = CreateWindowExW(
         0, LOG_VIEWER_CLASS,
-        i18n_tr(L"Aria2 运行日志 · aria2.log", L"Aria2 Log · aria2.log"),
+        title,
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         x, y, w, h,
         NULL, NULL, hinst, lv);
@@ -1320,6 +1364,9 @@ void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path) {
 
     wcsncpy(lv->log_path, log_path, MAX_PATH - 1);
     lv->log_path[MAX_PATH - 1] = L'\0';
+    WCHAR title[MAX_PATH + 32];
+    format_log_window_title(lv->log_path, title, sizeof(title) / sizeof(WCHAR));
+    SetWindowTextW(lv->hwnd, title);
     bool minimized = (IsIconic(lv->hwnd) != FALSE);
     reset_viewer_state(lv);
     lv->was_minimized = minimized;
@@ -1362,6 +1409,10 @@ bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path) {
 
 bool log_viewer_is_open(const LogViewer *lv) {
     return lv && lv->hwnd && IsWindow(lv->hwnd);
+}
+
+bool log_viewer_is_active(const LogViewer *lv) {
+    return log_viewer_is_open(lv) && !IsIconic(lv->hwnd);
 }
 
 bool log_viewer_handle_message(LogViewer *lv, const MSG *msg) {

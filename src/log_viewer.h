@@ -62,6 +62,8 @@ void log_viewer_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WC
 void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_is_open(const LogViewer *lv);
+/* 窗口已打开且未最小化时返回 true（最小化时定时器已停，可视为空闲并回收工作集）。 */
+bool log_viewer_is_active(const LogViewer *lv);
 
 /*
  * 在主消息循环 TranslateMessage 之前拦截日志窗口的快捷键：
