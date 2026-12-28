@@ -369,7 +369,6 @@ bool crash_handler_has_previous_dump(void) {
 }
 
 void crash_handler_mark_notified(void) {
-    s_have_previous_dump = false;
     if (s_dir[0] == L'\0' || s_latest_recent_dump[0] == L'\0') return;
 
     WCHAR mark_path[MAX_PATH];
@@ -377,16 +376,34 @@ void crash_handler_mark_notified(void) {
     if (n < 0 || n >= MAX_PATH) return;
     mark_path[MAX_PATH - 1] = L'\0';
 
+    /* 临时名带 PID，避免多实例/残留临时文件冲突；先写同目录临时文件再原子替换。 */
+    WCHAR tmp_path[MAX_PATH];
+    int nt = _snwprintf(tmp_path, MAX_PATH, L"%ls\\%ls.%lu.tmp",
+                        s_dir, CRASH_NOTIFIED_MARK_FILE,
+                        (unsigned long)GetCurrentProcessId());
+    if (nt < 0 || nt >= MAX_PATH) return;
+    tmp_path[MAX_PATH - 1] = L'\0';
+
     char utf8[64];
     int ulen = WideCharToMultiByte(CP_UTF8, 0, s_latest_recent_dump, -1, utf8, (int)sizeof(utf8), NULL, NULL);
     if (ulen <= 1) return;
 
-    HANDLE hf = CreateFileW(mark_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+    HANDLE hf = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf != INVALID_HANDLE_VALUE) {
-        (void)win_write_file_exact(hf, utf8, (DWORD)(ulen - 1));
-        CloseHandle(hf);
+    if (hf == INVALID_HANDLE_VALUE) return;
+
+    bool written = win_write_file_exact(hf, utf8, (DWORD)(ulen - 1));
+    CloseHandle(hf);
+    if (!written) {
+        DeleteFileW(tmp_path);
+        return;
     }
+
+    if (!MoveFileExW(tmp_path, mark_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp_path);
+        return;
+    }
+    s_have_previous_dump = false;
 }
 
 void crash_handler_get_dir(WCHAR *out, size_t cap) {
