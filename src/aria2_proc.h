@@ -49,7 +49,7 @@ typedef struct Aria2Proc {
     char            running_rpc_secret[ARIA2_CONF_SECRET_MAX];
     WCHAR           running_log_path[MAX_PATH];
 
-    /* 仅当配置存在性或文件内容哈希真正变化时递增，避免无实质改动的 touch 误报需重启。 */
+    /* 仅当配置存在性或内容哈希（超大文件为 size+mtime）真正变化时递增，避免 touch 误报需重启。 */
     unsigned int    conf_generation;
     unsigned int    launch_conf_generation;
     uint64_t        conf_content_hash;
@@ -61,7 +61,6 @@ typedef struct Aria2Proc {
     bool            conf_readable;
     bool            conf_oversized;
     bool            conf_has_log_key;
-    bool            conf_has_log;
     bool            conf_has_log_level;
     bool            conf_has_input_file_key;
     bool            conf_has_save_session_key;
@@ -88,7 +87,9 @@ typedef struct Aria2Proc {
 void   aria2_set_process_ecoqos(HANDLE hproc, bool enable);
 /* 初始化路径、配置缓存与 Job Object；任何子步骤失败均记录降级状态而不中断启动。 */
 bool   aria2_proc_init(Aria2Proc *ctx);
+/* 轻量刷新：size+mtime 未变且缓存可读时零 ReadFile/零锁等待快返回；供 UI 点击惰性刷新使用。 */
 void   aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
+/* 强制刷新：始终按磁盘内容哈希全量核对；供 conf_watch 通知与启动前强读兜底 FAT32 同尺寸改写。 */
 void   aria2_proc_refresh_conf_force(Aria2Proc *ctx);
 bool   aria2_proc_start(Aria2Proc *ctx);
 bool   aria2_proc_restart(Aria2Proc *ctx);

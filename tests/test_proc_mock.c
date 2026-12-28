@@ -82,6 +82,7 @@ static int g_assign_job_calls = 0;
 static int g_create_file_total_calls = 0;
 static int g_create_file_unc_count = 0;
 static int g_unc_attr_ex_calls = 0;
+static int g_read_file_calls = 0;
 
 /* Fake TCP socket model */
 typedef struct FakeSock {
@@ -233,6 +234,7 @@ static void reset_mocks(void) {
     g_create_file_total_calls = 0;
     g_create_file_unc_count = 0;
     g_unc_attr_ex_calls = 0;
+    g_read_file_calls = 0;
     g_closesocket_calls = 0;
     g_wsa_startup_calls = 0;
     g_wsa_cleanup_calls = 0;
@@ -604,6 +606,7 @@ BOOL WINAPI WriteFile(HANDLE h, const void *buf, DWORD to_write, DWORD *written,
 }
 BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD to_read, DWORD *read, void *ov) {
     (void)ov;
+    g_read_file_calls++;
     OpenHandle *oh = (OpenHandle *)h;
     size_t avail = oh->len - oh->pos;
     size_t n = to_read < avail ? to_read : avail;
@@ -927,7 +930,7 @@ static void test_autogen_rpc_secret_variants(void) {
     aria2_proc_cleanup(&ctx);
 }
 
-/* P2-1: start always strong-reads conf, ignoring FAT32 same-size/same-mtime edits and mtime cache shortcuts. */
+/* P2-1: start and refresh_force strong-read conf, ignoring FAT32 same-size/same-mtime edits. */
 static void test_fat32_forced_reload_on_start_and_refresh(void) {
     reset_mocks();
     const char *conf1 =
@@ -954,8 +957,8 @@ static void test_fat32_forced_reload_on_start_and_refresh(void) {
     CHECK(strlen(conf1) == strlen(conf2));
     put_vfile(L"C:\\app\\aria2.conf", conf2, strlen(conf2), 1000);
 
-    aria2_proc_refresh_conf_if_changed(&ctx);
-    CHECK(ctx.rpc_port == 6801); /* conservative content-hash refresh catches FAT32 edit */
+    aria2_proc_refresh_conf_force(&ctx);
+    CHECK(ctx.rpc_port == 6801); /* force content-hash refresh catches FAT32 same-size/mtime edit */
     CHECK(strcmp(ctx.rpc_secret, "bbbb") == 0);
     CHECK(aria2_proc_start(&ctx));
     CHECK(ctx.running_rpc_port == 6801);
@@ -1056,7 +1059,7 @@ static void test_conf_open_retry_sleep_cap(void) {
     CHECK(ctx.conf_readable == false);
     CHECK(ctx.rpc_port == 6800); /* previous trusted port retained */
 
-    /* With prior trusted hash start uses that retained snapshot; without any trusted hash it refuses. */
+    /* Without any trusted hash start refuses; even with a prior trusted hash a locked conf must not blind-launch. */
     Aria2Proc fresh;
     vf->open_fail_times = -1;
     vf->open_fail_err = ERROR_SHARING_VIOLATION;
@@ -1354,6 +1357,216 @@ static void test_path_resolution_and_escaping(void) {
     CHECK(strstr(buf, "\"params\":[\"token:a\\\"b\\\\c\\n\\u0001\"]") != NULL);
 }
 
+/* P2-4: existing conf locked by sharing violation refuses blind launch from stale trusted snapshot. */
+static void test_unreadable_conf_refuses_blind_start(void) {
+    reset_mocks();
+    put_vfile(L"C:\\app\\aria2c.exe", "MZ", 2, 1);
+    const char *conf = "enable-rpc=true\nrpc-listen-port=7123\nlog=my.log\n";
+    put_vfile(L"C:\\app\\aria2.conf", conf, strlen(conf), 1000);
+    Aria2Proc ctx;
+    CHECK(aria2_proc_init(&ctx));
+    CHECK(ctx.conf_hash_valid == true);
+    CHECK(ctx.conf_readable == true);
+    CHECK(ctx.rpc_port == 7123);
+
+    VFile *vf = find_vfile(L"C:\\app\\aria2.conf");
+    vf->open_fail_times = -1;
+    vf->open_fail_err = ERROR_SHARING_VIOLATION;
+    int procs_before = g_proc_count;
+
+    /* Cached hash is still valid and port 7123 retained, but start/restart must never CreateProcess. */
+    CHECK(aria2_proc_start(&ctx) == false);
+    CHECK(g_proc_count == procs_before);
+    CHECK(ctx.process_handle == NULL);
+    CHECK(ctx.conf_exists == true);
+    CHECK(ctx.conf_readable == false);
+    CHECK(ctx.conf_hash_valid == true);
+    CHECK(aria2_proc_restart(&ctx) == false);
+    CHECK(g_proc_count == procs_before);
+    CHECK(ctx.process_handle == NULL);
+
+    /* Lock released: normal start restores reading and freezes port 7123 into running snapshot. */
+    vf->open_fail_times = 0;
+    CHECK(aria2_proc_start(&ctx) == true);
+    CHECK(ctx.conf_readable == true);
+    CHECK(ctx.running_rpc_enabled == true);
+    CHECK(ctx.running_rpc_port == 7123);
+    CHECK(g_proc_count == procs_before + 1);
+
+    /* Restart while an old instance is running: old stops, but locked conf blocks pulling a new one. */
+    vf->open_fail_times = -1;
+    vf->open_fail_err = ERROR_SHARING_VIOLATION;
+    procs_before = g_proc_count;
+    CHECK(aria2_proc_restart(&ctx) == false);
+    CHECK(g_proc_count == procs_before);
+    CHECK(ctx.process_handle == NULL);
+    CHECK(aria2_proc_is_running(&ctx) == false);
+    CHECK(aria2_proc_start(&ctx) == false);
+    CHECK(g_proc_count == procs_before);
+
+    vf->open_fail_times = 0;
+    CHECK(aria2_proc_start(&ctx) == true);
+    CHECK(ctx.running_rpc_port == 7123);
+    aria2_proc_cleanup(&ctx);
+}
+
+/* P2-4b: GetFileAttributesExW non-not-found error (ACL ACCESS_DENIED) clears stale conf_readable. */
+static void test_attr_error_marks_conf_unreadable(void) {
+    reset_mocks();
+    setup_conf_text("enable-rpc=true\nrpc-listen-port=7123\nlog=my.log\n", 1000);
+    Aria2Proc ctx;
+    CHECK(aria2_proc_init(&ctx));
+    CHECK(ctx.conf_readable == true);
+    CHECK(ctx.conf_hash_valid == true);
+
+    VFile *vf = find_vfile(L"C:\\app\\aria2.conf");
+    vf->attr_fail_times = -1;
+    vf->attr_fail_err = ERROR_ACCESS_DENIED;
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.conf_readable == false);
+    CHECK(ctx.conf_exists == true);
+    CHECK(ctx.conf_hash_valid == true); /* trusted snapshot metadata kept */
+
+    int procs_before = g_proc_count;
+    CHECK(aria2_proc_start(&ctx) == false);
+    CHECK(g_proc_count == procs_before);
+    CHECK(ctx.process_handle == NULL);
+    aria2_proc_refresh_conf_force(&ctx);
+    CHECK(ctx.conf_readable == false);
+    CHECK(aria2_proc_restart(&ctx) == false);
+    CHECK(g_proc_count == procs_before);
+
+    vf->attr_fail_times = 0;
+    CHECK(aria2_proc_start(&ctx) == true);
+    CHECK(ctx.running_rpc_port == 7123);
+    aria2_proc_cleanup(&ctx);
+}
+
+/* P3-1: oversized conf bumps conf_generation only when size/mtime/state changes; normal recovery works. */
+static void test_oversized_generation_stable_and_recovery(void) {
+    reset_mocks();
+    put_vfile(L"C:\\app\\aria2c.exe", "MZ", 2, 1);
+    size_t len = ARIA2_CONF_MAX_BYTES + 100;
+    char *big = (char *)malloc(len + 64 + 1);
+    CHECK(big != NULL);
+    const char prefix[] = "enable-rpc=true\nrpc-listen-port=7000\n";
+    memcpy(big, prefix, sizeof(prefix) - 1);
+    memset(big + sizeof(prefix) - 1, '#', len + 64 - (sizeof(prefix) - 1));
+    big[len + 64] = '\0';
+    put_vfile(L"C:\\app\\aria2.conf", big, len, 2000);
+
+    Aria2Proc ctx;
+    CHECK(aria2_proc_init(&ctx));
+    CHECK(ctx.conf_oversized == true);
+    CHECK(ctx.conf_hash_valid == false);
+    unsigned int gen0 = ctx.conf_generation;
+
+    for (int i = 0; i < 25; ++i) {
+        if (i % 2 == 0) aria2_proc_refresh_conf_if_changed(&ctx);
+        else aria2_proc_refresh_conf_force(&ctx);
+        CHECK(ctx.conf_generation == gen0);
+        CHECK(ctx.conf_oversized == true);
+    }
+    CHECK(aria2_proc_start(&ctx) == false); /* also strong-reloads; unchanged oversized must not bump gen */
+    CHECK(ctx.conf_generation == gen0);
+
+    /* Same mtime, different size -> generation advances once, then stays stable again. */
+    put_vfile(L"C:\\app\\aria2.conf", big, len + 64, 2000);
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.conf_generation == gen0 + 1);
+    CHECK(ctx.conf_oversized == true);
+    gen0 = ctx.conf_generation;
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.conf_generation == gen0);
+
+    /* Same size, different mtime -> generation advances once. */
+    put_vfile(L"C:\\app\\aria2.conf", big, len + 64, 2001);
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.conf_generation == gen0 + 1);
+    gen0 = ctx.conf_generation;
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.conf_generation == gen0);
+    free(big);
+
+    /* Shrinking back to normal restores parsed cache and managed start. */
+    const char *normal = "enable-rpc=true\nrpc-listen-port=7345\n";
+    put_vfile(L"C:\\app\\aria2.conf", normal, strlen(normal), 3000);
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.conf_oversized == false);
+    CHECK(ctx.conf_hash_valid == true);
+    CHECK(ctx.conf_readable == true);
+    CHECK(ctx.rpc_port == 7345);
+    CHECK(ctx.conf_generation == gen0 + 1);
+    CHECK(aria2_proc_start(&ctx) == true);
+    CHECK(ctx.running_rpc_port == 7345);
+    aria2_proc_cleanup(&ctx);
+}
+
+/* 7.1: refresh_if_changed skips I/O on unchanged size+mtime; refresh_force catches FAT32 edits. */
+static void test_refresh_if_changed_fast_path(void) {
+    reset_mocks();
+    setup_conf_text("enable-rpc=true\nrpc-listen-port=6800\n", 1000);
+    Aria2Proc ctx;
+    CHECK(aria2_proc_init(&ctx));
+    CHECK(ctx.conf_readable == true && ctx.conf_hash_valid == true);
+    unsigned int gen0 = ctx.conf_generation;
+
+    int cf0 = g_create_file_total_calls;
+    int rf0 = g_read_file_calls;
+    int sl0 = g_sleep_calls;
+    ULONGLONG st0 = g_sleep_total_ms;
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(g_create_file_total_calls == cf0); /* zero CreateFileW */
+    CHECK(g_read_file_calls == rf0);         /* zero ReadFile */
+    CHECK(g_sleep_calls == sl0 && g_sleep_total_ms == st0);
+    CHECK(ctx.conf_generation == gen0);
+
+    /* Locked conf with unchanged mtime+size: fast path does not call CreateFileW or sleep 100ms. */
+    VFile *vf = find_vfile(L"C:\\app\\aria2.conf");
+    vf->open_fail_times = -1;
+    vf->open_fail_err = ERROR_SHARING_VIOLATION;
+    cf0 = g_create_file_total_calls;
+    ULONGLONG t0 = g_tick;
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(g_create_file_total_calls == cf0);
+    CHECK(g_tick - t0 == 0);
+    CHECK(g_sleep_total_ms == st0);
+    CHECK(ctx.conf_readable == true);
+    vf->open_fail_times = 0;
+
+    /* mtime change triggers real read and content-hash generation check. */
+    const char *c1 = "enable-rpc=true\nrpc-listen-port=6801\n";
+    put_vfile(L"C:\\app\\aria2.conf", c1, strlen(c1), 1001);
+    rf0 = g_read_file_calls;
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(g_read_file_calls == rf0 + 1);
+    CHECK(ctx.rpc_port == 6801);
+    CHECK(ctx.conf_generation == gen0 + 1);
+
+    /* size change with same mtime triggers real read. */
+    const char *bigger = "enable-rpc=true\nrpc-listen-port=6802\n#pad\n";
+    put_vfile(L"C:\\app\\aria2.conf", bigger, strlen(bigger), 1001);
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.rpc_port == 6802);
+
+    /* Same mtime+size rewrite: if_changed fast path skips, force hash refresh catches immediately. */
+    const char *same_len = "enable-rpc=true\nrpc-listen-port=6803\n#pad\n";
+    CHECK(strlen(same_len) == strlen(bigger));
+    put_vfile(L"C:\\app\\aria2.conf", same_len, strlen(same_len), 1001);
+    aria2_proc_refresh_conf_if_changed(&ctx);
+    CHECK(ctx.rpc_port == 6802);
+    aria2_proc_refresh_conf_force(&ctx);
+    CHECK(ctx.rpc_port == 6803);
+
+    /* start still strong-reads same mtime+size edits without any prior refresh. */
+    const char *same_len2 = "enable-rpc=true\nrpc-listen-port=6804\n#pad\n";
+    CHECK(strlen(same_len2) == strlen(bigger));
+    put_vfile(L"C:\\app\\aria2.conf", same_len2, strlen(same_len2), 1001);
+    CHECK(aria2_proc_start(&ctx) == true);
+    CHECK(ctx.running_rpc_port == 6804);
+    aria2_proc_cleanup(&ctx);
+}
+
 int main(void) {
     test_slow_savesession_persists_within_budget();
     test_stop_worst_case_and_manual_responsiveness();
@@ -1370,6 +1583,10 @@ int main(void) {
     test_rpc_deadline_and_connect_fallback();
     test_tracker_timeout_and_unc_guards();
     test_path_resolution_and_escaping();
-    printf("ALL PROC MOCK REGRESSION TESTS PASSED (15 groups)\n");
+    test_unreadable_conf_refuses_blind_start();
+    test_attr_error_marks_conf_unreadable();
+    test_oversized_generation_stable_and_recovery();
+    test_refresh_if_changed_fast_path();
+    printf("ALL PROC MOCK REGRESSION TESTS PASSED (19 groups)\n");
     return 0;
 }

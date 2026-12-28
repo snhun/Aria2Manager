@@ -260,17 +260,14 @@ static void format_default_file_path(const WCHAR *base_dir, const WCHAR *filenam
 
 /*
  * Reset every conf-derived field. `has_conf` keeps the launch mode stable: the
- * caller launches `aria2c --conf-path=...` whenever a conf exists, even when the
- * file cannot be read right now (sharing violation during an atomic rewrite, AV
- * scan, ...), so a transient I/O failure can never silently downgrade us to the
- * no-config launch path.
+ * cache keeps `conf_exists=true` (never silently downgrading to the no-conf
+ * launch path) so start_ex can refuse to launch until the conf is readable again.
  */
 static void reset_conf_derived(Aria2Proc *ctx, bool has_conf, bool readable) {
     ctx->conf_exists = has_conf;
     ctx->conf_readable = readable;
     ctx->conf_oversized = false;
     ctx->conf_has_log_key = false;
-    ctx->conf_has_log = false;
     ctx->conf_has_log_level = false;
     ctx->conf_has_input_file_key = false;
     ctx->conf_has_save_session_key = false;
@@ -323,7 +320,6 @@ static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
                     !(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))) {
                     wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
                     ctx->log_path[MAX_PATH - 1] = L'\0';
-                    ctx->conf_has_log = true;
                 } else {
                     /* 目录路径（如 log=. / log=C:\）不能作为日志文件，也不开启查看入口。 */
                     ctx->log_path[0] = L'\0';
@@ -380,10 +376,16 @@ static void note_unreadable_conf(Aria2Proc *ctx) {
 
 static void apply_empty_or_oversized_conf(Aria2Proc *ctx, ULONGLONG fsize,
                                           FILETIME mtime, DWORD size_lo, DWORD size_hi) {
+    bool oversized_meta_changed =
+        !ctx->conf_exists || !ctx->conf_oversized ||
+        ctx->conf_size_low != size_lo || ctx->conf_size_high != size_hi ||
+        ctx->conf_mtime.dwLowDateTime != mtime.dwLowDateTime ||
+        ctx->conf_mtime.dwHighDateTime != mtime.dwHighDateTime;
     uint64_t empty_hash = aria2_fnv1a_64("", 0);
-    bool changed = !ctx->conf_exists || !ctx->conf_hash_valid ||
-                   fsize > ARIA2_CONF_MAX_BYTES ||
-                   ctx->conf_content_hash != empty_hash;
+    bool changed = (fsize > ARIA2_CONF_MAX_BYTES)
+                       ? oversized_meta_changed
+                       : (!ctx->conf_exists || !ctx->conf_hash_valid ||
+                          ctx->conf_content_hash != empty_hash);
     if (changed) {
         ctx->conf_generation++;
     }
@@ -402,7 +404,7 @@ static void apply_empty_or_oversized_conf(Aria2Proc *ctx, ULONGLONG fsize,
     ctx->conf_size_high = size_hi;
 }
 
-static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *known) {
+static void reload_conf_cache(Aria2Proc *ctx) {
     if (!ctx) return;
     if (ctx->conf_path[0] == L'\0') {
         if (ctx->conf_exists) {
@@ -413,35 +415,35 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         return;
     }
 
-    WIN32_FILE_ATTRIBUTE_DATA local;
-    const WIN32_FILE_ATTRIBUTE_DATA *fad = known;
-    if (!fad) {
-        if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &local)) {
-            DWORD err = GetLastError();
-            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-                if (!ctx->conf_exists) {
-                    reset_conf_derived(ctx, false, false);
-                    return;
-                }
-                /* 原子 Delete+rename 间隙防抖：首次 missing 保留上次可信快照，
-                   连续第 2 次独立观测仍 missing 才认定文件真正被删除。 */
-                if (ctx->conf_missing_streak < 2) {
-                    ctx->conf_missing_streak++;
-                }
-                if (ctx->conf_missing_streak < 2) {
-                    return;
-                }
-                ctx->conf_generation++;
-                ctx->conf_hash_valid = false;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            if (!ctx->conf_exists) {
                 reset_conf_derived(ctx, false, false);
+                return;
             }
-            return;
+            /* 原子 Delete+rename 间隙防抖：首次 missing 保留上次可信快照，
+               连续第 2 次独立观测仍 missing 才认定文件真正被删除。 */
+            if (ctx->conf_missing_streak < 2) {
+                ctx->conf_missing_streak++;
+            }
+            if (ctx->conf_missing_streak < 2) {
+                return;
+            }
+            ctx->conf_generation++;
+            ctx->conf_hash_valid = false;
+            reset_conf_derived(ctx, false, false);
+        } else {
+            /* ACL 拒绝等非 not-found 属性读取失败：文件并未确认消失，但绝不能保留过期的可读标记。 */
+            ctx->conf_missing_streak = 0;
+            note_unreadable_conf(ctx);
         }
-        fad = &local;
+        return;
     }
     ctx->conf_missing_streak = 0;
 
-    if (fad->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         if (ctx->conf_exists) {
             ctx->conf_generation++;
         }
@@ -450,11 +452,11 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         return;
     }
 
-    ULONGLONG stat_size = ((ULONGLONG)fad->nFileSizeHigh << 32) | (ULONGLONG)fad->nFileSizeLow;
+    ULONGLONG stat_size = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
 
     if (stat_size == 0 || stat_size > ARIA2_CONF_MAX_BYTES) {
-        apply_empty_or_oversized_conf(ctx, stat_size, fad->ftLastWriteTime,
-                                      fad->nFileSizeLow, fad->nFileSizeHigh);
+        apply_empty_or_oversized_conf(ctx, stat_size, fad.ftLastWriteTime,
+                                      fad.nFileSizeLow, fad.nFileSizeHigh);
         return;
     }
 
@@ -550,14 +552,27 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
 
 void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
     if (!ctx || ctx->conf_path[0] == L'\0') return;
-    /* 配置文件仅几 KB：保守按内容哈希核对（同时内部处理 missing 防抖），
-       不再依赖 FAT32 粗粒度 mtime+size 捷径（conf_watch 失效时也不会漏检）。 */
-    reload_conf_cache(ctx, NULL);
+    /* UI 点击轻量路径：缓存可信且 size+mtime 未变时零 ReadFile、零 malloc、零锁重试直接返回。
+       FAT32 同尺寸同 mtime 改写由 conf_watch 的 force 路径与启动前强读兜底；
+       missing 防抖、锁文件重读和属性错误统一交由 reload_conf_cache 处理。 */
+    if (ctx->conf_readable && ctx->conf_hash_valid && !ctx->conf_oversized &&
+        ctx->conf_missing_streak == 0) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad) &&
+            !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            fad.nFileSizeLow == ctx->conf_size_low &&
+            fad.nFileSizeHigh == ctx->conf_size_high &&
+            fad.ftLastWriteTime.dwLowDateTime == ctx->conf_mtime.dwLowDateTime &&
+            fad.ftLastWriteTime.dwHighDateTime == ctx->conf_mtime.dwHighDateTime) {
+            return;
+        }
+    }
+    reload_conf_cache(ctx);
 }
 
 void aria2_proc_refresh_conf_force(Aria2Proc *ctx) {
     if (!ctx) return;
-    reload_conf_cache(ctx, NULL);
+    reload_conf_cache(ctx);
 }
 
 /* 当用户修复 aria2.conf 时，只要不是手动停止，无论处于退避等待还是已熔断都立即重置并重试。 */
@@ -898,7 +913,7 @@ bool aria2_proc_init(Aria2Proc *ctx) {
     if (ctx->base_dir[0] == L'\0') {
         return false;
     }
-    reload_conf_cache(ctx, NULL);
+    reload_conf_cache(ctx);
 
     HANDLE hjob = CreateJobObjectW(NULL, NULL);
     if (hjob) {
@@ -966,7 +981,7 @@ static void generate_autogen_secret(char out_hex[33]) {
     out_hex[32] = '\0';
 }
 
-static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
+static bool aria2_proc_start_ex(Aria2Proc *ctx) {
     if (!ctx || ctx->aria2_exe[0] == L'\0') return false;
     if (aria2_proc_is_running(ctx)) {
         /* 旧进程仍在运行则绝不拉起第二个 aria2c 并发写 session。 */
@@ -977,13 +992,12 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
 
     /* 启动不是高频路径（本地读几 KB <1ms）：一律绕过 mtime+size 捷径强读磁盘，
        确保 running_* 快照与注入的默认 CLI 参数不会反向覆盖新配置。 */
-    (void)force_reload;
     ctx->conf_missing_streak = 0;
-    reload_conf_cache(ctx, NULL);
+    reload_conf_cache(ctx);
     if (ctx->conf_missing_streak > 0) {
         /* 首次撞见 missing：给编辑器 rename 留 15ms 做一次有界二次复核，仍缺失才认删。 */
         Sleep(15);
-        reload_conf_cache(ctx, NULL);
+        reload_conf_cache(ctx);
     }
 
     if (!win_file_exists(ctx->aria2_exe)) {
@@ -995,9 +1009,10 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     if (ctx->conf_oversized) {
         return false;
     }
-    /* 若 aria2.conf 存在但因短暂独占锁导致首次从未成功读取，
-       推迟本次启动交由退避重试，避免把未知 RPC 状态伪造为 false 固化进运行快照。 */
-    if (ctx->conf_exists && !ctx->conf_readable && !ctx->conf_hash_valid) {
+    /* 配置文件存在但当前不可读（独占锁/ACL 拒绝等）时一律拒绝启动：
+       aria2c 打不开 --conf-path 会静默跳过配置以 enable-rpc=false 裸跑，而管理器若按旧缓存
+       快照托管则退出时向错误端口发 RPC 超时强杀丢会话。交由退避重试等锁释放后再拉起。 */
+    if (ctx->conf_exists && !ctx->conf_readable) {
         return false;
     }
 
@@ -1139,7 +1154,7 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
 }
 
 bool aria2_proc_start(Aria2Proc *ctx) {
-    return aria2_proc_start_ex(ctx, false);
+    return aria2_proc_start_ex(ctx);
 }
 
 static bool aria2_proc_stop(Aria2Proc *ctx, bool is_shutdown) {
@@ -1227,7 +1242,7 @@ bool aria2_proc_restart(Aria2Proc *ctx) {
     }
     ctx->manual_stopped = false;
     aria2_retry_reset(&ctx->retry);
-    return aria2_proc_start_ex(ctx, true);
+    return aria2_proc_start_ex(ctx);
 }
 
 bool aria2_proc_stop_manual(Aria2Proc *ctx) {
