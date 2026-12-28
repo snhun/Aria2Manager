@@ -4,9 +4,9 @@
 #include <winsock2.h>
 
 #include "aria2_proc.h"
-#include "resource.h"
 #include "conf_text.h"
 #include "rpc_proto.h"
+#include "sys_dll.h"
 #include "win_io.h"
 
 #include <limits.h>
@@ -65,15 +65,7 @@ void aria2_set_process_ecoqos(HANDLE hproc, bool enable) {
     }
 }
 
-static bool is_shutting_down(Aria2Proc *ctx) {
-    return InterlockedCompareExchange(&ctx->shutting_down, 0, 0) != 0;
-}
-
-static void release_process_handles(Aria2Proc *ctx) {
-    if (ctx->wait_handle) {
-        UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);
-        ctx->wait_handle = NULL;
-    }
+static void release_process_handle(Aria2Proc *ctx) {
     if (ctx->process_handle) {
         CloseHandle(ctx->process_handle);
         ctx->process_handle = NULL;
@@ -525,7 +517,87 @@ static void rotate_log_if_needed(const WCHAR *log_path) {
     MoveFileExW(log_path, backup, MOVEFILE_REPLACE_EXISTING);
 }
 
-static bool send_http_post(SOCKET sock, const char *hdr, size_t hdr_len,
+/*
+ * 作用域化的动态 ws2_32.dll 加载（防 DLL 劫持 + 零网络栈常驻内存）：
+ * 仅在低频本机 RPC（停止/退出/热更新 Tracker）期间临时加载 ws2_32.dll 并调用
+ * WSAStartup，调用结束后立即 WSACleanup + FreeLibrary 归还引用计数；
+ * 彻底消除全局状态与线程竞争，且在 Tracker 更新或重启后不永久驻留 Winsock 内存。
+ */
+typedef int    (WSAAPI *PFN_WSAStartup)(WORD, LPWSADATA);
+typedef int    (WSAAPI *PFN_WSACleanup)(void);
+typedef SOCKET (WSAAPI *PFN_socket)(int, int, int);
+typedef int    (WSAAPI *PFN_setsockopt)(SOCKET, int, int, const char *, int);
+typedef int    (WSAAPI *PFN_getsockopt)(SOCKET, int, int, char *, int *);
+typedef int    (WSAAPI *PFN_ioctlsocket)(SOCKET, long, u_long *);
+typedef int    (WSAAPI *PFN_connect)(SOCKET, const struct sockaddr *, int);
+typedef int    (WSAAPI *PFN_select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
+typedef int    (WSAAPI *PFN_WSASend)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int    (WSAAPI *PFN_recv)(SOCKET, char *, int, int);
+typedef int    (WSAAPI *PFN_closesocket)(SOCKET);
+typedef int    (WSAAPI *PFN_WSAGetLastError)(void);
+
+typedef struct Ws2Api {
+    HMODULE             hmod;
+    PFN_WSACleanup      p_WSACleanup;
+    PFN_socket          p_socket;
+    PFN_setsockopt      p_setsockopt;
+    PFN_getsockopt      p_getsockopt;
+    PFN_ioctlsocket     p_ioctlsocket;
+    PFN_connect         p_connect;
+    PFN_select          p_select;
+    PFN_WSASend         p_WSASend;
+    PFN_recv            p_recv;
+    PFN_closesocket     p_closesocket;
+    PFN_WSAGetLastError p_WSAGetLastError;
+} Ws2Api;
+
+static bool ws2_acquire(Ws2Api *api) {
+    memset(api, 0, sizeof(*api));
+    HMODULE hws2 = aria2_load_system_dll(L"ws2_32.dll");
+    if (!hws2) return false;
+
+    PFN_WSAStartup p_startup = (PFN_WSAStartup)(ULONG_PTR)GetProcAddress(hws2, "WSAStartup");
+    api->p_WSACleanup      = (PFN_WSACleanup)(ULONG_PTR)GetProcAddress(hws2, "WSACleanup");
+    api->p_socket          = (PFN_socket)(ULONG_PTR)GetProcAddress(hws2, "socket");
+    api->p_setsockopt      = (PFN_setsockopt)(ULONG_PTR)GetProcAddress(hws2, "setsockopt");
+    api->p_getsockopt      = (PFN_getsockopt)(ULONG_PTR)GetProcAddress(hws2, "getsockopt");
+    api->p_ioctlsocket     = (PFN_ioctlsocket)(ULONG_PTR)GetProcAddress(hws2, "ioctlsocket");
+    api->p_connect         = (PFN_connect)(ULONG_PTR)GetProcAddress(hws2, "connect");
+    api->p_select          = (PFN_select)(ULONG_PTR)GetProcAddress(hws2, "select");
+    api->p_WSASend         = (PFN_WSASend)(ULONG_PTR)GetProcAddress(hws2, "WSASend");
+    api->p_recv            = (PFN_recv)(ULONG_PTR)GetProcAddress(hws2, "recv");
+    api->p_closesocket     = (PFN_closesocket)(ULONG_PTR)GetProcAddress(hws2, "closesocket");
+    api->p_WSAGetLastError = (PFN_WSAGetLastError)(ULONG_PTR)GetProcAddress(hws2, "WSAGetLastError");
+
+    if (!p_startup || !api->p_WSACleanup || !api->p_socket || !api->p_setsockopt ||
+        !api->p_getsockopt || !api->p_ioctlsocket || !api->p_connect || !api->p_select ||
+        !api->p_WSASend || !api->p_recv || !api->p_closesocket || !api->p_WSAGetLastError) {
+        FreeLibrary(hws2);
+        return false;
+    }
+
+    WSADATA wsa;
+    if (p_startup(MAKEWORD(2, 2), &wsa) != 0) {
+        FreeLibrary(hws2);
+        return false;
+    }
+    api->hmod = hws2;
+    return true;
+}
+
+static void ws2_release(Ws2Api *api) {
+    if (api->hmod) {
+        api->p_WSACleanup();
+        FreeLibrary(api->hmod);
+        api->hmod = NULL;
+    }
+}
+
+static u_short local_htons(u_short v) {
+    return (u_short)((v >> 8) | (v << 8));
+}
+
+static bool send_http_post(const Ws2Api *ws2, SOCKET sock, const char *hdr, size_t hdr_len,
                            const char *body, size_t body_len) {
     if (hdr_len > (size_t)INT_MAX || body_len > (size_t)INT_MAX) return false;
 
@@ -542,7 +614,7 @@ static bool send_http_post(SOCKET sock, const char *hdr, size_t hdr_len,
             continue;
         }
         DWORD sent = 0;
-        if (WSASend(sock, bufs + idx, 2 - idx, &sent, 0, NULL, NULL) != 0 || sent == 0) {
+        if (ws2->p_WSASend(sock, bufs + idx, 2 - idx, &sent, 0, NULL, NULL) != 0 || sent == 0) {
             return false;
         }
         while (idx < 2 && sent >= bufs[idx].len) {
@@ -558,86 +630,69 @@ static bool send_http_post(SOCKET sock, const char *hdr, size_t hdr_len,
     return true;
 }
 
-static bool connect_with_timeout(SOCKET sock, const struct sockaddr_in *addr, DWORD timeout_ms) {
+static bool connect_with_timeout(const Ws2Api *ws2, SOCKET sock, const struct sockaddr_in *addr, DWORD timeout_ms) {
     u_long nonblock = 1;
-    if (ioctlsocket(sock, FIONBIO, &nonblock) != 0) {
-        return connect(sock, (const struct sockaddr *)addr, sizeof(*addr)) == 0;
+    if (ws2->p_ioctlsocket(sock, FIONBIO, &nonblock) != 0) {
+        return ws2->p_connect(sock, (const struct sockaddr *)addr, sizeof(*addr)) == 0;
     }
 
-    int rc = connect(sock, (const struct sockaddr *)addr, sizeof(*addr));
+    int rc = ws2->p_connect(sock, (const struct sockaddr *)addr, sizeof(*addr));
     bool connected = false;
     if (rc == 0) {
         connected = true;
-    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+    } else if (ws2->p_WSAGetLastError() == WSAEWOULDBLOCK) {
         fd_set wfds, efds;
-        FD_ZERO(&wfds);
-        FD_ZERO(&efds);
-        FD_SET(sock, &wfds);
-        FD_SET(sock, &efds);
+        wfds.fd_count = 1;
+        wfds.fd_array[0] = sock;
+        efds.fd_count = 1;
+        efds.fd_array[0] = sock;
 
         struct timeval tv;
         tv.tv_sec = (long)(timeout_ms / 1000);
         tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
 
-        if (select(0, NULL, &wfds, &efds, &tv) > 0 && FD_ISSET(sock, &wfds)) {
+        if (ws2->p_select(0, NULL, &wfds, &efds, &tv) > 0 &&
+            wfds.fd_count > 0 && wfds.fd_array[0] == sock) {
             int so_err = 0;
             int opt_len = sizeof(so_err);
-            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &opt_len) == 0 && so_err == 0) {
+            if (ws2->p_getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &opt_len) == 0 && so_err == 0) {
                 connected = true;
             }
         }
     }
 
     nonblock = 0;
-    ioctlsocket(sock, FIONBIO, &nonblock);
+    ws2->p_ioctlsocket(sock, FIONBIO, &nonblock);
     return connected;
-}
-
-/*
- * Winsock is initialised at most once per process: per-call WSAStartup/WSACleanup
- * only churns the reference count, and a WSACleanup issued by the UI thread while
- * the tracker worker still owns a socket is explicitly not guaranteed to be safe.
- * Process exit reclaims the stack.
- */
-static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *context) {
-    (void)once;
-    (void)param;
-    (void)context;
-    WSADATA wsa;
-    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-}
-
-static bool ensure_winsock(void) {
-    return InitOnceExecuteOnce(&g_wsa_once, wsa_init_cb, NULL, NULL) != FALSE;
 }
 
 static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, DWORD timeout_ms) {
     if (port <= 0 || port > 65535) port = ARIA2_CONF_DEFAULT_RPC_PORT;
-    if (!ensure_winsock()) {
+    Ws2Api ws2;
+    if (!ws2_acquire(&ws2)) {
         return false;
     }
 
     bool ok = false;
-    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET sock = ws2.p_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock != INVALID_SOCKET) {
         BOOL nodelay = TRUE;
-        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
+        ws2.p_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
 
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
-        addr.sin_port = htons((u_short)port);
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = local_htons((u_short)port);
+        /* 127.0.0.1 in network byte order (little-endian Windows targets). */
+        addr.sin_addr.s_addr = 0x0100007FUL;
 
         /* 统一截止时间：connect + send + recv 共享同一 timeout_ms 预算，绝不叠加超时。 */
         ULONGLONG start_tick = GetTickCount64();
-        if (connect_with_timeout(sock, &addr, timeout_ms)) {
+        if (connect_with_timeout(&ws2, sock, &addr, timeout_ms)) {
             ULONGLONG after_conn = GetTickCount64() - start_tick;
             if (after_conn < (ULONGLONG)timeout_ms) {
                 DWORD send_remain = (DWORD)((ULONGLONG)timeout_ms - after_conn);
-                setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_remain, sizeof(send_remain));
+                ws2.p_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_remain, sizeof(send_remain));
             }
             char header[256];
             int hdr_len = _snprintf(
@@ -650,7 +705,7 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 port, (unsigned long)body_len);
             if (after_conn < (ULONGLONG)timeout_ms &&
                 hdr_len > 0 && hdr_len < (int)sizeof(header) &&
-                send_http_post(sock, header, (size_t)hdr_len, json_body, body_len)) {
+                send_http_post(&ws2, sock, header, (size_t)hdr_len, json_body, body_len)) {
                 char resp[2048];
                 size_t total = 0;
                 bool headers_parsed = false;
@@ -664,11 +719,11 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                     }
                     DWORD remain_ms = (DWORD)((ULONGLONG)timeout_ms - elapsed);
                     if (remain_ms != cur_rcvtimeo) {
-                        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
-                                   (const char *)&remain_ms, sizeof(remain_ms));
+                        ws2.p_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                                         (const char *)&remain_ms, sizeof(remain_ms));
                         cur_rcvtimeo = remain_ms;
                     }
-                    int r = recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
+                    int r = ws2.p_recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
                     if (r <= 0) break;
                     total += (size_t)r;
                     resp[total] = '\0';
@@ -695,9 +750,10 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 }
             }
         }
-        closesocket(sock);
+        ws2.p_closesocket(sock);
     }
 
+    ws2_release(&ws2);
     return ok;
 }
 
@@ -738,18 +794,8 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     return ok;
 }
 
-static VOID CALLBACK on_process_exit_cb(PVOID lpParameter, BOOLEAN TimerOrWaitFired) {
-    (void)TimerOrWaitFired;
-    Aria2Proc *ctx = (Aria2Proc *)lpParameter;
-    if (ctx && !is_shutting_down(ctx) && ctx->notify_hwnd) {
-        LONG gen = InterlockedCompareExchange(&ctx->run_gen, 0, 0);
-        PostMessageW(ctx->notify_hwnd, WM_APP_ARIA2_EXITED, (WPARAM)gen, 0);
-    }
-}
-
-void aria2_proc_init(Aria2Proc *ctx, HWND notify_hwnd) {
+void aria2_proc_init(Aria2Proc *ctx) {
     memset(ctx, 0, sizeof(*ctx));
-    ctx->notify_hwnd = notify_hwnd;
     aria2_retry_init(&ctx->retry);
 
     resolve_base_paths(ctx);
@@ -770,7 +816,7 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
         return true;
     }
 
-    release_process_handles(ctx);
+    release_process_handle(ctx);
 
     /*
      * The launch mode must follow what is on disk right now, not whatever the
@@ -785,6 +831,12 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     } else {
         aria2_proc_refresh_conf_if_changed(ctx);
     }
+
+    /* 缺少 aria2c.exe 时尽早返回，避免无意义地轮转日志或创建空会话文件。 */
+    if (!win_file_exists(ctx->aria2_exe)) {
+        return false;
+    }
+
     const bool has_conf = ctx->conf_exists;
 
     if (ctx->log_path[0] != L'\0') {
@@ -857,15 +909,8 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     ctx->running_log_path[MAX_PATH - 1] = L'\0';
 
     ctx->manual_stopped = false;
-    InterlockedIncrement(&ctx->run_gen);
-    InterlockedExchange(&ctx->shutting_down, 0);
     ctx->process_handle = pi.hProcess;
     ctx->last_start_tick = GetTickCount64();
-
-    if (!RegisterWaitForSingleObject(&ctx->wait_handle, ctx->process_handle,
-                                     on_process_exit_cb, ctx, INFINITE, WT_EXECUTEONLYONCE)) {
-        ctx->wait_handle = NULL;
-    }
     return true;
 }
 
@@ -875,14 +920,6 @@ bool aria2_proc_start(Aria2Proc *ctx) {
 
 static void aria2_proc_stop(Aria2Proc *ctx) {
     if (!ctx) return;
-
-    InterlockedExchange(&ctx->shutting_down, 1);
-    InterlockedIncrement(&ctx->run_gen);
-
-    if (ctx->wait_handle) {
-        UnregisterWaitEx(ctx->wait_handle, INVALID_HANDLE_VALUE);
-        ctx->wait_handle = NULL;
-    }
 
     if (ctx->process_handle) {
         if (WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
@@ -941,22 +978,17 @@ bool aria2_proc_retry_gave_up(const Aria2Proc *ctx) {
 }
 
 /* Retry policy lives in retry.c so it can be tested without Win32. */
-DWORD aria2_proc_on_exited(Aria2Proc *ctx, WPARAM run_gen, bool *out_gave_up) {
+DWORD aria2_proc_on_exited(Aria2Proc *ctx, bool *out_gave_up) {
     if (out_gave_up) *out_gave_up = false;
     if (!ctx) return 0;
-
-    LONG current_gen = InterlockedCompareExchange(&ctx->run_gen, 0, 0);
-    if ((LONG)run_gen != current_gen) {
-        return 0;
-    }
 
     if (!ctx->process_handle || WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
         return 0;
     }
 
-    release_process_handles(ctx);
+    release_process_handle(ctx);
 
-    if (is_shutting_down(ctx) || ctx->manual_stopped) {
+    if (ctx->manual_stopped) {
         return 0;
     }
 
@@ -975,14 +1007,8 @@ bool aria2_proc_is_running(const Aria2Proc *ctx) {
     return WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT;
 }
 
-bool aria2_proc_needs_poll(const Aria2Proc *ctx) {
-    return ctx && ctx->process_handle != NULL && ctx->wait_handle == NULL;
-}
-
-LONG aria2_proc_current_gen(const Aria2Proc *ctx) {
-    if (!ctx) return 0;
-    /* Written only by this (UI) thread, so a plain volatile read is exact. */
-    return ctx->run_gen;
+HANDLE aria2_proc_wait_handle(const Aria2Proc *ctx) {
+    return ctx ? ctx->process_handle : NULL;
 }
 
 void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap) {

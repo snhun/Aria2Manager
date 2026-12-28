@@ -56,17 +56,14 @@ if(WIN32)
         gdi32
         shell32
         advapi32
-        ws2_32
     )
 
     if(MSVC)
-        target_link_libraries(Aria2Manager PRIVATE delayimp)
         target_compile_options(Aria2Manager PRIVATE
             /utf-8 /W4 /O1 /GL /Gy /Gw /GF /Zc:inline
         )
         target_link_options(Aria2Manager PRIVATE
             /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
-            /DELAYLOAD:ws2_32.dll
         )
         set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
     else()

@@ -59,6 +59,8 @@ typedef struct LogViewer {
 
 void log_viewer_close(LogViewer *lv);
 void log_viewer_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);
+/* 双击托盘专用：窗口已最小化时优先还原并前置，其余情况切换开关。 */
+void log_viewer_restore_or_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path);
 void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_clear_file(LogViewer *lv, const WCHAR *log_path);
 bool log_viewer_is_open(const LogViewer *lv);

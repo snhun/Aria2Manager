@@ -1241,8 +1241,6 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                         lv->has_rect = true;
                     }
                 }
-            }
-            if (lv->edit_hwnd) {
                 /* Detach custom HFONT before deleting it so the child EDIT never
                    holds a dangling font handle during teardown. */
                 SendMessageW(lv->edit_hwnd, WM_SETFONT, 0, FALSE);
@@ -1341,6 +1339,7 @@ static void log_viewer_open(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, con
     if (hwnd) {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
     }
 }
 
@@ -1353,6 +1352,19 @@ void log_viewer_close(LogViewer *lv) {
 void log_viewer_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
     if (log_viewer_is_open(lv)) {
         log_viewer_close(lv);
+    } else {
+        log_viewer_open(lv, owner_hwnd, hinst, log_path);
+    }
+}
+
+void log_viewer_restore_or_toggle(LogViewer *lv, HWND owner_hwnd, HINSTANCE hinst, const WCHAR *log_path) {
+    if (log_viewer_is_open(lv)) {
+        if (IsIconic(lv->hwnd)) {
+            ShowWindow(lv->hwnd, SW_RESTORE);
+            SetForegroundWindow(lv->hwnd);
+        } else {
+            log_viewer_close(lv);
+        }
     } else {
         log_viewer_open(lv, owner_hwnd, hinst, log_path);
     }

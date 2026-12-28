@@ -17,15 +17,10 @@
 #include "tray.h"
 #include "win_io.h"
 
-#define IDLE_MEM_TRIM_DELAY_MS  5000UL
-#define TRAY_RETRY_INTERVAL_MS  1500UL
-#define TRAY_RETRY_MAX_ATTEMPTS 20U
-/*
- * Fallback supervision cadence, used only when the registered exit wait could
- * not be armed. aria2 restarting has to stay timely, but this is a rare path,
- * so a one-second poll is cheap enough to be the safety net.
- */
-#define CHILD_POLL_INTERVAL_MS  1000UL
+#define IDLE_MEM_TRIM_DELAY_MS      5000UL
+#define IDLE_MEM_TRIM_FOLLOWUP_MS   45000UL
+#define TRAY_RETRY_INTERVAL_MS      1500UL
+#define TRAY_RETRY_MAX_ATTEMPTS     20U
 
 static const WCHAR kWindowClass[] = L"Aria2ManagerHiddenWnd";
 static const WCHAR kMutexName[]   = L"Local\\Aria2Manager_SingleInstance_Mutex";
@@ -53,14 +48,26 @@ bool i18n_is_zh(void) {
 }
 
 static void reclaim_idle_memory(void) {
-    /* Trim resident pages only: HeapCompact() cannot return memory to the OS and
-       costs a full heap walk, so it is deliberately not used here. */
+    /*
+     * 先合并并反提交进程默认堆中的空闲页，再立即裁剪工作集：
+     * 日志窗口或 Tracker 更新释放的大块临时内存可真正归还给系统提交额度，
+     * 且 HeapCompact 触碰到的页紧接着被 SetProcessWorkingSetSize(-1, -1) 一并换出。
+     */
+    HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
-static void schedule_idle_mem_trim(HWND hwnd) {
-    if (hwnd && !g_app.cleaned_up) {
-        SetTimer(hwnd, IDT_IDLE_MEM_TRIM, IDLE_MEM_TRIM_DELAY_MS, NULL);
+static void schedule_idle_mem_trim(HWND hwnd, bool followup) {
+    if (!hwnd || g_app.cleaned_up) return;
+    SetTimer(hwnd, IDT_IDLE_MEM_TRIM, IDLE_MEM_TRIM_DELAY_MS, NULL);
+    if (followup) {
+        /*
+         * WinHTTP / Schannel / TextInputFramework 等系统子系统会在操作结束
+         * 15~45 秒后才回收内部线程池与缓存，若仅在 5 秒时裁剪一次，这些延迟唤醒
+         * 会把私有工作集重新拉高到 2.5 MB 以上并长期滞留；单次 45 秒跟进裁剪可
+         * 彻底扫尾，同时空闲期零周期性轮询。
+         */
+        SetTimer(hwnd, IDT_IDLE_MEM_TRIM_FOLLOWUP, IDLE_MEM_TRIM_FOLLOWUP_MS, NULL);
     }
 }
 
@@ -79,37 +86,53 @@ static void schedule_start_retry_or_report(HWND hwnd) {
     }
 }
 
-/*
- * RegisterWaitForSingleObject can fail (thread-pool pressure, handle limits).
- * When it does, nothing would ever notice aria2 exiting: the manager would sit
- * in the tray reporting "running" with no child, and the restart loop - the
- * whole point of this program - would never fire. Poll instead.
- */
-static void ensure_child_supervision(HWND hwnd) {
-    if (hwnd && !g_app.cleaned_up && aria2_proc_needs_poll(&g_app.proc)) {
-        SetTimer(hwnd, IDT_CHILD_POLL, CHILD_POLL_INTERVAL_MS, NULL);
-    }
-}
-
-/*
- * Every start site needs the same three follow-ups: keep the backoff loop alive
- * on failure, arm the poll fallback when no exit wait could be registered, and
- * make the icon match the real state. They used to be repeated at each site,
- * and one of them (the conf-change re-arm) was missing the poll fallback for a
- * while; routing every attempt through here makes that omission impossible.
- */
 static void after_start_attempt(HWND hwnd, bool started) {
     if (started) {
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
-        if (!aria2_proc_needs_poll(&g_app.proc)) {
-            KillTimer(hwnd, IDT_CHILD_POLL);
-        }
     } else {
         schedule_start_retry_or_report(hwnd);
     }
-    ensure_child_supervision(hwnd);
     tray_update_status(&g_app.tray, &g_app.proc);
     log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
+}
+
+static void handle_aria2_exited(HWND hwnd) {
+    if (g_app.cleaned_up) return;
+    bool gave_up = false;
+    DWORD delay_ms = aria2_proc_on_exited(&g_app.proc, &gave_up);
+    tray_update_status(&g_app.tray, &g_app.proc);
+    if (delay_ms > 0) {
+        SetTimer(hwnd, IDT_RESTART_BACKOFF, delay_ms, NULL);
+    } else {
+        if (gave_up) {
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"Aria2 异常退出", L"Aria2 Stopped Unexpectedly"),
+                              i18n_tr(L"Aria2 连续启动失败，已暂停自动重启。请检查 aria2.conf 或运行日志。",
+                                      L"Aria2 failed repeatedly; auto-restart paused. Check aria2.conf or the log."),
+                              true);
+        }
+        schedule_idle_mem_trim(hwnd, false);
+    }
+}
+
+static void handle_conf_changed(HWND hwnd) {
+    if (g_app.cleaned_up) return;
+    /* Re-stat only: the cache reloads itself when mtime/size actually moved. */
+    aria2_proc_refresh_conf_if_changed(&g_app.proc);
+    /*
+     * A repaired config is exactly the case the give-up latch must not
+     * block. After ARIA2_RETRY_MAX_FAILURES failed starts the manager
+     * stops retrying until something re-arms it; editing aria2.conf is that
+     * something.
+     */
+    if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_should_retry_on_conf_change(&g_app.proc)) {
+        KillTimer(hwnd, IDT_RESTART_BACKOFF);
+        after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
+    } else {
+        tray_update_status(&g_app.tray, &g_app.proc);
+        log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
+    }
+    schedule_idle_mem_trim(hwnd, false);
 }
 
 /*
@@ -138,8 +161,8 @@ static void show_startup_notice_once(void) {
         /* 第一性原理：缺少核心可执行文件时立即告知用户，避免静默等待 31 秒退避耗尽。 */
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"未找到 aria2c.exe", L"aria2c.exe Not Found"),
-                          i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“重启 Aria2”。",
-                                  L"aria2c.exe is missing from the app folder. Place it next to this program and click Restart Aria2."),
+                          i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“启动 Aria2”。",
+                                  L"aria2c.exe is missing from the app folder. Place it next to this program and click Start Aria2."),
                           true);
     } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
         /* Without RPC the process can only be killed on exit, which may lose the
@@ -150,12 +173,6 @@ static void show_startup_notice_once(void) {
                                   L"aria2c will be terminated on exit; unsaved session progress may be lost."),
                           true);
     } else if (g_app.proc.conf_exists && g_app.proc.rpc_secure) {
-        /*
-         * RPC itself works, but this manager only speaks plain HTTP to loopback,
-         * so rpc-secure=true silently disables graceful shutdown and tracker
-         * hot-apply. That is the same kind of hidden degradation the tray status
-         * was changed to surface, so say it once instead of failing quietly.
-         */
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"aria2.conf 启用了 rpc-secure", L"rpc-secure Is On in aria2.conf"),
                           i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，"
@@ -175,15 +192,9 @@ static void set_efficiency_mode(bool enable) {
 /*
  * Shutdown order matters. Windows only allows a few seconds between
  * WM_ENDSESSION and the kill (HungAppTimeout, 5 s by default), and
- * aria2_proc_stop alone can spend ~3 s waiting for the session flush. The
- * auxiliary threads must therefore never run before it: an earlier order
- * waited up to 4 s on the watcher and the tracker worker first, so a slow
- * aria2 could push the whole shutdown past the limit and get killed - losing
- * exactly the session data the graceful path exists to protect.
- *
- * The threads are told to stop *first* but not waited on: signalling is
- * instantaneous, and it lets them unwind while aria2 is being flushed instead
- * of adding their teardown time afterwards. Only the joins come after.
+ * aria2_proc_stop alone can spend ~2 s waiting for the session flush.
+ * Signal the tracker worker first (non-blocking), flush aria2.session, then
+ * join the worker and tear down local handles.
  */
 static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
@@ -191,12 +202,11 @@ static void cleanup_once(void) {
 
     set_efficiency_mode(false);
     tracker_updater_cancel_begin();
-    conf_watch_request_stop();
+    conf_watch_stop();                 /* O(1) handle close, zero blocking */
 
     aria2_proc_cleanup(&g_app.proc);   /* critical: flush aria2.session */
 
     tracker_updater_cancel();          /* join whatever is still running */
-    conf_watch_stop();
     log_viewer_close(&g_app.log_viewer);
     tray_cleanup(&g_app.tray);
 }
@@ -205,8 +215,9 @@ static void cleanup_once(void) {
 static void kill_all_timers(HWND hwnd) {
     KillTimer(hwnd, IDT_RESTART_BACKOFF);
     KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
+    KillTimer(hwnd, IDT_IDLE_MEM_TRIM_FOLLOWUP);
     KillTimer(hwnd, IDT_TRAY_RETRY);
-    KillTimer(hwnd, IDT_CHILD_POLL);
+    KillTimer(hwnd, IDT_CONF_DEBOUNCE);
 }
 
 static void shutdown_and_exit(HWND hwnd) {
@@ -225,7 +236,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             } else {
                 SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
             }
-            schedule_idle_mem_trim(hwnd);
+            schedule_idle_mem_trim(hwnd, false);
         }
         return 0;
     }
@@ -238,15 +249,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             tray_show_menu(&g_app.tray, &g_app.proc,
                            log_viewer_is_open(&g_app.log_viewer),
                            tracker_updater_is_busy());
-            schedule_idle_mem_trim(hwnd);
+            schedule_idle_mem_trim(hwnd, false);
         } else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) {
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
-            log_viewer_toggle(&g_app.log_viewer, hwnd, g_app.hinst, aria2_proc_active_log_path(&g_app.proc));
+            log_viewer_restore_or_toggle(&g_app.log_viewer, hwnd, g_app.hinst, aria2_proc_active_log_path(&g_app.proc));
         }
         return 0;
 
     case WM_APP_LOG_CLOSED:
-        schedule_idle_mem_trim(hwnd);
+        schedule_idle_mem_trim(hwnd, true);
         return 0;
 
     case WM_APP_ALREADY_RUNNING:
@@ -259,49 +270,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                           i18n_tr(L"程序已在系统托盘后台运行，右键托盘图标可打开菜单。",
                                   L"Already running in the system tray. Right-click the tray icon to open the menu."),
                           false);
-        schedule_idle_mem_trim(hwnd);
+        schedule_idle_mem_trim(hwnd, false);
         return 0;
-
-    case WM_APP_CONF_CHANGED:
-        if (g_app.cleaned_up) return 0;
-        /* Re-stat only: the cache reloads itself when mtime/size actually moved. */
-        aria2_proc_refresh_conf_if_changed(&g_app.proc);
-        /*
-         * A repaired config is exactly the case the give-up latch must not
-         * block. After ARIA2_RETRY_MAX_FAILURES failed starts the manager
-         * stops retrying until something re-arms it; editing aria2.conf is that
-         * something. Without this the user fixes the file and aria2 stays dead
-         * until they notice and click Restart - the retry loop was supposed to
-         * cover this.
-         */
-        if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_should_retry_on_conf_change(&g_app.proc)) {
-            KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            KillTimer(hwnd, IDT_CHILD_POLL);
-            after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
-        } else {
-            tray_update_status(&g_app.tray, &g_app.proc);
-            log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
-        }
-        schedule_idle_mem_trim(hwnd);
-        return 0;
-
-    case WM_APP_ARIA2_EXITED: {
-        if (g_app.cleaned_up) return 0;
-        bool gave_up = false;
-        DWORD delay_ms = aria2_proc_on_exited(&g_app.proc, wparam, &gave_up);
-        tray_update_status(&g_app.tray, &g_app.proc);
-        if (delay_ms > 0) {
-            SetTimer(hwnd, IDT_RESTART_BACKOFF, delay_ms, NULL);
-        } else if (gave_up) {
-            tray_show_balloon(&g_app.tray,
-                              i18n_tr(L"Aria2 异常退出", L"Aria2 Stopped Unexpectedly"),
-                              i18n_tr(L"Aria2 连续启动失败，已暂停自动重启。请检查 aria2.conf 或运行日志。",
-                                      L"Aria2 failed repeatedly; auto-restart paused. Check aria2.conf or the log."),
-                              true);
-            schedule_idle_mem_trim(hwnd);
-        }
-        return 0;
-    }
 
     case WM_APP_TRACKERS_DONE: {
         if (g_app.cleaned_up) return 0;
@@ -350,7 +320,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                       L"Check your network connection or write permission for aria2.conf."),
                               true);
         }
-        schedule_idle_mem_trim(hwnd);
+        schedule_idle_mem_trim(hwnd, true);
         return 0;
     }
 
@@ -359,34 +329,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             if (!g_app.cleaned_up) {
                 after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
-                schedule_idle_mem_trim(hwnd);
+                schedule_idle_mem_trim(hwnd, false);
             }
-        } else if (wparam == IDT_IDLE_MEM_TRIM) {
-            KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
+        } else if (wparam == IDT_IDLE_MEM_TRIM || wparam == IDT_IDLE_MEM_TRIM_FOLLOWUP) {
+            KillTimer(hwnd, wparam);
             if (!g_app.cleaned_up) {
                 /* Reap any worker thread handle whose 50 ms join raced on WM_APP_TRACKERS_DONE. */
                 tracker_updater_reap_thread();
-                if (!log_viewer_is_active(&g_app.log_viewer)) {
+                if (!g_app.tray.menu_open &&
+                    !log_viewer_is_active(&g_app.log_viewer) &&
+                    !tracker_updater_is_busy()) {
                     reclaim_idle_memory();
                 }
             }
-        } else if (wparam == IDT_CHILD_POLL) {
-            if (g_app.cleaned_up || !aria2_proc_needs_poll(&g_app.proc)) {
-                /* Supervision is no longer needed (or we are going away). */
-                KillTimer(hwnd, IDT_CHILD_POLL);
-                return 0;
-            }
-            if (!aria2_proc_is_running(&g_app.proc)) {
-                /*
-                 * Same handling a registered callback would have produced, with
-                 * the *current* generation: aria2_proc_on_exited() ignores a
-                 * stale generation, so passing 0 here would silently drop the
-                 * exit. Sent (not posted) so the restart decision happens while
-                 * this frame is still valid.
-                 */
-                KillTimer(hwnd, IDT_CHILD_POLL);
-                SendMessageW(hwnd, WM_APP_ARIA2_EXITED,
-                             (WPARAM)aria2_proc_current_gen(&g_app.proc), 0);
+        } else if (wparam == IDT_CONF_DEBOUNCE) {
+            if (!g_app.cleaned_up && conf_watch_on_debounce_timer(hwnd)) {
+                handle_conf_changed(hwnd);
             }
         } else if (wparam == IDT_TRAY_RETRY) {
             if (g_app.cleaned_up) {
@@ -396,12 +354,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
                 show_startup_notice_once();
+                schedule_idle_mem_trim(hwnd, false);
             } else if (++g_app.tray_retry_count >= TRAY_RETRY_MAX_ATTEMPTS) {
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
             }
         }
         return 0;
+
+    case WM_SETTINGCHANGE:
+    case WM_DISPLAYCHANGE:
+    case WM_POWERBROADCAST:
+    case WM_TIMECHANGE:
+        /* 系统广播会唤醒隐藏顶层窗口并缺页加载少量内存，空闲时顺手归还工作集。 */
+        if (!g_app.cleaned_up && !log_viewer_is_active(&g_app.log_viewer)) {
+            schedule_idle_mem_trim(hwnd, false);
+        }
+        break;
 
     case WM_COMMAND:
         if (g_app.cleaned_up) return 0;
@@ -460,13 +429,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_RESTART_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            KillTimer(hwnd, IDT_CHILD_POLL);
             after_start_attempt(hwnd, aria2_proc_restart(&g_app.proc));
             break;
 
         case IDM_STOP_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            KillTimer(hwnd, IDT_CHILD_POLL);
             aria2_proc_stop_manual(&g_app.proc);
             tray_update_status(&g_app.tray, &g_app.proc);
             break;
@@ -513,7 +480,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             shutdown_and_exit(hwnd);
             return 0;
         }
-        schedule_idle_mem_trim(hwnd);
+        schedule_idle_mem_trim(hwnd, false);
         return 0;
 
     case WM_CLOSE:
@@ -521,12 +488,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_QUERYENDSESSION:
-        /*
-         * Only ask Windows to wait when we will actually block it. The reason
-         * string must also be destroyed on the "session is not ending" path
-         * (WM_ENDSESSION with FALSE), otherwise it stays registered on the
-         * window and keeps blocking later logoffs with a stale message.
-         */
         if (!g_app.cleaned_up && !g_app.shutdown_reason_set &&
             aria2_proc_is_running(&g_app.proc) &&
             ShutdownBlockReasonCreate(hwnd, i18n_tr(L"正在保存 Aria2 下载会话...",
@@ -539,18 +500,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (wparam) {
             kill_all_timers(hwnd);
             cleanup_once();
-            /*
-             * The session really is over: aria2 is stopped, its session file is
-             * flushed and every helper thread is joined, so there is nothing
-             * left to do but leave. Without this the process stayed in the
-             * message loop with no child, no icon and no timer until Windows
-             * forcibly killed it.
-             *
-             * WM_QUIT rather than DestroyWindow: this handler can be running
-             * inside the nested message loop TrackPopupMenuEx opened, and
-             * destroying the window from under it is exactly what the
-             * TPM_RETURNCMD handling was written to avoid.
-             */
             PostQuitMessage(0);
         }
         if (g_app.shutdown_reason_set) {
@@ -617,7 +566,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         return 1;
     }
 
-    aria2_proc_init(&g_app.proc, hwnd);
+    aria2_proc_init(&g_app.proc);
     crash_handler_install(g_app.proc.base_dir);
 
     tray_init(&g_app.tray, hwnd, hinst);
@@ -631,36 +580,84 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         ChangeWindowMessageFilterEx(hwnd, g_app.tray.taskbar_created_msg, MSGFLT_ALLOW, NULL);
     }
 
-    /*
-     * Start aria2 before the icon so the icon reflects the real state, but do
-     * not let a first failure be permanent: the retry timer is what keeps a
-     * transient start-up problem (AV scan holding aria2c.exe, a slow network
-     * share, a session file still locked by the previous instance) from
-     * leaving the manager sitting in the tray with aria2 dead until the user
-     * happens to click Restart.
-     */
     after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
 
-    /* Ask again rather than trusting the start result: aria2 may already have
-       failed, and the icon should not claim more than the process handle does. */
     if (tray_add_or_restore(&g_app.tray, &g_app.proc)) {
         show_startup_notice_once();
     } else {
         SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
     }
 
-    conf_watch_start(hwnd, g_app.proc.base_dir, g_app.proc.conf_path);
+    conf_watch_start(g_app.proc.base_dir, g_app.proc.conf_path);
 
     set_efficiency_mode(true);
-    schedule_idle_mem_trim(hwnd);
+    schedule_idle_mem_trim(hwnd, true);
 
+    /*
+     * 单线程统一事件循环（第一性原理）：
+     * 主线程同时监听窗口消息、aria2c 子进程句柄与目录变更通知句柄，
+     * 彻底消除后台监听线程和 RegisterWaitForSingleObject 引入的系统线程池常驻开销。
+     */
     MSG msg = {0};
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (log_viewer_handle_message(&g_app.log_viewer, &msg)) {
+    bool quit = false;
+    while (!quit) {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                quit = true;
+                break;
+            }
+            if (log_viewer_handle_message(&g_app.log_viewer, &msg)) {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (quit) break;
+
+        HANDLE handles[2];
+        DWORD count = 0;
+        DWORD proc_idx = (DWORD)-1;
+        DWORD conf_idx = (DWORD)-1;
+
+        if (!g_app.cleaned_up) {
+            HANDLE hproc = aria2_proc_wait_handle(&g_app.proc);
+            if (hproc) {
+                proc_idx = count;
+                handles[count++] = hproc;
+            }
+            HANDLE hconf = conf_watch_wait_handle();
+            if (hconf) {
+                conf_idx = count;
+                handles[count++] = hconf;
+            }
+        }
+
+        if (count == 0) {
+            if (!WaitMessage()) {
+                break;
+            }
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+
+        DWORD wait_rc = MsgWaitForMultipleObjectsEx(
+            count, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait_rc == WAIT_FAILED) {
+            /*
+             * 若目录变更句柄因可移动介质拔出或网络共享断开而失效，立即停止目录监听并
+             * 继续循环，避免拖累子进程退出监管；仅当无法归因时退化为标准消息等待。
+             */
+            if (conf_idx != (DWORD)-1 && WaitForSingleObject(handles[conf_idx], 0) == WAIT_FAILED) {
+                conf_watch_stop();
+                continue;
+            }
+            if (!WaitMessage()) {
+                break;
+            }
+        } else if (proc_idx != (DWORD)-1 && wait_rc == WAIT_OBJECT_0 + proc_idx) {
+            handle_aria2_exited(hwnd);
+        } else if (conf_idx != (DWORD)-1 && wait_rc == WAIT_OBJECT_0 + conf_idx) {
+            conf_watch_on_signaled(hwnd);
+        }
     }
 
     cleanup_once();
