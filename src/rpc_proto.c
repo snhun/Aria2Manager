@@ -16,11 +16,11 @@ static unsigned char ascii_to_lower(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
 }
 
-/* 大小写不敏感的纯 ASCII 前缀匹配（不依赖区域设置与 _strnicmp，保持纯 C11 可移植）。 */
-static bool ascii_prefix_iequals(const char *s, size_t s_len, const char *prefix, size_t prefix_len) {
-    if (s_len < prefix_len) return false;
-    for (size_t i = 0; i < prefix_len; ++i) {
-        if (ascii_to_lower((unsigned char)s[i]) != ascii_to_lower((unsigned char)prefix[i])) {
+/* 大小写不敏感的纯 ASCII 精确等长匹配（不依赖区域设置与 _strnicmp，保持纯 C11 可移植）。 */
+static bool ascii_iequals_exact(const char *s, size_t s_len, const char *lit, size_t lit_len) {
+    if (s_len != lit_len) return false;
+    for (size_t i = 0; i < lit_len; ++i) {
+        if (ascii_to_lower((unsigned char)s[i]) != ascii_to_lower((unsigned char)lit[i])) {
             return false;
         }
     }
@@ -57,7 +57,6 @@ Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, s
     if (!st->headers_parsed) {
         const char *sep = mem_find(buf, total, "\r\n\r\n", 4);
         if (sep) {
-            st->headers_parsed = true;
             size_t hbytes = (size_t)(sep - buf + 4);
             size_t cl = 0;
             Aria2RpcClStatus cl_st = aria2_rpc_parse_content_length_ex(buf, hbytes, &cl);
@@ -72,6 +71,9 @@ Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, s
                 st->have_cl = true;
                 st->expected_total = hbytes + cl;
             }
+            /* 仅在头部合法性及 max_bytes 检查全部通过后置位：
+               一旦返回 ERROR 则 headers_parsed 保持 false，后续重喂稳定再次返回 ERROR。 */
+            st->headers_parsed = true;
         }
     }
     if (st->have_cl && total >= st->expected_total) {
@@ -82,7 +84,21 @@ Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, s
 
 size_t aria2_rpc_build_simple_request(const char *method, const char *rpc_secret,
                                       char *out_buf, size_t out_cap) {
-    if (!method || !*method || !out_buf || out_cap == 0) return (size_t)-1;
+    if (!out_buf || out_cap == 0) return (size_t)-1;
+    if (!method || !*method) {
+        out_buf[0] = '\0';
+        return (size_t)-1;
+    }
+    /* method 直接拼入 JSON，限定 [A-Za-z0-9._] 白名单杜绝结构注入。 */
+    for (const char *m = method; *m; ++m) {
+        unsigned char mc = (unsigned char)*m;
+        bool ok = (mc >= 'A' && mc <= 'Z') || (mc >= 'a' && mc <= 'z') ||
+                  (mc >= '0' && mc <= '9') || mc == '.' || mc == '_';
+        if (!ok) {
+            out_buf[0] = '\0';
+            return (size_t)-1;
+        }
+    }
     if (!rpc_secret) rpc_secret = "";
 
     /* 最坏情况每个字节转义为 6 字节 \u00XX，预留 6x + 1。 */
@@ -171,34 +187,49 @@ Aria2RpcClStatus aria2_rpc_parse_content_length_ex(const char *headers, size_t h
     while (p < end) {
         const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
         size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        if (line_len >= 18 && ascii_prefix_iequals(p, line_len, "transfer-encoding:", 18)) {
-            return ARIA2_RPC_CL_INVALID;
-        }
-        if (line_len >= 15 && ascii_prefix_iequals(p, line_len, "content-length:", 15)) {
-            const char *v = p + 15;
-            const char *line_end = p + line_len;
-            while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-            if (v >= line_end || *v < '0' || *v > '9') {
+        const char *colon = (const char *)memchr(p, ':', line_len);
+        if (colon) {
+            /* 结构化解析 field-name：拒绝冒号前 BWS、行首空白及空字段名（fail-closed）。 */
+            const char *name_start = p;
+            const char *name_end = colon;
+            while (name_start < colon && (*name_start == ' ' || *name_start == '\t')) name_start++;
+            while (name_end > name_start && (name_end[-1] == ' ' || name_end[-1] == '\t')) name_end--;
+            if (name_start != p || name_end != colon || name_start == name_end) {
                 return ARIA2_RPC_CL_INVALID;
             }
-            size_t val = 0;
-            while (v < line_end && *v >= '0' && *v <= '9') {
-                size_t digit = (size_t)(*v - '0');
-                if (val > (SIZE_MAX - digit) / 10) {
+            size_t name_len = (size_t)(name_end - name_start);
+            if (ascii_iequals_exact(name_start, name_len, "transfer-encoding", 17)) {
+                return ARIA2_RPC_CL_INVALID;
+            }
+            if (ascii_iequals_exact(name_start, name_len, "content-length", 14)) {
+                const char *v = colon + 1;
+                const char *line_end = p + line_len;
+                /* 行尾仅允许单个 '\r'（CRLF 的 CR），不允许 \r\r\n 或夹杂在行尾空白里。 */
+                const char *val_end = line_end;
+                if (val_end > v && val_end[-1] == '\r') val_end--;
+                while (v < val_end && (*v == ' ' || *v == '\t')) v++;
+                if (v >= val_end || *v < '0' || *v > '9') {
                     return ARIA2_RPC_CL_INVALID;
                 }
-                val = val * 10 + digit;
-                v++;
+                size_t val = 0;
+                while (v < val_end && *v >= '0' && *v <= '9') {
+                    size_t digit = (size_t)(*v - '0');
+                    if (val > (SIZE_MAX - digit) / 10) {
+                        return ARIA2_RPC_CL_INVALID;
+                    }
+                    val = val * 10 + digit;
+                    v++;
+                }
+                while (v < val_end && (*v == ' ' || *v == '\t')) v++;
+                if (v != val_end) {
+                    return ARIA2_RPC_CL_INVALID;
+                }
+                if (found && val != parsed_val) {
+                    return ARIA2_RPC_CL_INVALID; /* 拒绝存在歧义的冲突 Content-Length 头 */
+                }
+                parsed_val = val;
+                found = true;
             }
-            while (v < line_end && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
-            if (v != line_end) {
-                return ARIA2_RPC_CL_INVALID;
-            }
-            if (found && val != parsed_val) {
-                return ARIA2_RPC_CL_INVALID; /* 拒绝存在歧义的冲突 Content-Length 头 */
-            }
-            parsed_val = val;
-            found = true;
         }
         if (!nl) break;
         p = nl + 1;
@@ -208,10 +239,6 @@ Aria2RpcClStatus aria2_rpc_parse_content_length_ex(const char *headers, size_t h
         return ARIA2_RPC_CL_OK;
     }
     return ARIA2_RPC_CL_ABSENT;
-}
-
-bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t *out_len) {
-    return aria2_rpc_parse_content_length_ex(headers, hdr_len, out_len) == ARIA2_RPC_CL_OK;
 }
 
 static bool is_json_ws(char c) {
@@ -290,12 +317,39 @@ static bool parse_json_string(const char *s, size_t len, size_t *pos,
                     key_buf[klen++] = decoded;
                 }
             }
-        } else {
+        } else if (c < 0x80) {
             if (key_buf) {
                 if (klen >= key_cap) {
                     trunc = true;
                 } else {
                     key_buf[klen++] = (char)c;
+                }
+            }
+        } else {
+            /* 原始非 ASCII 字节必须构成完整合法的 RFC 3629 UTF-8 序列（RFC 8259 §8.1）。 */
+            size_t seq_start = i - 1;
+            size_t seq_len = 0;
+            if (c >= 0xC2 && c <= 0xDF) seq_len = 2;
+            else if (c >= 0xE0 && c <= 0xEF) seq_len = 3;
+            else if (c >= 0xF0 && c <= 0xF4) seq_len = 4;
+            else return false;
+            if (seq_start + seq_len > len) return false;
+            for (size_t k = 1; k < seq_len; ++k) {
+                unsigned char b = (unsigned char)s[seq_start + k];
+                if ((b & 0xC0) != 0x80) return false;
+            }
+            unsigned char b1 = (unsigned char)s[seq_start + 1];
+            if (c == 0xE0 && b1 < 0xA0) return false;
+            if (c == 0xED && b1 > 0x9F) return false;
+            if (c == 0xF0 && b1 < 0x90) return false;
+            if (c == 0xF4 && b1 > 0x8F) return false;
+            i = seq_start + seq_len;
+            if (key_buf) {
+                if (klen + seq_len > key_cap) {
+                    trunc = true;
+                } else {
+                    memcpy(key_buf + klen, s + seq_start, seq_len);
+                    klen += seq_len;
                 }
             }
         }

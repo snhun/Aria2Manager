@@ -27,7 +27,7 @@ typedef enum Aria2RpcRecvStatus {
 typedef enum Aria2RpcClStatus {
     ARIA2_RPC_CL_ABSENT = 0,     /* 响应头未包含 Content-Length（也无冲突/非法头） */
     ARIA2_RPC_CL_OK = 1,         /* 存在合法且一致的 Content-Length */
-    ARIA2_RPC_CL_INVALID = 2     /* 存在非法、溢出、冲突的 Content-Length 或 Transfer-Encoding */
+    ARIA2_RPC_CL_INVALID = 2     /* 非法/溢出/冲突 CL、任何 Transfer-Encoding 或畸形头格式（冒号前空白/行首空白/非法行尾） */
 } Aria2RpcClStatus;
 
 typedef struct Aria2RpcRecvState {
@@ -43,7 +43,7 @@ void aria2_rpc_recv_init(Aria2RpcRecvState *st, size_t max_bytes);
 /*
  * 在每次追加字节后调用，检查当前已收到 buf[0..total) 是否已形成完整帧：
  *   - 若头部存在非法/冲突 Content-Length、Transfer-Encoding 或 header + cl > max_bytes，
- *     立即返回 ERROR；
+ *     立即返回 ERROR，且 ERROR 为锁存（吸收）状态：后续重喂同一或更长缓冲始终返回 ERROR；
  *   - 若已收满 header + cl，返回 COMPLETE；
  *   - 否则返回 MORE。
  */
@@ -51,6 +51,7 @@ Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, s
 
 /*
  * 构造无额外参数的 JSON-RPC 2.0 请求体（如 aria2.saveSession / aria2.shutdown / aria2.forceShutdown）。
+ * method 必须是非空 [A-Za-z0-9._] 字符序列（防止未转义拼入 JSON 造成注入），否则返回 (size_t)-1。
  * 当 rpc_secret 非空时自动做 JSON 转义并作为 ["token:<secret>"] 传入。
  * 成功返回写入的字节数（不含末尾 '\0'）；缓冲区不足或参数非法时返回 (size_t)-1。
  */
@@ -67,13 +68,11 @@ size_t aria2_rpc_build_tracker_request(const char *rpc_secret, const char *track
 /*
  * 三态解析 HTTP 响应头中的 Content-Length，并拒绝 Transfer-Encoding：
  *   - ARIA2_RPC_CL_OK：合法且一致，写入 *out_len；
- *   - ARIA2_RPC_CL_ABSENT：未出现 Content-Length 且无 Transfer-Encoding；
- *   - ARIA2_RPC_CL_INVALID：非法/溢出/冲突 Content-Length 或包含 Transfer-Encoding。
+ *   - ARIA2_RPC_CL_ABSENT：未出现 Content-Length 且无 Transfer-Encoding 及畸形字段名；
+ *   - ARIA2_RPC_CL_INVALID：非法/溢出/冲突 Content-Length、包含 Transfer-Encoding，
+ *     或字段名带冒号前空白/行首空白、行尾出现多余 '\r' 等畸形 framing（fail-closed）。
  */
 Aria2RpcClStatus aria2_rpc_parse_content_length_ex(const char *headers, size_t hdr_len, size_t *out_len);
-
-/* 兼容接口：仅在返回 ARIA2_RPC_CL_OK 时返回 true 并写入 *out_len。 */
-bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t *out_len);
 
 /*
  * 严格校验完整的 HTTP JSON-RPC 响应（不依赖 NUL 结尾，有界访问 resp[0..total)）：
@@ -81,8 +80,10 @@ bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t 
  *   2. 存在 "\r\n\r\n" 头部结束边界
  *   3. 拒绝非法/冲突 Content-Length 与 Transfer-Encoding；若存在合法 Content-Length，
  *      Body 实际长度必须至少达到声明长度
- *   4. Body 必须严格符合 RFC 8259 JSON 对象语法，且解码转义后的顶层键包含 "result"
- *      且不包含 "error"
+ *   4. Body 必须严格符合 RFC 8259 JSON 对象语法（字符串内原始非 ASCII 字节必须是合法
+ *      RFC 3629 UTF-8；\uXXXX 转义按 RFC 8259 §8.2 ABNF 保留接受未配对代理项的策略，
+ *      与 Python json.loads 一致；非 ASCII 键名不会匹配 ASCII 的 result/error），
+ *      且解码转义后的顶层键包含 "result" 且不包含 "error"
  */
 bool aria2_rpc_verify_http_response(const char *resp, size_t total);
 

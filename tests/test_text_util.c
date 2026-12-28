@@ -3,9 +3,71 @@
 /* Keep assert() active even when the compiler is invoked with -DNDEBUG. */
 #undef NDEBUG
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+
+static bool is_cont_byte(unsigned char b) {
+    return (b & 0xC0) == 0x80;
+}
+
+/* Independent strict RFC 3629 validator used to check returned prefixes. */
+static int is_valid_utf8_rfc3629(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            i++;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 2 > n || !is_cont_byte((unsigned char)s[i + 1])) return 0;
+            i += 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            if (i + 3 > n) return 0;
+            unsigned char b1 = (unsigned char)s[i + 1];
+            unsigned char b2 = (unsigned char)s[i + 2];
+            if (!is_cont_byte(b1) || !is_cont_byte(b2)) return 0;
+            if (c == 0xE0 && b1 < 0xA0) return 0;
+            if (c == 0xED && b1 > 0x9F) return 0;
+            i += 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            if (i + 4 > n) return 0;
+            unsigned char b1 = (unsigned char)s[i + 1];
+            if (!is_cont_byte(b1) ||
+                !is_cont_byte((unsigned char)s[i + 2]) ||
+                !is_cont_byte((unsigned char)s[i + 3])) return 0;
+            if (c == 0xF0 && b1 < 0x90) return 0;
+            if (c == 0xF4 && b1 > 0x8F) return 0;
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static size_t encode_utf8_cp(uint32_t cp, char out[4]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
 
 static void test_line_prefix(void) {
     wchar_t buf[LOG_LINE_OVERHEAD_W + 1];
@@ -249,12 +311,82 @@ static void test_trim_utf8_tail(void) {
     assert(log_trim_incomplete_utf8_tail("a\xF0\x9F\x98", 4) == 1);
     assert(log_trim_incomplete_utf8_tail("a\xF0\x9F\x98\x80", 5) == 5);
 
-    /* RFC 3629 invalid lead bytes (0xC0, 0xC1 overlong; 0xF5-0xFF > U+10FFFF) can never
-       start a valid UTF-8 sequence, so they must not be trimmed as incomplete. */
-    assert(log_trim_incomplete_utf8_tail("a\xC0", 2) == 2);
-    assert(log_trim_incomplete_utf8_tail("a\xC1", 2) == 2);
-    assert(log_trim_incomplete_utf8_tail("a\xF5\x80", 3) == 3);
-    assert(log_trim_incomplete_utf8_tail("a\xFF", 2) == 2);
+    /* RFC 3629 invalid lead bytes (0xC0, 0xC1 overlong; 0xF5-0xFF > U+10FFFF) and stray
+       continuation bytes at the tail must not be passed through as if they were a
+       complete sequence; the corrupt tail is excluded so the kept slice ends cleanly. */
+    assert(log_trim_incomplete_utf8_tail("a\xC0", 2) == 1);
+    assert(log_trim_incomplete_utf8_tail("a\xC1", 2) == 1);
+    assert(log_trim_incomplete_utf8_tail("a\xF5\x80", 3) == 1);
+    assert(log_trim_incomplete_utf8_tail("a\xFF", 2) == 1);
+}
+
+static void test_trim_utf8_tail_rfc3629_properties(void) {
+    /* Minimal reproductions from the audit report. */
+    assert(log_trim_incomplete_utf8_tail("\x80\x80\x80", 3) == 0);
+    assert(log_trim_incomplete_utf8_tail("\xC3\x80\x80\x80", 4) == 2);
+    assert(log_trim_incomplete_utf8_tail("\xE0\x80\x80", 3) == 0);     /* overlong */
+    assert(log_trim_incomplete_utf8_tail("\xED\xA0\x80", 3) == 0);     /* UTF-8 surrogate U+D800 */
+    assert(log_trim_incomplete_utf8_tail("\xF4\x90\x80\x80", 4) == 0); /* > U+10FFFF */
+    assert(log_trim_incomplete_utf8_tail("\xE0\x9F\xBF", 3) == 0);     /* overlong 2nd boundary */
+    assert(log_trim_incomplete_utf8_tail("\xF0\x8F\xBF\xBF", 4) == 0); /* overlong 4-byte boundary */
+    assert(log_trim_incomplete_utf8_tail("x\xED\x9F", 3) == 1);        /* incomplete valid U+D7FF prefix */
+
+    static const uint32_t kEdgeCps[] = {
+        0x1, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFF,
+        0x10000, 0x10FFFF, 0x4E2D, 0x1F600, 0x9F, 0xA0
+    };
+
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    for (int iter = 0; iter < 6000; ++iter) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        uint32_t cp;
+        if (iter < (int)(sizeof(kEdgeCps) / sizeof(kEdgeCps[0])) * 200) {
+            cp = kEdgeCps[iter % (sizeof(kEdgeCps) / sizeof(kEdgeCps[0]))];
+        } else {
+            cp = (uint32_t)(rng % 0x10FFFFu) + 1u;
+            if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0x4E2D;
+        }
+        char enc[4];
+        size_t elen = encode_utf8_cp(cp, enc);
+
+        /* Build a random valid UTF-8 prefix of 0..12 codepoints. */
+        char buf[128];
+        size_t plen = 0;
+        size_t npre = (size_t)(rng >> 32) % 13u;
+        for (size_t p = 0; p < npre; ++p) {
+            uint32_t pcp = (uint32_t)(((rng >> (p * 3)) % 0x10FFFFu) + 1u);
+            if (pcp >= 0xD800 && pcp <= 0xDFFF) pcp = 0xE000;
+            char tmp[4];
+            size_t tl = encode_utf8_cp(pcp, tmp);
+            memcpy(buf + plen, tmp, tl);
+            plen += tl;
+        }
+        assert(is_valid_utf8_rfc3629(buf, plen));
+
+        /* Full codepoint must never be trimmed. */
+        memcpy(buf + plen, enc, elen);
+        assert(log_trim_incomplete_utf8_tail(buf, plen + elen) == plen + elen);
+
+        /* Every proper prefix of the codepoint must cut back to exactly `plen`
+           and leave a buffer that passes strict RFC 3629 validation. */
+        for (size_t k = 1; k < elen; ++k) {
+            memcpy(buf + plen, enc, k);
+            size_t ret = log_trim_incomplete_utf8_tail(buf, plen + k);
+            assert(ret == plen);
+            assert(is_valid_utf8_rfc3629(buf, ret));
+        }
+
+        /* Valid prefix + arbitrary trailing garbage bytes: never cut into the
+           valid prefix, never return more than total length. */
+        for (size_t t = 0; t < 4; ++t) {
+            size_t tlen = (size_t)((rng >> (t * 8)) % 5u);
+            for (size_t b = 0; b < tlen; ++b) {
+                buf[plen + b] = (char)((rng >> ((t + b) * 7)) & 0xFF);
+            }
+            size_t ret = log_trim_incomplete_utf8_tail(buf, plen + tlen);
+            assert(ret >= plen && ret <= plen + tlen);
+        }
+    }
 }
 
 static void test_format_bytes(void) {
@@ -285,6 +417,7 @@ int main(void) {
     test_trim_head_to_budget();
     test_trim_head_wide_char_newlines();
     test_trim_utf8_tail();
+    test_trim_utf8_tail_rfc3629_properties();
     test_format_bytes();
     printf("All Aria2Manager text_util tests PASSED.\n");
     return 0;

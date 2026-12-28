@@ -87,7 +87,6 @@ static int split_line_n_status(const char *line, size_t line_len,
     if (!line || !out_key || !out_val || key_cap == 0 || val_cap == 0) return 0;
 
     const char *end = line + line_len;
-    if (aria2_has_utf8_bom(line, line_len)) line += 3;
 
     while (line < end && (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n')) line++;
     if (line >= end || *line == '#') return 0;
@@ -149,12 +148,19 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
     char val[ARIA2_CONF_PATH_MAX];
 
     while (p < end) {
-        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
-        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        /* 支持 CRLF、LF 及单独 CR 换行（与 aria2_update_conf_key_in_memory 口径一致）：
+           遇到 \r\n 作为一个换行整体跳过，单独 \r 或 \n 各自成一行结束。 */
+        const char *br = p;
+        while (br < end && *br != '\n' && *br != '\r') br++;
+        size_t line_len = (size_t)(br - p);
+        const char *next = br;
+        if (next < end) {
+            if (*next == '\r' && next + 1 < end && next[1] == '\n') next += 2;
+            else next++;
+        }
 
         if (line_len >= ARIA2_CONF_LINE_MAX_BYTES) {
-            if (!nl) break;
-            p = nl + 1;
+            p = next;
             continue;
         }
 
@@ -195,7 +201,7 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                     out->has_invalid_option = true;
                 }
             } else if (strcmp(key, "rpc-secret") == 0) {
-                copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
+                out->rpc_secret_overflow = !copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
             } else if (strcmp(key, "log") == 0) {
                 out->has_log_key = true;
                 if (val[0] != '\0' && strcmp(val, "-") != 0) {
@@ -235,6 +241,7 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                 out->has_invalid_option = true;
             } else if (strcmp(key, "rpc-secret") == 0) {
                 out->rpc_secret[0] = '\0';
+                out->rpc_secret_overflow = true;
             } else if (strcmp(key, "log") == 0) {
                 out->has_log_key = true;
                 out->has_log = false;
@@ -252,8 +259,7 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
             }
         }
 
-        if (!nl) break;
-        p = nl + 1;
+        p = next;
     }
 }
 
@@ -299,6 +305,14 @@ void aria2_normalize_win_path(char *path) {
 
     while (write_idx > 1 && path[write_idx - 1] == '\\') {
         if (write_idx == 3 && ascii_is_alpha((unsigned char)path[0]) && path[1] == ':') {
+            break;
+        }
+        /* 裸 UNC "\\" 保留双反斜杠根前缀；UNC 服务器根 "\\NAS\" 保留尾斜杠，
+           而共享级路径（如 "\\NAS\Share\"）仍去除尾斜杠。 */
+        if (is_unc && write_idx == 2) {
+            break;
+        }
+        if (is_unc && write_idx > 3 && memchr(path + 2, '\\', write_idx - 3) == NULL) {
             break;
         }
         path[--write_idx] = '\0';
