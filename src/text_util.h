@@ -45,7 +45,13 @@ extern "C" {
 size_t log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget);
 
 /*
- * Truncate a UTF-8 buffer so it does not end in the middle of a codepoint.
+ * Trim a UTF-8 log chunk tail so it does not end in the middle of a codepoint
+ * or with trailing malformed bytes (stray continuation runs, overlong forms,
+ * UTF-8-encoded surrogates, or sequences above U+10FFFF).
+ * Only the tail is inspected and trimmed: interior bytes and complete valid
+ * trailing codepoints are never dropped. For a well-formed UTF-8 prefix followed
+ * by the first k (1 <= k < L) bytes of an L-byte codepoint, returns exactly the
+ * prefix length; for a buffer ending in a complete codepoint, returns `len`.
  * Returns the usable length (never larger than `len`).
  */
 size_t log_trim_incomplete_utf8_tail(const char *buf, size_t len);

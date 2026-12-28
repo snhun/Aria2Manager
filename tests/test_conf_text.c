@@ -108,6 +108,20 @@ static void test_path_normalization(void) {
     aria2_normalize_win_path(buf);
     assert(strcmp(buf, "C:\\") == 0);
 
+    /* 裸 UNC 双反斜杠与 UNC 服务器根尾斜杠保留，不误折叠为单反斜杠或裸服务器名。 */
+    strcpy(buf, "\\\\");
+    aria2_normalize_win_path(buf);
+    assert(strcmp(buf, "\\\\") == 0);
+
+    strcpy(buf, "\\\\NAS\\");
+    aria2_normalize_win_path(buf);
+    assert(strcmp(buf, "\\\\NAS\\") == 0);
+
+    /* 盘符相对路径 C:foo 保持原样，不在本层被拼成 C:\foo 绝对路径。 */
+    strcpy(buf, "C:foo");
+    aria2_normalize_win_path(buf);
+    assert(strcmp(buf, "C:foo") == 0);
+
     /* Outer quotes are NOT stripped (matches aria2 OptionParser). */
     strcpy(buf, "\"D:\\Quoted Path\\file.bin\"");
     aria2_normalize_win_path(buf);
@@ -367,6 +381,107 @@ static void test_aria2_upstream_semantics(void) {
     assert(st.has_invalid_option);
 }
 
+static void test_rpc_secret_overflow_flag(void) {
+    Aria2ConfSettings st;
+    char buf[ARIA2_CONF_PATH_MAX + 128];
+
+    /* 调用方刻意不 memset：解析器自身所有出口都必须初始化 rpc_secret_overflow。 */
+    memset(&st, 0xAA, sizeof(st));
+    aria2_conf_parse_settings(NULL, 0, true, &st);
+    assert(!st.rpc_secret_overflow);
+
+    /* 255 字节（ARIA2_CONF_SECRET_MAX - 1）完整保留且不置溢出标志。 */
+    size_t p = (size_t)snprintf(buf, sizeof(buf), "rpc-secret=");
+    memset(buf + p, 'x', ARIA2_CONF_SECRET_MAX - 1);
+    p += ARIA2_CONF_SECRET_MAX - 1;
+    buf[p] = '\0';
+    aria2_conf_parse_settings(buf, p, true, &st);
+    assert(strlen(st.rpc_secret) == ARIA2_CONF_SECRET_MAX - 1);
+    assert(!st.rpc_secret_overflow);
+    assert(!st.has_invalid_option);
+
+    /* 256 字节超长：rpc_secret 清空、rpc_secret_overflow=true，且不污染 has_invalid_option。 */
+    buf[p++] = 'x';
+    buf[p] = '\0';
+    aria2_conf_parse_settings(buf, p, true, &st);
+    assert(st.rpc_secret[0] == '\0');
+    assert(st.rpc_secret_overflow);
+    assert(!st.has_invalid_option);
+
+    /* 后续较短 rpc-secret=short 覆盖必须清除溢出标志并写入新值。 */
+    size_t n2 = 11;
+    memcpy(buf, "rpc-secret=", 11);
+    memset(buf + n2, 'y', 256);
+    n2 += 256;
+    memcpy(buf + n2, "\nrpc-secret=short\n", 18);
+    n2 += 18;
+    aria2_conf_parse_settings(buf, n2, true, &st);
+    assert(strcmp(st.rpc_secret, "short") == 0);
+    assert(!st.rpc_secret_overflow);
+
+    /* 超出 val 缓冲（>ARIA2_CONF_PATH_MAX，走 split_rc < 0 分支）同样标记溢出。 */
+    size_t h = (size_t)snprintf(buf, sizeof(buf), "rpc-secret=");
+    memset(buf + h, 'z', ARIA2_CONF_PATH_MAX + 32);
+    h += ARIA2_CONF_PATH_MAX + 32;
+    aria2_conf_parse_settings(buf, h, true, &st);
+    assert(st.rpc_secret[0] == '\0');
+    assert(st.rpc_secret_overflow);
+    assert(!st.has_invalid_option);
+}
+
+static void test_conf_line_length_and_bom_and_cr(void) {
+    Aria2ConfSettings st;
+
+    /* 行长精确边界：line_len == LIMIT-1 接受；line_len == LIMIT / LIMIT+1 整行跳过。
+       第一行先置 enable-rpc=false（17 字节），第二行用行尾空格填充到目标 line_len 再换行。 */
+    for (int delta = -1; delta <= 1; ++delta) {
+        size_t line_len = (size_t)((long)ARIA2_CONF_LINE_MAX_BYTES + delta);
+        size_t cap = line_len + 64;
+        char *buf = (char *)malloc(cap);
+        assert(buf != NULL);
+
+        memcpy(buf, "enable-rpc=false\n", 17);
+        size_t pos = 17;
+        memcpy(buf + pos, "enable-rpc=true", 15);
+        pos += 15;
+        memset(buf + pos, ' ', line_len - 15);
+        pos += line_len - 15;
+        buf[pos++] = '\n';
+
+        aria2_conf_parse_settings(buf, pos, true, &st);
+        if (delta == -1) {
+            assert(st.rpc_enabled);           /* LIMIT-1：接受 true，覆盖 false */
+        } else {
+            assert(!st.rpc_enabled);          /* LIMIT / LIMIT+1：整行跳过，保持 false */
+        }
+        free(buf);
+    }
+
+    /* 非首行行首的 U+FEFF (EF BB BF) 属于键名一部分，不能像首 BOM 一样剥掉。 */
+    const char *mid_bom = "enable-rpc=false\n" "\xEF\xBB\xBF" "enable-rpc=true\n"
+                          "dir=D:/base\n" "\xEF\xBB\xBF" "dir=D:/hijack\n";
+    aria2_conf_parse_settings(mid_bom, strlen(mid_bom), true, &st);
+    assert(!st.rpc_enabled);
+    assert(strcmp(st.download_dir, "D:/base") == 0);
+
+    /* 文件首 BOM 仍正常剥离（首行有效）。 */
+    const char *top_bom = "\xEF\xBB\xBF" "enable-rpc=true\n";
+    aria2_conf_parse_settings(top_bom, strlen(top_bom), true, &st);
+    assert(st.rpc_enabled);
+
+    /* CR-only 与混合换行：解析器与重写器口径一致。 */
+    const char *cr_only = "enable-rpc=false\renable-rpc=true\r";
+    aria2_conf_parse_settings(cr_only, strlen(cr_only), true, &st);
+    assert(st.rpc_enabled);
+    assert(!st.has_invalid_option);
+
+    const char *mixed = "rpc-listen-port=6801\renable-rpc=false\r\ndir=D:/cr\n";
+    aria2_conf_parse_settings(mixed, strlen(mixed), true, &st);
+    assert(st.rpc_port == 6801);
+    assert(!st.rpc_enabled);
+    assert(strcmp(st.download_dir, "D:/cr") == 0);
+}
+
 static void test_parse_settings(void) {
     Aria2ConfSettings st;
 
@@ -525,13 +640,10 @@ static void test_parse_settings(void) {
     aria2_conf_parse_settings(overlong, sizeof(overlong), true, &st);
     assert(st.rpc_enabled);
 
-    /* A line that is exactly at the limit is still skipped (the bound is the
-       longest line the parser will look at, not one it will accept). */
-    memset(overlong, 'k', sizeof(overlong));
-    overlong[ARIA2_CONF_LINE_MAX_BYTES - 1] = '\n';
-    memcpy(overlong, "enable-rpc=true\n", strlen("enable-rpc=true\n"));
-    aria2_conf_parse_settings(overlong, ARIA2_CONF_LINE_MAX_BYTES, true, &st);
-    assert(st.rpc_enabled);
+    /* Exact LIMIT-1 vs LIMIT boundaries are covered in
+       test_conf_line_length_and_bom_and_cr() without a short valid prefix
+       masking the line length (the old test prepended "enable-rpc=true\n"). */
+    assert(ARIA2_CONF_LINE_MAX_BYTES == 65536);
 }
 
 int main(void) {
@@ -556,6 +668,8 @@ int main(void) {
     test_bom_short_buffers();
     test_tracker_dedup_across_growth();
     test_aria2_upstream_semantics();
+    test_rpc_secret_overflow_flag();
+    test_conf_line_length_and_bom_and_cr();
     test_parse_settings();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;

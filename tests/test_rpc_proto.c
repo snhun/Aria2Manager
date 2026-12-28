@@ -25,6 +25,33 @@ static void test_build_simple_request(void) {
     assert(tiny[0] == '\0');
     assert(aria2_rpc_build_simple_request("", "", buf, sizeof(buf)) == (size_t)-1);
     assert(aria2_rpc_build_simple_request(NULL, "", buf, sizeof(buf)) == (size_t)-1);
+
+    /* method 仅允许非空 [A-Za-z0-9._]，拒绝任何 JSON 结构注入或畸形字符。 */
+    const char *bad_methods[] = {
+        "aria2.x\",\"params\":[\"injected",
+        "aria2.shutdown\"}",
+        "aria2 shutdown",
+        "aria2-shutdown",
+        "aria2\nshutdown",
+        "aria2.\xE4\xB8\xAD",
+        "\""
+    };
+    for (size_t i = 0; i < sizeof(bad_methods) / sizeof(bad_methods[0]); ++i) {
+        memset(buf, 'X', sizeof(buf));
+        assert(aria2_rpc_build_simple_request(bad_methods[i], "", buf, sizeof(buf)) == (size_t)-1);
+        assert(buf[0] == '\0');
+    }
+    size_t n3 = aria2_rpc_build_simple_request("system.multicall_1", "", buf, sizeof(buf));
+    assert(n3 == strlen(buf));
+}
+
+static size_t make_http_response(const char *body, size_t body_len, char *out, size_t out_cap) {
+    int hn = snprintf(out, out_cap, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", body_len);
+    assert(hn > 0 && (size_t)hn < out_cap);
+    assert(body_len + (size_t)hn <= out_cap);
+    memcpy(out + hn, body, body_len);
+    out[hn + body_len] = '\0';
+    return (size_t)hn + body_len;
 }
 
 static void test_build_tracker_request(void) {
@@ -49,29 +76,175 @@ static void test_parse_content_length(void) {
     size_t cl = 0;
 
     const char *h1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\n\r\n";
-    assert(aria2_rpc_parse_content_length(h1, strlen(h1), &cl));
+    assert(aria2_rpc_parse_content_length_ex(h1, strlen(h1), &cl) == ARIA2_RPC_CL_OK);
     assert(cl == 42);
 
     /* 大小写不敏感 + 多余空格/制表符。 */
     const char *h2 = "HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh:\t  1024 \r\n\r\n";
-    assert(aria2_rpc_parse_content_length(h2, strlen(h2), &cl));
+    assert(aria2_rpc_parse_content_length_ex(h2, strlen(h2), &cl) == ARIA2_RPC_CL_OK);
     assert(cl == 1024);
 
-    /* 缺失、非数字、尾随垃圾字符、超大整数溢出必须全部拒绝。 */
+    /* 缺失返回三态中的 ABSENT，区别于畸形 CL 的 INVALID。 */
     const char *h_missing = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-    assert(!aria2_rpc_parse_content_length(h_missing, strlen(h_missing), &cl));
+    assert(aria2_rpc_parse_content_length_ex(h_missing, strlen(h_missing), &cl) == ARIA2_RPC_CL_ABSENT);
+    assert(aria2_rpc_parse_content_length_ex(NULL, 10, &cl) == ARIA2_RPC_CL_INVALID);
+    assert(aria2_rpc_parse_content_length_ex(h1, strlen(h1), NULL) == ARIA2_RPC_CL_INVALID);
 
+    /* 非数字、尾随垃圾字符、超大整数溢出必须全部判 INVALID。 */
     const char *h_bad = "HTTP/1.1 200 OK\r\nContent-Length: 12abc\r\n\r\n";
-    assert(!aria2_rpc_parse_content_length(h_bad, strlen(h_bad), &cl));
+    assert(aria2_rpc_parse_content_length_ex(h_bad, strlen(h_bad), &cl) == ARIA2_RPC_CL_INVALID);
 
     const char *h_overflow = "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999999\r\n\r\n";
-    assert(!aria2_rpc_parse_content_length(h_overflow, strlen(h_overflow), &cl));
+    assert(aria2_rpc_parse_content_length_ex(h_overflow, strlen(h_overflow), &cl) == ARIA2_RPC_CL_INVALID);
 
     /* 冲突的重复 Content-Length 必须拒绝，完全一致的重复值允许通过。 */
     const char *h_conflict = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Length: 99\r\n\r\n";
-    assert(!aria2_rpc_parse_content_length(h_conflict, strlen(h_conflict), &cl));
+    assert(aria2_rpc_parse_content_length_ex(h_conflict, strlen(h_conflict), &cl) == ARIA2_RPC_CL_INVALID);
     const char *h_dup_same = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Length: 42\r\n\r\n";
-    assert(aria2_rpc_parse_content_length(h_dup_same, strlen(h_dup_same), &cl) && cl == 42);
+    assert(aria2_rpc_parse_content_length_ex(h_dup_same, strlen(h_dup_same), &cl) == ARIA2_RPC_CL_OK && cl == 42);
+}
+
+static void test_http_header_strictness(void) {
+    struct BadCase {
+        const char *hdr;
+        Aria2RpcClStatus expected;
+    };
+    const struct BadCase cases[] = {
+        { "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\n Content-Length: 42\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\n\tContent-Length: 42\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\nContent-Length: 42\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nTransfer-Encoding : chunked\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 42\r\r\n\r\n", ARIA2_RPC_CL_INVALID },
+        { "HTTP/1.1 200 OK\r\nContent-Length:\t 42 \r\n\r\n", ARIA2_RPC_CL_OK },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ARIA2_RPC_CL_OK },
+        { "HTTP/1.1 200 OK\r\nX-Custom : ok\r\n\r\n", ARIA2_RPC_CL_INVALID }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        size_t cl = 12345;
+        size_t hlen = strlen(cases[i].hdr);
+        Aria2RpcClStatus st = aria2_rpc_parse_content_length_ex(cases[i].hdr, hlen, &cl);
+        assert(st == cases[i].expected);
+
+        /* 同一头部供 verify_http_response 与 recv_feed 使用时必须一致 fail-closed。 */
+        char full[512];
+        int n = snprintf(full, sizeof(full), "%s{\"result\":\"OK\"}", cases[i].hdr);
+        assert(n > 0);
+        bool verified = aria2_rpc_verify_http_response(full, (size_t)n);
+        Aria2RpcRecvState rs;
+        aria2_rpc_recv_init(&rs, 1024);
+        Aria2RpcRecvStatus rs_st = aria2_rpc_recv_feed(&rs, full, (size_t)n);
+        if (st == ARIA2_RPC_CL_INVALID) {
+            assert(!verified);
+            assert(rs_st == ARIA2_RPC_RECV_ERROR);
+        }
+    }
+
+    /* 精确复现报告中的绕过：Content-Length : 5 配 15 字节 body 不得返回 true。 */
+    const char *bypass = "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n{\"result\":\"OK\"}";
+    assert(!aria2_rpc_verify_http_response(bypass, strlen(bypass)));
+
+    /* 行尾空白中夹裸 \r（无标准 \r\n\r\n 结束边界）：_ex 与 verify 仍均判非法。 */
+    const char *bare_cr = "HTTP/1.1 200 OK\r\nContent-Length: 42 \r \n\r\n{\"result\":\"OK\"}";
+    assert(aria2_rpc_parse_content_length_ex(bare_cr, strlen(bare_cr), NULL) == ARIA2_RPC_CL_INVALID);
+    assert(!aria2_rpc_verify_http_response(bare_cr, strlen(bare_cr)));
+}
+
+static void test_json_raw_utf8_and_keys(void) {
+    char buf[512];
+    const char *bad_bodies[] = {
+        "{\"result\":\"\xFF\"}",
+        "{\"result\":\"\x80\"}",
+        "{\"result\":\"\xC0\xAF\"}",          /* overlong */
+        "{\"result\":\"\xED\xA0\x80\"}",     /* surrogate U+D800 */
+        "{\"result\":\"\xF4\x90\x80\x80\"}", /* > U+10FFFF */
+        "{\"result\":\"\xE0\x80\x80\"}",     /* overlong 3-byte */
+        "{\"result\":\"\xE2\x82\"}",         /* truncated seq must not swallow quote */
+        "{\"result\":\"\xF0\x9F\x98\"}",     /* truncated 4-byte seq */
+        "{\"k\":\"\xFF\",\"result\":1}",     /* invalid UTF-8 in non-result value */
+        "{\"result\":\"ok\"} \xFF"            /* invalid trailing byte outside JSON */
+    };
+    for (size_t i = 0; i < sizeof(bad_bodies) / sizeof(bad_bodies[0]); ++i) {
+        const char *body = bad_bodies[i];
+        size_t blen = strlen(body);
+        size_t rlen = make_http_response(body, blen, buf, sizeof(buf));
+        assert(!aria2_rpc_verify_http_response(buf, rlen));
+
+        /* 非 NUL 结尾精确长度堆缓冲，ASan 下验证不越界读。 */
+        char *exact = (char *)malloc(rlen);
+        assert(exact != NULL);
+        memcpy(exact, buf, rlen);
+        assert(!aria2_rpc_verify_http_response(exact, rlen));
+        free(exact);
+    }
+
+    /* 合法原始 UTF-8（2/3/4 字节）与转义键名必须正常通过。 */
+    const char *good_bodies[] = {
+        "{\"result\":\"\xC3\xA9\"}",                  /* é */
+        "{\"result\":\"\xE4\xB8\xAD\xE6\x96\x87\"}", /* 中文 */
+        "{\"result\":\"\xF0\x9F\x98\x80\"}",          /* raw emoji U+1F600 */
+        "{\"result\":\"\xF4\x8F\xBF\xBF\"}",          /* max U+10FFFF */
+        "{\"result\":\"\xED\x9F\xBF\"}",              /* U+D7FF below surrogates */
+        "{\"result\":\"\xEE\x80\x80\"}",              /* U+E000 above surrogates */
+        "{\"中\":\"x\",\"\\u0072esult\":\"OK\"}",     /* escaped key \u0072esult */
+        "{\"result\":\"\\uD83D\\uDE00\\uD800\"}"       /* \u escapes (paired + documented lone policy) */
+    };
+    for (size_t i = 0; i < sizeof(good_bodies) / sizeof(good_bodies[0]); ++i) {
+        size_t blen = strlen(good_bodies[i]);
+        size_t rlen = make_http_response(good_bodies[i], blen, buf, sizeof(buf));
+        assert(aria2_rpc_verify_http_response(buf, rlen));
+    }
+
+    /* 转义键 result 后若同时存在转义 error 键仍须拒绝。 */
+    const char *both = "{\"\\u0072esult\":\"OK\",\"err\\u006fr\":null}";
+    size_t rlen = make_http_response(both, strlen(both), buf, sizeof(buf));
+    assert(!aria2_rpc_verify_http_response(buf, rlen));
+}
+
+static void test_recv_error_latching(void) {
+    struct ErrCase {
+        const char *msg;
+        size_t max_bytes;
+    };
+    const struct ErrCase cases[] = {
+        { "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Length: 99\r\n\r\n{\"result\":\"OK\"}", 256 },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999999\r\n\r\n{}", 256 },
+        { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 256 },
+        { "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", 64 },
+        { "HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n{\"result\":\"OK\"}", 256 },
+        { "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\nContent-Length: 5\r\n\r\nhello", 256 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *msg = cases[i].msg;
+        size_t mlen = strlen(msg);
+        const char *sep = strstr(msg, "\r\n\r\n");
+        assert(sep != NULL);
+        size_t hbytes = (size_t)(sep - msg) + 4;
+
+        /* 同一缓冲重复喂入 N 次：每次都必须稳定返回 ERROR（吸收态）。 */
+        Aria2RpcRecvState st;
+        aria2_rpc_recv_init(&st, cases[i].max_bytes);
+        for (int round = 0; round < 5; ++round) {
+            assert(aria2_rpc_recv_feed(&st, msg, mlen) == ARIA2_RPC_RECV_ERROR);
+        }
+
+        /* 头部收满后的任意递增前缀，首次及后续喂入均持续 ERROR。 */
+        aria2_rpc_recv_init(&st, cases[i].max_bytes);
+        bool seen_error = false;
+        for (size_t n = 1; n <= mlen; ++n) {
+            Aria2RpcRecvStatus s = aria2_rpc_recv_feed(&st, msg, n);
+            if (n < hbytes) {
+                assert(s == ARIA2_RPC_RECV_MORE);
+            } else {
+                assert(s == ARIA2_RPC_RECV_ERROR);
+                seen_error = true;
+            }
+        }
+        assert(seen_error);
+    }
 }
 
 static void test_verify_http_response(void) {
@@ -189,8 +362,11 @@ int main(void) {
     test_build_simple_request();
     test_build_tracker_request();
     test_parse_content_length();
+    test_http_header_strictness();
+    test_json_raw_utf8_and_keys();
     test_verify_http_response();
     test_rpc_recv_state_machine();
+    test_recv_error_latching();
     printf("All Aria2Manager rpc_proto tests PASSED.\n");
     return 0;
 }

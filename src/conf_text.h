@@ -21,7 +21,7 @@ extern "C" {
  * 文本边界逻辑，无需 Windows 环境即可在 Linux CI 中通过 ASan/UBSan 彻底验证。
  */
 
-/* 单行解析上限：超出此长度的行整行跳过，防止畸形大行撑爆缓冲区。 */
+/* 单行解析上限：行内容长度（不含换行符）大于等于此字节数的行整行跳过，防止畸形大行撑爆缓冲区。 */
 #define ARIA2_CONF_LINE_MAX_BYTES   (64 * 1024)
 /* 路径类字段最大保留长度，与 aria2_proc.c 的路径转换缓冲区一致。 */
 #define ARIA2_CONF_PATH_MAX         2048
@@ -49,6 +49,11 @@ typedef struct Aria2ConfSettings {
     char download_dir[ARIA2_CONF_PATH_MAX];
     char input_file[ARIA2_CONF_PATH_MAX];
     char save_session[ARIA2_CONF_PATH_MAX];
+    /* rpc-secret 值超出 ARIA2_CONF_SECRET_MAX - 1 字节被丢弃时置 true（此时 rpc_secret 为空串）；
+       后续较短 rpc-secret 覆盖或重新解析普通配置时由解析器复位为 false。
+       下游（如 aria2_proc）据此区分「未配置密钥（空串且 false）」与「配置了超长密钥但被丢弃（空串且 true）」，
+       避免把后者当作无密钥而发送不带 token 的 RPC；aria2 本身接受该值，故不置 has_invalid_option。 */
+    bool rpc_secret_overflow;
 } Aria2ConfSettings;
 
 /* 判断长度为 len 的字节切片是否以 UTF-8 BOM (EF BB BF) 开头。 */
@@ -64,12 +69,18 @@ uint64_t aria2_fnv1a_64(const char *data, size_t len);
  *
  * 与 aria2 上游一致的解析规则：
  *   - 键名精确区分大小写（与 prefs.cc 的 std::map 保持一致）；
+ *   - 支持 CRLF、LF 与单独 CR 三种换行符（与内存重写器一致）；
+ *   - 仅文件开头剥离一次 UTF-8 BOM，非首行行首的 U+FEFF 属于键名一部分（与上游一致）；
  *   - 仅剥离首尾空白字符（' ', '\t', '\r', '\n'），绝不剥离外层双引号；
  *   - 布尔选项（enable-rpc / rpc-secure / rpc-allow-origin-all）为 OPT_ARG，
  *     仅接受精确小写 "true"、"false" 或空值（空值按 true 处理），其余值标记
  *     has_invalid_option=true；
  *   - 同名键后出现者覆盖前者；超过字段容量的值直接丢弃（绝不静默截断）；
- *   - 超过 ARIA2_CONF_LINE_MAX_BYTES 的行整行跳过。
+ *     其中 rpc-secret 值超过 ARIA2_CONF_SECRET_MAX-1 被丢弃时置 rpc_secret_overflow=true、
+ *     rpc_secret[0]='\0'（不置 has_invalid_option），后续较短 rpc-secret 覆盖会复位该标志；
+ *     下游消费 rpc_secret 时必须检查 rpc_secret_overflow，避免把「超长密钥被丢弃」误判为「未配置密钥」；
+ *   - 行内容长度（不含换行符）大于等于 ARIA2_CONF_LINE_MAX_BYTES（即达到 64 KiB）的行整行跳过，
+ *     小于该值的行正常接受。
  */
 void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                                Aria2ConfSettings *out);

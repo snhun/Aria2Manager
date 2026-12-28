@@ -18,7 +18,8 @@ extern "C" {
  *   1. 健康重置：只要进程连续存活 >= ARIA2_RETRY_STABLE_MS（60 秒），就视为上次
  *      运行正常，清零失败计数并恢复初始延迟；
  *   2. 指数退避：前 4 次短命闪退依次等待 1s -> 2s -> 4s -> 8s 后自动重试（上限受
- *      ARIA2_RETRY_MAX_DELAY_MS 保护）；
+ *      ARIA2_RETRY_MAX_DELAY_MS 保护；默认 MAX_FAILURES=5 时第 5 次即熔断，故 30s
+ *      上限属于对外部调整 MAX_FAILURES 或手改 delay_ms 的防御性保护）；
  *   3. 单一事实源熔断：第 5 次（ARIA2_RETRY_MAX_FAILURES）连续失败时立即熔断、
  *      返回 0 且 *out_gave_up=true，同时 aria2_retry_gave_up() 变为 true——
  *      保证托盘文案、气泡提示与定时器调度三者严格一致，不再出现提前显示暂停或
