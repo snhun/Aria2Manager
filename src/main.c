@@ -178,8 +178,8 @@ static void show_startup_notice_once(void) {
                          L"The secret exceeds 255 bytes, so the manager cannot send a complete token. Exit skips RPC and terminates aria2c directly, risking download progress. Shorten rpc-secret to 255 bytes or fewer.");
     } else if (g_app.proc.conf_exists && g_app.proc.conf_has_invalid_option) {
         op_title = i18n_tr(L"aria2.conf 包含非法参数", L"Invalid Option in aria2.conf");
-        op_msg = i18n_tr(L"检测到布尔值或 RPC 端口不符合 aria2 规范（布尔仅接受小写 true/false），请检查配置。",
-                         L"An invalid boolean or RPC port was found in aria2.conf (booleans must be lowercase true/false).");
+        op_msg = i18n_tr(L"检测到布尔值、RPC 端口或 rpc-secret 不符合 aria2 规范（布尔仅接受小写 true/false，rpc-secret 不能为空），请检查配置。",
+                         L"An invalid boolean, RPC port or rpc-secret was found in aria2.conf (booleans must be lowercase true/false; rpc-secret cannot be empty).");
     } else if (g_app.proc.conf_exists && g_app.proc.conf_readable && !g_app.proc.rpc_enabled) {
         op_title = i18n_tr(L"aria2.conf 未启用 enable-rpc", L"enable-rpc Is Off in aria2.conf");
         op_msg = i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
