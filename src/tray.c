@@ -9,6 +9,7 @@
 
 #define AUTOSTART_REG_KEY   L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define AUTOSTART_VAL_NAME  L"Aria2Manager"
+#define TRAY_ICON_ID        1U
 
 static bool format_self_quoted_path(WCHAR *out_buf, size_t out_cap) {
     WCHAR exe_path[MAX_PATH];
@@ -98,7 +99,7 @@ static void fill_nid(const TrayState *tray, TrayVisualState st, NOTIFYICONDATAW 
     memset(nid, 0, sizeof(*nid));
     nid->cbSize = sizeof(*nid);
     nid->hWnd = tray->hwnd;
-    nid->uID = 1;
+    nid->uID = TRAY_ICON_ID;
     nid->uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid->uCallbackMessage = WM_APP_TRAYICON;
     nid->hIcon = select_tray_icon(tray, st);
@@ -180,13 +181,13 @@ void tray_update_status(TrayState *tray, const Aria2Proc *proc) {
     tray_apply_visual_state(tray, compute_visual_state(proc));
 }
 
-void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error) {
+void tray_show_balloon(const TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error) {
     if (!tray || !tray->icon_added) return;
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
     nid.hWnd = tray->hwnd;
-    nid.uID = 1;
+    nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = is_error ? NIIF_ERROR : NIIF_INFO;
     wcsncpy(nid.szInfoTitle,
@@ -299,7 +300,7 @@ void tray_cleanup(TrayState *tray) {
         memset(&nid, 0, sizeof(nid));
         nid.cbSize = sizeof(nid);
         nid.hWnd = tray->hwnd;
-        nid.uID = 1;
+        nid.uID = TRAY_ICON_ID;
         Shell_NotifyIconW(NIM_DELETE, &nid);
         tray->icon_added = false;
     }
