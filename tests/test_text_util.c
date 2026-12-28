@@ -270,27 +270,19 @@ static void test_trim_utf8_tail(void) {
     assert(log_trim_incomplete_utf8_tail("abc", 3) == 3);
 
     /* A complete two-byte sequence is left alone. */
-    buf[0] = 'a';
-    buf[1] = (char)0xC3;
-    buf[2] = (char)0xA9;   /* e-acute */
+    memcpy(buf, "a" "\xC3" "\xA9", 3);   /* e-acute */
     assert(log_trim_incomplete_utf8_tail(buf, 3) == 3);
 
     /* A lone lead byte at the end is cut. */
-    buf[0] = 'a';
-    buf[1] = (char)0xC3;
+    memcpy(buf, "a" "\xC3", 2);
     assert(log_trim_incomplete_utf8_tail(buf, 2) == 1);
 
     /* A three-byte lead with only one continuation is cut as well. */
-    buf[0] = 'a';
-    buf[1] = (char)0xE2;
-    buf[2] = (char)0x82;
+    memcpy(buf, "a" "\xE2" "\x82", 3);
     assert(log_trim_incomplete_utf8_tail(buf, 3) == 1);
 
     /* A complete three-byte sequence survives. */
-    buf[0] = 'a';
-    buf[1] = (char)0xE2;
-    buf[2] = (char)0x82;
-    buf[3] = (char)0xAC;   /* euro sign */
+    memcpy(buf, "a" "\xE2" "\x82" "\xAC", 4);   /* euro sign */
     assert(log_trim_incomplete_utf8_tail(buf, 4) == 4);
 
     /* An empty or NULL buffer has nothing to inspect. */

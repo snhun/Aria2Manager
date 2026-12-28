@@ -245,12 +245,12 @@ static void test_bom_short_buffers(void) {
     assert(aria2_update_conf_key_in_memory(empty, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
     assert(strcmp(out, "bt-tracker=udp://a:80\r\n") == 0);
 
-    char one_byte[2] = { (char)0xEF, '\0' };
+    char one_byte[2] = "\xEF";
     assert(aria2_update_conf_key_in_memory(one_byte, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
     assert((unsigned char)out[0] == 0xEF);
     assert(strstr(out, "bt-tracker=udp://a:80") != NULL);
 
-    char two_bytes[3] = { (char)0xEF, (char)0xBB, '\0' };
+    char two_bytes[3] = "\xEF" "\xBB";
     assert(aria2_update_conf_key_in_memory(two_bytes, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
     assert((unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBB);
 
