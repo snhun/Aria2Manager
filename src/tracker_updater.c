@@ -562,7 +562,8 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
         bool unchanged = (new_len != (size_t)-1 && new_len == old_len &&
                           memcmp(old_conf, new_conf, new_len) == 0);
 
-        if (new_len == (size_t)-1 || is_aborted()) {
+        /* 防止合并后超过管理上限 512KB，导致管理器下一轮因 conf_oversized 拒管该配置。 */
+        if (new_len == (size_t)-1 || new_len > ARIA2_CONF_MAX_BYTES || is_aborted()) {
             free(old_conf);
             free(new_conf);
             return false;
