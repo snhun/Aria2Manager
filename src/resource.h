@@ -26,7 +26,6 @@
 /* 主窗口定时器 ID */
 #define IDT_RESTART_BACKOFF         1 /* 异常退出后的指数退避重启 */
 #define IDT_IDLE_MEM_TRIM           2 /* 操作完成 5 秒后归还空闲工作集内存 */
-#define IDT_IDLE_MEM_TRIM_FOLLOWUP  3 /* 重操作 45 秒后二次归还（清理延迟卸载的系统线程池页） */
 #define IDT_TRAY_RETRY              4 /* 开机 Explorer 尚未就绪时重试注册托盘图标 */
 #define IDT_CONF_DEBOUNCE           5 /* 目录变更 250ms 防抖与短暂锁文件重试 */
 

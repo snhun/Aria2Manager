@@ -6,9 +6,9 @@
  *
  * 第一性原理设计：
  * 与 aria2c 通信分两层——「报文格式与完整帧判定（本模块）」与「字节传输（Winsock）」。
- * 把 HTTP 响应分片重组、Content-Length 完整性判定与 JSON 结构校验全部沉淀在纯 C
- * 模块中，可在 Linux CI 的 ASan/UBSan 下直接验证半包、截断、超大 Content-Length 与
- * 未闭合 JSON 等所有边界。
+ * 把 HTTP 响应分片重组、Content-Length 完整性判定与严格 RFC 8259 JSON 校验全部沉淀在
+ * 纯 C 模块中，可在 Linux CI 的 ASan/UBSan 下直接验证半包、截断、冲突/非法 CL、
+ * 转义键名与畸形 JSON 等所有边界。
  */
 
 #include <stdbool.h>
@@ -21,8 +21,14 @@ extern "C" {
 typedef enum Aria2RpcRecvStatus {
     ARIA2_RPC_RECV_MORE = 0,     /* 尚未收满完整响应，继续 recv */
     ARIA2_RPC_RECV_COMPLETE = 1, /* 已收满 Content-Length 声明的完整报文 */
-    ARIA2_RPC_RECV_ERROR = 2     /* Content-Length 超出缓冲区上限或参数非法 */
+    ARIA2_RPC_RECV_ERROR = 2     /* Content-Length 非法/冲突/超上限或含不支持的传输编码 */
 } Aria2RpcRecvStatus;
+
+typedef enum Aria2RpcClStatus {
+    ARIA2_RPC_CL_ABSENT = 0,     /* 响应头未包含 Content-Length（也无冲突/非法头） */
+    ARIA2_RPC_CL_OK = 1,         /* 存在合法且一致的 Content-Length */
+    ARIA2_RPC_CL_INVALID = 2     /* 存在非法、溢出、冲突的 Content-Length 或 Transfer-Encoding */
+} Aria2RpcClStatus;
 
 typedef struct Aria2RpcRecvState {
     size_t max_bytes;            /* 接收缓冲区可用字节上限（不含结尾 '\0'） */
@@ -36,8 +42,8 @@ void aria2_rpc_recv_init(Aria2RpcRecvState *st, size_t max_bytes);
 
 /*
  * 在每次追加字节后调用，检查当前已收到 buf[0..total) 是否已形成完整帧：
- *   - 若头部已到达且声明了 Content-Length，一旦 header + cl > max_bytes 立即返回 ERROR
- *     （拒绝静默截断）；
+ *   - 若头部存在非法/冲突 Content-Length、Transfer-Encoding 或 header + cl > max_bytes，
+ *     立即返回 ERROR；
  *   - 若已收满 header + cl，返回 COMPLETE；
  *   - 否则返回 MORE。
  */
@@ -59,17 +65,23 @@ size_t aria2_rpc_build_tracker_request(const char *rpc_secret, const char *track
                                        char *out_buf, size_t out_cap);
 
 /*
- * 从 HTTP 响应头切片（长度 hdr_len）中大小写不敏感地解析 Content-Length。
- * 会检查十进制整数溢出及尾随非法字符；成功返回 true 并写入 *out_len。
+ * 三态解析 HTTP 响应头中的 Content-Length，并拒绝 Transfer-Encoding：
+ *   - ARIA2_RPC_CL_OK：合法且一致，写入 *out_len；
+ *   - ARIA2_RPC_CL_ABSENT：未出现 Content-Length 且无 Transfer-Encoding；
+ *   - ARIA2_RPC_CL_INVALID：非法/溢出/冲突 Content-Length 或包含 Transfer-Encoding。
  */
+Aria2RpcClStatus aria2_rpc_parse_content_length_ex(const char *headers, size_t hdr_len, size_t *out_len);
+
+/* 兼容接口：仅在返回 ARIA2_RPC_CL_OK 时返回 true 并写入 *out_len。 */
 bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t *out_len);
 
 /*
  * 严格校验完整的 HTTP JSON-RPC 响应（不依赖 NUL 结尾，有界访问 resp[0..total)）：
  *   1. 状态行必须是 HTTP/1.0 200 或 HTTP/1.1 200
  *   2. 存在 "\r\n\r\n" 头部结束边界
- *   3. 若响应头包含 Content-Length，Body 实际长度必须至少达到声明的 Content-Length
- *   4. Body 必须是结构完整、括号与字符串均正常闭合的 JSON 对象，且顶层键包含 "result"
+ *   3. 拒绝非法/冲突 Content-Length 与 Transfer-Encoding；若存在合法 Content-Length，
+ *      Body 实际长度必须至少达到声明长度
+ *   4. Body 必须严格符合 RFC 8259 JSON 对象语法，且解码转义后的顶层键包含 "result"
  *      且不包含 "error"
  */
 bool aria2_rpc_verify_http_response(const char *resp, size_t total);

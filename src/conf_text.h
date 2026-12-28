@@ -74,7 +74,7 @@ uint64_t aria2_fnv1a_64(const char *data, size_t len);
 void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                                Aria2ConfSettings *out);
 
-/* 规范化 Windows 路径（统一反斜杠、去除包裹引号、折叠多余分隔符、保留盘符根与 UNC 前缀）。 */
+/* 规范化 Windows 路径（统一反斜杠、折叠多余分隔符、保留盘符根与 UNC 前缀；不剥离引号以对齐 aria2 上游）。 */
 void aria2_normalize_win_path(char *path);
 
 /* 清洗原始 Tracker 列表（去注释、校协议、O(N) 哈希去重），输出逗号分隔列表并返回条数。
@@ -88,7 +88,7 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
 /* 计算 aria2_json_escape() 对 src 产生的精确字节数（不含 '\0'），供调用方按需精确分配。 */
 size_t aria2_json_escaped_len(const char *src);
 
-/* 将 UTF-8 字符串转义为可安全嵌入 JSON 双引号字面量的文本（跳过控制字符）。 */
+/* 将 UTF-8 字符串转义为可安全嵌入 JSON 双引号字面量的文本（按 RFC 8259 转义控制字符，绝不丢弃字符）。 */
 size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap);
 
 #ifdef __cplusplus

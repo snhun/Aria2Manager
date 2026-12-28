@@ -236,7 +236,7 @@ static void reset_read_cache(LogViewer *lv) {
     lv->have_file_id = false;
     lv->tail_hash = 0;
     lv->tail_hash_len = 0;
-    lv->utf8_tail_pending = false;
+    lv->utf8_tail_stall_polls = 0;
     lv->file_bytes = 0;
 }
 
@@ -605,7 +605,7 @@ static bool verify_tail_unchanged(HANDLE hfile, LONGLONG fsize, const LogViewer 
 
     char sample[LOG_TAIL_HASH_BYTES];
     DWORD rb = 0;
-    if (!ReadFile(hfile, sample, sample_len, &rb, NULL) || rb != sample_len) return false;
+    if (!win_read_file_exact(hfile, sample, sample_len, &rb) || rb != sample_len) return false;
     return aria2_fnv1a_64(sample, rb) == lv->tail_hash;
 }
 
@@ -720,7 +720,16 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         CloseHandle(hfile);
         return;
     } else {
-        start_pos = lv->last_offset;
+        /* 增量追加前核验旧偏移处的尾部哈希：若文件被原地覆写且新尺寸增大，及时转全量重载避免新旧混排。 */
+        if (lv->last_offset.QuadPart > 0 && lv->tail_hash_len > 0 &&
+            !verify_tail_unchanged(hfile, lv->last_offset.QuadPart, lv)) {
+            full_reload = true;
+            start_pos.QuadPart = (fsize.QuadPart > LOG_TAIL_MAX_BYTES)
+                                     ? (fsize.QuadPart - LOG_TAIL_MAX_BYTES)
+                                     : 0;
+        } else {
+            start_pos = lv->last_offset;
+        }
     }
 
     LONGLONG to_read = fsize.QuadPart - start_pos.QuadPart;
@@ -750,20 +759,25 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         char *buf = heap_buf ? (char *)malloc((size_t)to_read + 1) : stack_buf;
         if (buf) {
             DWORD bytes_read = 0;
-            if (ReadFile(hfile, buf, (DWORD)to_read, &bytes_read, NULL) && bytes_read > 0) {
+            if (win_read_file_exact(hfile, buf, (DWORD)to_read, &bytes_read) && bytes_read > 0) {
                 size_t valid_bytes = log_trim_incomplete_utf8_tail(buf, bytes_read);
                 bool same_mtime_as_cached =
                     (cur_mtime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                      cur_mtime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
                 bool at_eof = (start_pos.QuadPart + (LONGLONG)bytes_read == fsize.QuadPart);
-                if (!full_reload && valid_bytes < (size_t)bytes_read && at_eof &&
-                    lv->utf8_tail_pending && same_mtime_as_cached) {
-                    /* File remained unchanged across a full poll with trailing non-UTF-8
-                       bytes at EOF: accept them (as U+FFFD) so we do not spin every second. */
-                    valid_bytes = bytes_read;
-                    lv->utf8_tail_pending = false;
+                if (!full_reload && valid_bytes < (size_t)bytes_read && at_eof) {
+                    if (same_mtime_as_cached && valid_bytes == 0) {
+                        lv->utf8_tail_stall_polls++;
+                    } else {
+                        lv->utf8_tail_stall_polls = 1;
+                    }
+                    if (lv->utf8_tail_stall_polls >= 10U) {
+                        /* 连续 10 个轮询周期（约 10 秒）文件停滞且尾部仍非法：按 U+FFFD 兜底落显。 */
+                        valid_bytes = bytes_read;
+                        lv->utf8_tail_stall_polls = 0;
+                    }
                 } else {
-                    lv->utf8_tail_pending = (valid_bytes < (size_t)bytes_read && at_eof);
+                    lv->utf8_tail_stall_polls = 0;
                 }
                 buf[valid_bytes] = '\0';
                 const char *text = buf;
@@ -1180,14 +1194,15 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         }
         switch (LOWORD(wparam)) {
         case LOG_BTN_CLEAR_ID:
-            log_viewer_clear_file(lv, lv->log_path);
-            break;
-        case LOG_BTN_OPEN_ID: {
-            if (win_file_exists(lv->log_path)) {
-                shell_open_text_file(lv->log_path);
+            if (!log_viewer_clear_file(lv, lv->log_path)) {
+                MessageBeep(MB_ICONWARNING);
             }
             break;
-        }
+        case LOG_BTN_OPEN_ID:
+            if (!win_file_exists(lv->log_path) || !shell_open_text_file(lv->log_path)) {
+                MessageBeep(MB_ICONWARNING);
+            }
+            break;
         case LOG_BTN_END_ID: {
             int end_len = GetWindowTextLengthW(lv->edit_hwnd);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);

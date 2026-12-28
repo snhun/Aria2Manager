@@ -20,7 +20,8 @@
  * system one. Windows 7 without KB2533623 rejects LOAD_LIBRARY_SEARCH_SYSTEM32,
  * so the retry uses the fully qualified System32 path rather than a bare name.
  *
- * Safe to call from the crash handler: no CRT allocation, fixed stack buffer.
+ * Uses no CRT allocation (fixed stack buffer), but calls LoadLibrary and therefore
+ * acquires the Windows Loader Lock; preload DLLs at startup instead of inside a crash filter.
  */
 static inline HMODULE aria2_load_system_dll(const WCHAR *name) {
     if (!name || !*name) return NULL;

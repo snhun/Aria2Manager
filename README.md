@@ -17,8 +17,8 @@
 
 1. 在一个普通文件夹（不要放需要管理员权限的 `C:\Program Files\`）放入三个文件：
    - `Aria2Manager.exe`
-   - `aria2c.exe`（Aria2 官方程序）
-   - `aria2.conf`：复制仓库里的 [`aria2.conf.example`](aria2.conf.example) 改名，按需修改 `dir=` 下载目录
+   - `aria2c.exe`（从 [aria2 官方 Releases](https://github.com/aria2/aria2/releases) 下载 Windows x64 版本，推荐 1.36+）
+   - `aria2.conf`：复制压缩包或仓库里的 [`aria2.conf.example`](aria2.conf.example) 改名，按需修改 `dir=` 下载目录
 2. 双击 `Aria2Manager.exe`，托盘出现图标即已托管运行（重复双击只会唤醒已有实例）。
 3. 托盘操作：
    - **双击图标**：打开/关闭实时日志（支持 `Ctrl+A` 全选、`F5` 刷新、`Esc` 关闭）。
@@ -47,7 +47,7 @@
 **Aria2Manager is a tiny native C11 (Win32) tray supervisor for `aria2c.exe` on Windows**—one portable EXE, zero third-party runtime dependencies. Put `Aria2Manager.exe`, `aria2c.exe`, and `aria2.conf` (copy [`aria2.conf.example`](aria2.conf.example)) in the same writable folder and run it.
 
 - **Silent, leak-free supervision**: launches `aria2c` with `CREATE_NO_WINDOW` inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`), with exponential backoff retries (1s→2s→4s→8s, pausing on the 5th consecutive failure) and single-instance wake-up (standard `MAX_PATH` paths supported).
-- **Clean shutdown**: asks `aria2c` over loopback JSON-RPC (`aria2.saveSession` + `aria2.shutdown`) to flush `aria2.session` on exit or Windows shutdown (defaulting session persistence to `<dir>ria2.session` when omitted) before falling back to a kill, within the 5-second shutdown budget. If `enable-rpc` is off, `rpc-secure=true`, or Job Object attachment degrades, the tray shows the degraded state explicitly.
+- **Clean shutdown**: asks `aria2c` over loopback JSON-RPC (`aria2.saveSession` + `aria2.shutdown`) to flush `aria2.session` on exit or Windows shutdown (defaulting session persistence to `<dir>/aria2.session` when omitted) before falling back to a kill, within the 5-second shutdown budget. If `enable-rpc` is off, `rpc-secure=true`, or Job Object attachment degrades, the tray shows the degraded state explicitly.
 - **Lightweight & portable**: ~0.5–1.5 MB idle RAM, EcoQoS where supported, on-demand `winhttp.dll`, and writes only inside its own folder except `HKCU` when you opt into Start with Windows.
 - **Tray tools**: double-click for a live log viewer (`Ctrl+A`, `F5`, `Esc`); right-click for start/stop/restart, config editing (auto-detected edits prompt to apply), one-click multi-mirror BT Tracker update with RPC hot-apply, log rotation at 8 MB, and crash-only minidumps (`crashdumps\`, last 2 kept).
 

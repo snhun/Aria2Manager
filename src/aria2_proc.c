@@ -118,8 +118,10 @@ static void ensure_parent_dir_exists(const WCHAR *file_path) {
 static void resolve_base_paths(Aria2Proc *ctx) {
     DWORD len = GetModuleFileNameW(NULL, ctx->base_dir, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
-        ctx->base_dir[0] = L'.';
-        ctx->base_dir[1] = L'\0';
+        ctx->base_dir[0] = L'\0';
+        ctx->aria2_exe[0] = L'\0';
+        ctx->conf_path[0] = L'\0';
+        return;
     } else {
         WCHAR *slash = wcsrchr(ctx->base_dir, L'\\');
         if (slash) {
@@ -173,8 +175,27 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
     bool has_drive = (((tmp[0] >= L'A' && tmp[0] <= L'Z') ||
                        (tmp[0] >= L'a' && tmp[0] <= L'z')) &&
                       tmp[1] == L':');
-    bool is_abs = (tmp[0] == L'\\' || has_drive);
-    if (is_abs) {
+    bool is_unc = (tmp[0] == L'\\' && tmp[1] == L'\\');
+    bool is_drive_root_rel = (tmp[0] == L'\\' && tmp[1] != L'\\');
+    if (is_drive_root_rel) {
+        /* 根相对路径 \foo：按 base_dir 的盘符归约，与 aria2c（CWD=base_dir）解析保持一致。 */
+        bool base_has_drive = (base_dir &&
+                               ((base_dir[0] >= L'A' && base_dir[0] <= L'Z') ||
+                                (base_dir[0] >= L'a' && base_dir[0] <= L'z')) &&
+                               base_dir[1] == L':');
+        if (base_has_drive) {
+            int n = _snwprintf(out_w, out_cap, L"%lc:%ls", base_dir[0], tmp);
+            if (n < 0 || (size_t)n >= out_cap) {
+                out_w[0] = L'\0';
+            } else {
+                out_w[out_cap - 1] = L'\0';
+            }
+        } else if ((size_t)need <= out_cap) {
+            memcpy(out_w, tmp, (size_t)need * sizeof(WCHAR));
+        } else {
+            out_w[0] = L'\0';
+        }
+    } else if (has_drive || is_unc) {
         if (has_drive && tmp[2] == L'\0') {
             if (out_cap < 4) {
                 out_w[0] = L'\0';
@@ -227,6 +248,7 @@ static void format_default_file_path(const WCHAR *base_dir, const WCHAR *filenam
 static void reset_conf_derived(Aria2Proc *ctx, bool has_conf, bool readable) {
     ctx->conf_exists = has_conf;
     ctx->conf_readable = readable;
+    ctx->conf_oversized = false;
     ctx->conf_has_log_key = false;
     ctx->conf_has_log = false;
     ctx->conf_has_log_level = false;
@@ -304,26 +326,27 @@ static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
             resolve_rel_or_abs_w(ctx->base_dir, st->save_session, ctx->save_session, MAX_PATH);
         }
     } else {
-        /* 配置未出现 save-session 键时自动补齐持久化闭环：
-           - 若用户已指定有效 input-file，则默认写回同一文件，避免读写分叉；
-           - 否则默认补齐到同目录 aria2.session（若显式写了 save-session= 则尊重关闭）。 */
-        if (ctx->input_file[0] != L'\0') {
-            wcsncpy(ctx->save_session, ctx->input_file, MAX_PATH - 1);
-            ctx->save_session[MAX_PATH - 1] = L'\0';
-        } else {
-            format_default_file_path(ctx->base_dir, L"aria2.session", ctx->save_session, MAX_PATH);
-            if (!st->has_input_file_key) {
-                format_default_file_path(ctx->base_dir, L"aria2.session", ctx->input_file, MAX_PATH);
-            }
+        /* 配置未出现 save-session 键时始终默认到独立 aria2.session，绝不覆写用户
+           单独指定的 input-file 下载清单；仅当 input-file 也未配置时才一同补齐闭环。 */
+        format_default_file_path(ctx->base_dir, L"aria2.session", ctx->save_session, MAX_PATH);
+        if (!st->has_input_file_key) {
+            format_default_file_path(ctx->base_dir, L"aria2.session", ctx->input_file, MAX_PATH);
         }
     }
 }
 
 static void note_unreadable_conf(Aria2Proc *ctx) {
+    if (ctx->conf_hash_valid) {
+        /* 已有上次可信快照：仅标记本次不可读，绝不清零已知的 RPC/会话状态。 */
+        ctx->conf_readable = false;
+        return;
+    }
     if (!ctx->conf_exists) {
         ctx->conf_generation++;
         ctx->conf_hash_valid = false;
         reset_conf_derived(ctx, true, false);
+    } else {
+        ctx->conf_readable = false;
     }
 }
 
@@ -343,6 +366,7 @@ static void apply_empty_or_oversized_conf(Aria2Proc *ctx, ULONGLONG fsize,
         format_default_file_path(ctx->base_dir, L"aria2.session", ctx->save_session, MAX_PATH);
         format_default_file_path(ctx->base_dir, L"aria2.session", ctx->input_file, MAX_PATH);
     } else {
+        ctx->conf_oversized = true;
         ctx->conf_hash_valid = false;
     }
     ctx->conf_mtime = mtime;
@@ -395,9 +419,18 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         return;
     }
 
-    HANDLE hfile = CreateFileW(ctx->conf_path, GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    HANDLE hfile = INVALID_HANDLE_VALUE;
+    for (int open_try = 0; open_try < 5; ++open_try) {
+        hfile = CreateFileW(ctx->conf_path, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (hfile != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        Sleep(25);
+    }
     if (hfile == INVALID_HANDLE_VALUE) {
         note_unreadable_conf(ctx);
         return;
@@ -490,13 +523,18 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
         return;
     }
 
-    if (!ctx->conf_exists ||
+    if (!ctx->conf_exists || !ctx->conf_readable ||
         fad.ftLastWriteTime.dwLowDateTime != ctx->conf_mtime.dwLowDateTime ||
         fad.ftLastWriteTime.dwHighDateTime != ctx->conf_mtime.dwHighDateTime ||
         fad.nFileSizeLow != ctx->conf_size_low ||
         fad.nFileSizeHigh != ctx->conf_size_high) {
         reload_conf_cache(ctx, &fad);
     }
+}
+
+void aria2_proc_refresh_conf_force(Aria2Proc *ctx) {
+    if (!ctx) return;
+    reload_conf_cache(ctx, NULL);
 }
 
 /* 当用户修复 aria2.conf 时，只要不是手动停止，无论处于退避等待还是已熔断都立即重置并重试。 */
@@ -620,9 +658,9 @@ static bool send_http_post(const Ws2Api *ws2, SOCKET sock, const char *hdr, size
     if (hdr_len > (size_t)INT_MAX || body_len > (size_t)INT_MAX) return false;
 
     WSABUF bufs[2];
-    bufs[0].buf = (CHAR *)hdr;
+    bufs[0].buf = (CHAR *)(uintptr_t)hdr;
     bufs[0].len = (ULONG)hdr_len;
-    bufs[1].buf = (CHAR *)body;
+    bufs[1].buf = (CHAR *)(uintptr_t)body;
     bufs[1].len = (ULONG)body_len;
 
     DWORD idx = 0;
@@ -685,7 +723,8 @@ static bool connect_with_timeout(const Ws2Api *ws2, SOCKET sock, const struct so
 }
 
 static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *json_body,
-                                    size_t body_len, DWORD timeout_ms) {
+                                    size_t body_len, DWORD timeout_ms, bool *out_sent) {
+    if (out_sent) *out_sent = false;
     if (!ws2 || !ws2->hmod) return false;
     if (port <= 0 || port > 65535) port = ARIA2_CONF_DEFAULT_RPC_PORT;
 
@@ -720,6 +759,7 @@ static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *jso
             if (after_conn < (ULONGLONG)timeout_ms &&
                 hdr_len > 0 && hdr_len < (int)sizeof(header) &&
                 send_http_post(ws2, sock, header, (size_t)hdr_len, json_body, body_len)) {
+                if (out_sent) *out_sent = true;
                 char resp[2048];
                 size_t total = 0;
                 Aria2RpcRecvState rstate;
@@ -769,19 +809,20 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
     if (!ws2_acquire(&ws2)) {
         return false;
     }
-    bool ok = send_local_rpc_with_ws2(&ws2, port, json_body, body_len, timeout_ms);
+    bool ok = send_local_rpc_with_ws2(&ws2, port, json_body, body_len, timeout_ms, NULL);
     ws2_release(&ws2);
     return ok;
 }
 
 static bool send_rpc_simple_method(const Ws2Api *ws2, const Aria2Proc *ctx,
-                                   const char *method, DWORD timeout_ms) {
-    char body[768];
+                                   const char *method, DWORD timeout_ms, bool *out_sent) {
+    if (out_sent) *out_sent = false;
+    char body[ARIA2_CONF_SECRET_MAX * 6 + 256];
     size_t body_len = aria2_rpc_build_simple_request(method, ctx->running_rpc_secret, body, sizeof(body));
     if (body_len == (size_t)-1) {
         return false;
     }
-    return send_local_rpc_with_ws2(ws2, ctx->running_rpc_port, body, body_len, timeout_ms);
+    return send_local_rpc_with_ws2(ws2, ctx->running_rpc_port, body, body_len, timeout_ms, out_sent);
 }
 
 bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv) {
@@ -811,11 +852,15 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     return ok;
 }
 
-void aria2_proc_init(Aria2Proc *ctx) {
+bool aria2_proc_init(Aria2Proc *ctx) {
+    if (!ctx) return false;
     memset(ctx, 0, sizeof(*ctx));
     aria2_retry_init(&ctx->retry);
 
     resolve_base_paths(ctx);
+    if (ctx->base_dir[0] == L'\0') {
+        return false;
+    }
     reload_conf_cache(ctx, NULL);
 
     HANDLE hjob = CreateJobObjectW(NULL, NULL);
@@ -830,6 +875,7 @@ void aria2_proc_init(Aria2Proc *ctx) {
             CloseHandle(hjob);
         }
     }
+    return true;
 }
 
 static bool is_safe_cli_file_path(const WCHAR *path) {
@@ -864,6 +910,12 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     }
 
     if (!win_file_exists(ctx->aria2_exe)) {
+        return false;
+    }
+
+    /* 若 aria2.conf 存在但因短暂独占锁导致首次从未成功读取（且并非超限文件），
+       推迟本次启动交由退避重试，避免把未知 RPC 状态伪造为 false 固化进运行快照。 */
+    if (ctx->conf_exists && !ctx->conf_readable && !ctx->conf_hash_valid && !ctx->conf_oversized) {
         return false;
     }
 
@@ -983,39 +1035,56 @@ bool aria2_proc_start(Aria2Proc *ctx) {
     return aria2_proc_start_ex(ctx, false);
 }
 
-static void aria2_proc_stop(Aria2Proc *ctx) {
-    if (!ctx) return;
+static bool aria2_proc_stop(Aria2Proc *ctx, bool is_shutdown) {
+    if (!ctx) return true;
+    if (!ctx->process_handle) return true;
 
-    if (ctx->process_handle) {
-        if (WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
-            bool exited = false;
-            if (ctx->running_rpc_enabled && !ctx->running_rpc_secure) {
-                /*
-                 * 整个关机 RPC 序列共用一次 ws2_32.dll 加载与 WSAStartup，避免在
-                 * Windows 5 秒关机窗口内重复装卸 DLL；先调用 saveSession 刷盘再 shutdown。
-                 */
-                Ws2Api ws2;
-                if (ws2_acquire(&ws2)) {
-                    if (ctx->running_has_save_session) {
-                        (void)send_rpc_simple_method(&ws2, ctx, "aria2.saveSession", ARIA2_SAVE_SESSION_TIMEOUT_MS);
-                    }
-                    if (send_rpc_simple_method(&ws2, ctx, "aria2.shutdown", ARIA2_RPC_TIMEOUT_MS)) {
-                        exited = (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_OBJECT_0);
-                        if (!exited && send_rpc_simple_method(&ws2, ctx, "aria2.forceShutdown", ARIA2_RPC_TIMEOUT_MS)) {
+    bool exited = (WaitForSingleObject(ctx->process_handle, 0) == WAIT_OBJECT_0);
+    if (!exited) {
+        if (ctx->running_rpc_enabled && !ctx->running_rpc_secure) {
+            /*
+             * 整个关机 RPC 序列共用一次 ws2_32.dll 加载与 WSAStartup，避免在
+             * Windows 5 秒关机窗口内重复装卸 DLL；先调用 saveSession 刷盘再 shutdown。
+             * 只要 shutdown 请求已成功发出，即便 400ms 内未收到 HTTP 响应（如高负载刷盘），
+             * 仍必须执行优雅等待并尝试 forceShutdown，绝不直接跳去强杀。
+             */
+            Ws2Api ws2;
+            if (ws2_acquire(&ws2)) {
+                if (ctx->running_has_save_session) {
+                    (void)send_rpc_simple_method(&ws2, ctx, "aria2.saveSession",
+                                                 ARIA2_SAVE_SESSION_TIMEOUT_MS, NULL);
+                }
+                bool sent_shutdown = false;
+                bool ok_shutdown = send_rpc_simple_method(&ws2, ctx, "aria2.shutdown",
+                                                          ARIA2_RPC_TIMEOUT_MS, &sent_shutdown);
+                if (ok_shutdown || sent_shutdown) {
+                    exited = (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_OBJECT_0);
+                    if (!exited) {
+                        bool sent_force = false;
+                        bool ok_force = send_rpc_simple_method(&ws2, ctx, "aria2.forceShutdown",
+                                                               ARIA2_RPC_TIMEOUT_MS, &sent_force);
+                        if (ok_force || sent_force) {
                             exited = (WaitForSingleObject(ctx->process_handle, ARIA2_FORCE_SHUTDOWN_WAIT_MS) == WAIT_OBJECT_0);
                         }
                     }
-                    ws2_release(&ws2);
                 }
-            }
-            if (!exited) {
-                TerminateProcess(ctx->process_handle, 0);
-                WaitForSingleObject(ctx->process_handle, 300);
+                ws2_release(&ws2);
             }
         }
+        if (!exited) {
+            BOOL term_ok = TerminateProcess(ctx->process_handle, 0);
+            DWORD wait_ms = is_shutdown ? 300UL : 1000UL;
+            if (term_ok || WaitForSingleObject(ctx->process_handle, 0) == WAIT_OBJECT_0) {
+                exited = (WaitForSingleObject(ctx->process_handle, wait_ms) == WAIT_OBJECT_0);
+            }
+        }
+    }
+
+    if (exited || is_shutdown) {
         CloseHandle(ctx->process_handle);
         ctx->process_handle = NULL;
     }
+    return exited;
 }
 
 /* True when aria2.conf content changed after the running process was launched. */
@@ -1032,16 +1101,20 @@ void aria2_proc_mark_conf_applied(Aria2Proc *ctx) {
 bool aria2_proc_restart(Aria2Proc *ctx) {
     if (!ctx) return false;
     ctx->manual_stopped = false;
-    aria2_proc_stop(ctx);
+    if (!aria2_proc_stop(ctx, false)) {
+        /* 旧进程尚未确认消亡时绝不拉起第二个 aria2c，防止并发写 session/抢端口。 */
+        return false;
+    }
     aria2_retry_reset(&ctx->retry);
     return aria2_proc_start_ex(ctx, true);
 }
 
-void aria2_proc_stop_manual(Aria2Proc *ctx) {
-    if (!ctx) return;
+bool aria2_proc_stop_manual(Aria2Proc *ctx) {
+    if (!ctx) return false;
     ctx->manual_stopped = true;
-    aria2_proc_stop(ctx);
+    bool stopped = aria2_proc_stop(ctx, false);
     aria2_retry_reset(&ctx->retry);
+    return stopped;
 }
 
 bool aria2_proc_is_manual_stopped(const Aria2Proc *ctx) {
@@ -1111,7 +1184,7 @@ const WCHAR *aria2_proc_active_log_path(const Aria2Proc *ctx) {
 
 void aria2_proc_cleanup(Aria2Proc *ctx) {
     if (!ctx) return;
-    aria2_proc_stop(ctx);
+    (void)aria2_proc_stop(ctx, true);
     if (ctx->job_handle) {
         CloseHandle(ctx->job_handle);
         ctx->job_handle = NULL;

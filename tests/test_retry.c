@@ -66,6 +66,15 @@ static void test_delay_is_capped(void) {
         }
     }
     assert(r.delay_ms <= ARIA2_RETRY_MAX_DELAY_MS);
+
+    /* Directly exercise the max-delay cap branch (delay_ms > MAX_DELAY_MS / 2). */
+    aria2_retry_init(&r);
+    r.delay_ms = (ARIA2_RETRY_MAX_DELAY_MS / 2U) + 1000U;
+    bool gave_up = true;
+    uint32_t d = aria2_retry_on_failure(&r, &gave_up);
+    assert(!gave_up);
+    assert(d == (ARIA2_RETRY_MAX_DELAY_MS / 2U) + 1000U);
+    assert(r.delay_ms == ARIA2_RETRY_MAX_DELAY_MS);
 }
 
 static void test_stable_run_resets_budget(void) {

@@ -153,6 +153,36 @@ static void test_rpc_recv_state_machine(void) {
     const char *no_cl = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"result\":\"OK\"}";
     aria2_rpc_recv_init(&st, 256);
     assert(aria2_rpc_recv_feed(&st, no_cl, strlen(no_cl)) == ARIA2_RPC_RECV_MORE);
+
+    /* 冲突/非法 Content-Length 与 Transfer-Encoding 必须立即返回 ERROR（不视为无 CL）。 */
+    const char *bad_cl = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Length: 99\r\n\r\n{\"result\":\"OK\"}";
+    aria2_rpc_recv_init(&st, 256);
+    assert(aria2_rpc_recv_feed(&st, bad_cl, strlen(bad_cl)) == ARIA2_RPC_RECV_ERROR);
+    assert(!aria2_rpc_verify_http_response(bad_cl, strlen(bad_cl)));
+
+    const char *te_chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{\"result\":\"OK\"}";
+    aria2_rpc_recv_init(&st, 256);
+    assert(aria2_rpc_recv_feed(&st, te_chunked, strlen(te_chunked)) == ARIA2_RPC_RECV_ERROR);
+    assert(!aria2_rpc_verify_http_response(te_chunked, strlen(te_chunked)));
+
+    /* 畸形 JSON 与 \uXXXX 转义 error 键必须全部拒绝。 */
+    const char *malformed[] = {
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\":tru}",
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\"::123}",
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\":1,}",
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\":\"OK\" \"id\":\"x\"}",
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\":\"\\q\"}",
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\":\"\\uZZZZ\"}",
+        "HTTP/1.1 200 OK\r\n\r\n{\"result\":\"OK\",\"err\\u006fr\":{\"code\":1}}"
+    };
+    for (size_t mi = 0; mi < sizeof(malformed) / sizeof(malformed[0]); ++mi) {
+        assert(!aria2_rpc_verify_http_response(malformed[mi], strlen(malformed[mi])));
+    }
+
+    /* 合法复杂 JSON（数组、数字、布尔、null、转义 result 键）必须通过。 */
+    const char *valid_complex =
+        "HTTP/1.1 200 OK\r\n\r\n{\"id\":\"1\",\"res\\u0075lt\":[1,-2.5e+1,true,false,null,{\"a\":\"\\u0041\"}]}";
+    assert(aria2_rpc_verify_http_response(valid_complex, strlen(valid_complex)));
 }
 
 int main(void) {

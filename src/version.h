@@ -7,11 +7,11 @@
 #endif
 
 #ifndef APP_VER_MINOR
-#define APP_VER_MINOR 0
+#define APP_VER_MINOR 1
 #endif
 
 #ifndef APP_VER_PATCH
-#define APP_VER_PATCH 0
+#define APP_VER_PATCH 3
 #endif
 
 #define ARIA2_STR_HELPER(x)  #x

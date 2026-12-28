@@ -6,6 +6,7 @@
 #include "win_io.h"
 
 #include <winhttp.h>
+#include <aclapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,9 +39,10 @@ static const TrackerMirror kTrackerMirrors[] = {
     { L"raw.githubusercontent.com", L"/XIU2/TrackersListCollection/master/all_aria2.txt" },
 };
 #define MAX_TRACKER_BYTES                   (256 * 1024)
-/* Shutdown budget: the worker's own WinHTTP timeouts total 10 s, but the UI
-   thread must not block that long on exit. Whatever is still running then is
-   left to the process teardown. */
+/* 单镜像与全局墙钟硬截止：防止缓慢滴漏响应无限占住 g_updating 锁死更新功能。 */
+#define TRACKER_MIRROR_DEADLINE_MS          15000ULL
+#define TRACKER_TOTAL_DEADLINE_MS           45000ULL
+/* 退出等待预算：UI 线程退出时最多等待 1 s，避免阻塞 Windows 5 s 关机窗口。 */
 #define TRACKER_CANCEL_WAIT_MS              1000UL
 /* Brief join when reaping on WM_APP_TRACKERS_DONE: the worker posts that
    message right before `return 0`, so a 0 ms check often races its teardown
@@ -72,16 +74,15 @@ static bool          g_written_valid = false;
 static FILETIME      g_written_mtime;
 static DWORD         g_written_size_low = 0;
 static DWORD         g_written_size_high = 0;
+static void *volatile g_pending_trackers = NULL;
+static bool          g_pending_conf_clean = false;
 
 typedef struct TrackerJob {
     HWND     notify_hwnd;
-    int      rpc_port;
-    bool     can_rpc;
     bool     conf_was_clean;
     FILETIME orig_mtime;
     DWORD    orig_size_low;
     DWORD    orig_size_high;
-    char     rpc_secret[ARIA2_CONF_SECRET_MAX];
     WCHAR    conf_path[MAX_PATH];
 } TrackerJob;
 
@@ -99,6 +100,15 @@ bool tracker_updater_matches_written_meta(const FILETIME *mtime, DWORD size_low,
            mtime->dwHighDateTime == g_written_mtime.dwHighDateTime &&
            size_low == g_written_size_low &&
            size_high == g_written_size_high;
+}
+
+char *tracker_updater_take_pending_trackers(bool *out_conf_clean) {
+    if (out_conf_clean) *out_conf_clean = false;
+    if (tracker_updater_is_busy()) return NULL;
+    char *p = (char *)InterlockedExchangePointer(&g_pending_trackers, NULL);
+    if (out_conf_clean) *out_conf_clean = g_pending_conf_clean;
+    g_pending_conf_clean = false;
+    return p;
 }
 
 /*
@@ -132,6 +142,8 @@ void tracker_updater_cancel(void) {
         if (WaitForSingleObject(thread, TRACKER_CANCEL_WAIT_MS) == WAIT_OBJECT_0) {
             CloseHandle(thread);
             g_worker_thread = NULL;
+            free(InterlockedExchangePointer(&g_pending_trackers, NULL));
+            g_pending_conf_clean = false;
         }
         /*
          * A worker that is still running keeps its handle: leaking one during
@@ -197,8 +209,14 @@ static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
         }
     }
 
+    const ULONGLONG total_start = GetTickCount64();
     const size_t mirror_count = sizeof(kTrackerMirrors) / sizeof(kTrackerMirrors[0]);
     for (size_t m = 0; m < mirror_count && !ok && !is_aborted(); ++m) {
+        ULONGLONG now_tick = GetTickCount64();
+        if (now_tick - total_start >= TRACKER_TOTAL_DEADLINE_MS) {
+            break;
+        }
+        ULONGLONG mirror_start = now_tick;
         hconnect = pConnect(hsession, kTrackerMirrors[m].host, INTERNET_DEFAULT_HTTPS_PORT, 0);
         if (!hconnect || is_aborted()) {
             if (hconnect) { pClose(hconnect); hconnect = NULL; }
@@ -221,6 +239,22 @@ static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
             pSetOpt(hreq, LOCAL_WINHTTP_OPT_DECOMPRESSION, &decomp, sizeof(decomp));
         }
 
+        /* 按全局剩余预算收紧当前请求的各阶段超时，防止最后一个镜像在建连/回包阶段突破 45s 硬截止。 */
+        {
+            ULONGLONG rem_total = TRACKER_TOTAL_DEADLINE_MS - (now_tick - total_start);
+            if (rem_total < 8000ULL) {
+                int r_ms = (rem_total < 4000ULL) ? (int)rem_total : 4000;
+                int c_ms = (rem_total < 5000ULL) ? (int)rem_total : 5000;
+                int s_ms = (rem_total < 5000ULL) ? (int)rem_total : 5000;
+                int v_ms = (int)rem_total;
+                if (r_ms < 1) r_ms = 1;
+                if (c_ms < 1) c_ms = 1;
+                if (s_ms < 1) s_ms = 1;
+                if (v_ms < 1) v_ms = 1;
+                pTimeouts(hreq, r_ms, c_ms, s_ms, v_ms);
+            }
+        }
+
         if (!is_aborted() &&
             pSendReq(hreq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                      WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
@@ -240,7 +274,28 @@ static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
                     bool overflow = false;
                     bool read_err = false;
                     DWORD avail = 0;
+                    DWORD last_rcv_to = 8000UL;
                     while (!is_aborted()) {
+                        ULONGLONG cur_tick = GetTickCount64();
+                        ULONGLONG total_elapsed = cur_tick - total_start;
+                        ULONGLONG mirror_elapsed = cur_tick - mirror_start;
+                        if (total_elapsed >= TRACKER_TOTAL_DEADLINE_MS ||
+                            mirror_elapsed >= TRACKER_MIRROR_DEADLINE_MS) {
+                            read_err = true;
+                            break;
+                        }
+                        if (pSetOpt) {
+                            ULONGLONG rem_total = TRACKER_TOTAL_DEADLINE_MS - total_elapsed;
+                            ULONGLONG rem_mirror = TRACKER_MIRROR_DEADLINE_MS - mirror_elapsed;
+                            ULONGLONG rem = (rem_total < rem_mirror) ? rem_total : rem_mirror;
+                            if (rem < 8000ULL) {
+                                DWORD rcv_to = (DWORD)rem;
+                                if (rcv_to < last_rcv_to) {
+                                    pSetOpt(hreq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &rcv_to, sizeof(rcv_to));
+                                    last_rcv_to = rcv_to;
+                                }
+                            }
+                        }
                         if (!pQueryAv(hreq, &avail)) {
                             read_err = true;
                             break;
@@ -462,6 +517,32 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
             return false;
         }
 
+        /* 保留原 aria2.conf 的自定义 DACL（如收紧的 rpc-secret 权限）与文件属性。 */
+        {
+            PACL orig_dacl = NULL;
+            PSECURITY_DESCRIPTOR orig_sd = NULL;
+            if (GetNamedSecurityInfoW(conf_path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                      NULL, NULL, &orig_dacl, NULL, &orig_sd) == ERROR_SUCCESS && orig_sd) {
+                SECURITY_DESCRIPTOR_CONTROL sd_ctrl = 0;
+                DWORD sd_rev = 0;
+                SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION;
+                if (GetSecurityDescriptorControl(orig_sd, &sd_ctrl, &sd_rev)) {
+                    if (sd_ctrl & SE_DACL_PROTECTED) {
+                        si |= PROTECTED_DACL_SECURITY_INFORMATION;
+                    } else {
+                        si |= UNPROTECTED_DACL_SECURITY_INFORMATION;
+                    }
+                }
+                (void)SetNamedSecurityInfoW(tmp_path, SE_FILE_OBJECT, si, NULL, NULL, orig_dacl, NULL);
+                LocalFree(orig_sd);
+            }
+            DWORD keep_attrs = finfo.dwFileAttributes &
+                               (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+            if (keep_attrs != 0) {
+                (void)SetFileAttributesW(tmp_path, keep_attrs);
+            }
+        }
+
         WIN32_FILE_ATTRIBUTE_DATA written_fad;
         bool have_written_meta =
             (GetFileAttributesExW(tmp_path, GetFileExInfoStandard, &written_fad) != FALSE);
@@ -511,15 +592,11 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
         bool no_conf = false;
         bool conf_untouched = false;
         if (write_updated_conf_atomic(job, clean, &no_conf, &conf_untouched) && !is_aborted()) {
-            bool rpc_ok = job->can_rpc &&
-                          aria2_rpc_update_trackers_cached(job->rpc_port, job->rpc_secret, clean);
-            if (rpc_ok) {
-                status = (job->conf_was_clean && conf_untouched)
-                             ? TRACKER_UPDATE_APPLIED
-                             : TRACKER_UPDATE_APPLIED_STALE;
-            } else {
-                status = TRACKER_UPDATE_CONF_ONLY;
-            }
+            /* 交由 UI 线程使用最新的 running_* 快照执行本机 RPC 热更新，避免抓取期间重启/改密失效。 */
+            g_pending_conf_clean = (job->conf_was_clean && conf_untouched);
+            free(InterlockedExchangePointer(&g_pending_trackers, clean));
+            clean = NULL;
+            status = TRACKER_UPDATE_WRITTEN;
         } else if (no_conf) {
             status = TRACKER_UPDATE_NO_CONF;
         }
@@ -528,11 +605,13 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
 
     HWND hwnd = job->notify_hwnd;
     free(job);
-    InterlockedExchange(&g_updating, 0);
 
     if (!is_aborted() && hwnd && IsWindow(hwnd)) {
         PostMessageW(hwnd, WM_APP_TRACKERS_DONE, status, (LPARAM)tracker_count);
     }
+    /* Release g_updating only after PostMessageW so a follow-up start cannot
+       overwrite g_pending_trackers before the previous completion is queued. */
+    InterlockedExchange(&g_updating, 0);
     return 0;
 }
 
@@ -552,6 +631,8 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
         g_worker_thread = NULL;
     }
     g_written_valid = false;
+    free(InterlockedExchangePointer(&g_pending_trackers, NULL));
+    g_pending_conf_clean = false;
 
     TrackerJob *job = (TrackerJob *)calloc(1, sizeof(TrackerJob));
     if (!job) {
@@ -560,33 +641,10 @@ bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc) {
     }
 
     job->notify_hwnd = notify_hwnd;
-    /* The running process keeps the settings it was launched with. */
-    job->rpc_port = proc->running_rpc_port;
-    job->can_rpc = aria2_proc_is_running(proc) && proc->running_rpc_enabled && !proc->running_rpc_secure;
     job->conf_was_clean = !aria2_proc_conf_stale(proc);
     job->orig_mtime = proc->conf_mtime;
     job->orig_size_low = proc->conf_size_low;
     job->orig_size_high = proc->conf_size_high;
-    /*
-     * Copy with an explicit length instead of strncpy: the source is the same
-     * size as the destination, so strncpy could copy every byte without ever
-     * writing the terminator (the calloc above happens to cover that case, but
-     * relying on it makes the safety invisible - and the compiler warns about
-     * exactly this truncation).
-     *
-     * The bound is found by scanning rather than with strnlen(): that function
-     * only reached the MSVC CRT in VS2015, while this program still targets
-     * Windows 7 builds.
-     */
-    {
-        size_t secret_len = 0;
-        while (secret_len + 1 < sizeof(job->rpc_secret) &&
-               proc->running_rpc_secret[secret_len] != '\0') {
-            secret_len++;
-        }
-        memcpy(job->rpc_secret, proc->running_rpc_secret, secret_len);
-        job->rpc_secret[secret_len] = '\0';
-    }
     wcsncpy(job->conf_path, proc->conf_path, MAX_PATH - 1);
     job->conf_path[MAX_PATH - 1] = L'\0';
 

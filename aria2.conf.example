@@ -22,8 +22,8 @@ force-save=false
 # ===== 2. 磁盘 I/O 与内存优化 =====
 # 写缓存设为 64 MB：先把零碎下载块攒在内存里再顺序落盘，大幅减少机械硬盘寻道与 SSD 写入放大。
 disk-cache=64M
-# NTFS 下使用 falloc 瞬时预分配磁盘空间：既避免下载到一半磁盘满，又减少文件碎片且不耗时。
-file-allocation=falloc
+# 文件预分配策略：Windows 下 trunc/prealloc 最通用（falloc 在普通非管理员权限的 Windows 进程中可能回退或受限）。
+file-allocation=trunc
 # 断点续传 + 同名文件自动编号重命名，避免误覆盖已有文件。
 continue=true
 auto-file-renaming=true

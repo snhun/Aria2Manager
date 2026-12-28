@@ -55,6 +55,7 @@ typedef struct Aria2Proc {
     /* 单趟解析的 aria2.conf 缓存（按 mtime + size 增量校验，未变则零 I/O） */
     bool            conf_exists;
     bool            conf_readable;
+    bool            conf_oversized;
     bool            conf_has_log_key;
     bool            conf_has_log;
     bool            conf_has_log_level;
@@ -81,11 +82,12 @@ typedef struct Aria2Proc {
 
 void   aria2_set_process_ecoqos(HANDLE hproc, bool enable);
 /* 初始化路径、配置缓存与 Job Object；任何子步骤失败均记录降级状态而不中断启动。 */
-void   aria2_proc_init(Aria2Proc *ctx);
+bool   aria2_proc_init(Aria2Proc *ctx);
 void   aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
+void   aria2_proc_refresh_conf_force(Aria2Proc *ctx);
 bool   aria2_proc_start(Aria2Proc *ctx);
 bool   aria2_proc_restart(Aria2Proc *ctx);
-void   aria2_proc_stop_manual(Aria2Proc *ctx);
+bool   aria2_proc_stop_manual(Aria2Proc *ctx);
 bool   aria2_proc_is_manual_stopped(const Aria2Proc *ctx);
 bool   aria2_proc_retry_gave_up(const Aria2Proc *ctx);
 bool   aria2_proc_conf_stale(const Aria2Proc *ctx);

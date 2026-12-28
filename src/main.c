@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "aria2_proc.h"
@@ -18,12 +19,13 @@
 #include "win_io.h"
 
 #define IDLE_MEM_TRIM_DELAY_MS      5000UL
-#define IDLE_MEM_TRIM_FOLLOWUP_MS   45000UL
 #define TRAY_RETRY_INTERVAL_MS      1500UL
 #define TRAY_RETRY_MAX_ATTEMPTS     20U
+#define ALREADY_RUNNING_THROTTLE_MS 3000ULL
 
-static const WCHAR kWindowClass[] = L"Aria2ManagerHiddenWnd";
-static const WCHAR kMutexName[]   = L"Local\\Aria2Manager_SingleInstance_Mutex";
+static const WCHAR kWindowClass[]      = L"Aria2ManagerHiddenWnd";
+static const WCHAR kMutexNameGlobal[]  = L"Global\\Aria2Manager_SingleInstance_Mutex";
+static const WCHAR kMutexNameLocal[]   = L"Local\\Aria2Manager_SingleInstance_Mutex";
 
 typedef struct AppContext {
     HINSTANCE    hinst;
@@ -34,6 +36,7 @@ typedef struct AppContext {
     bool         cleaned_up;
     bool         shutdown_reason_set;
     bool         startup_notice_shown;
+    ULONGLONG    last_already_running_tick;
 } AppContext;
 
 static AppContext g_app;
@@ -48,27 +51,13 @@ bool i18n_is_zh(void) {
 }
 
 static void reclaim_idle_memory(void) {
-    /*
-     * 先合并并反提交进程默认堆中的空闲页，再立即裁剪工作集：
-     * 日志窗口或 Tracker 更新释放的大块临时内存可真正归还给系统提交额度，
-     * 且 HeapCompact 触碰到的页紧接着被 SetProcessWorkingSetSize(-1, -1) 一并换出。
-     */
-    HeapCompact(GetProcessHeap(), 0);
+    /* 温和归还空闲工作集，不再调用 HeapCompact 避免遍历堆页与后续硬缺页卡顿。 */
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
-static void schedule_idle_mem_trim(HWND hwnd, bool followup) {
+static void schedule_idle_mem_trim(HWND hwnd) {
     if (!hwnd || g_app.cleaned_up) return;
     SetTimer(hwnd, IDT_IDLE_MEM_TRIM, IDLE_MEM_TRIM_DELAY_MS, NULL);
-    if (followup) {
-        /*
-         * WinHTTP / Schannel / TextInputFramework 等系统子系统会在操作结束
-         * 15~45 秒后才回收内部线程池与缓存，若仅在 5 秒时裁剪一次，这些延迟唤醒
-         * 会把私有工作集重新拉高到 2.5 MB 以上并长期滞留；单次 45 秒跟进裁剪可
-         * 彻底扫尾，同时空闲期零周期性轮询。
-         */
-        SetTimer(hwnd, IDT_IDLE_MEM_TRIM_FOLLOWUP, IDLE_MEM_TRIM_FOLLOWUP_MS, NULL);
-    }
 }
 
 /* Retry with backoff after a failed start; report once the budget is exhausted. */
@@ -116,8 +105,8 @@ static void handle_aria2_exited(HWND hwnd) {
 
 static void handle_conf_changed(HWND hwnd) {
     if (g_app.cleaned_up) return;
-    /* Re-stat only: the cache reloads itself when mtime/size actually moved. */
-    aria2_proc_refresh_conf_if_changed(&g_app.proc);
+    /* 目录监听已确认 aria2.conf 发生写入，绕过 mtime+size 捷径直接按内容哈希核对。 */
+    aria2_proc_refresh_conf_force(&g_app.proc);
     /*
      * A repaired config is exactly the case the give-up latch must not
      * block. After ARIA2_RETRY_MAX_FAILURES failed starts the manager
@@ -143,7 +132,52 @@ static void show_startup_notice_once(void) {
     if (g_app.startup_notice_shown || g_app.cleaned_up || !g_app.tray.icon_added) return;
     g_app.startup_notice_shown = true;
 
-    if (crash_handler_has_previous_dump()) {
+    bool had_crash = crash_handler_has_previous_dump();
+    if (had_crash) {
+        crash_handler_mark_notified();
+    }
+
+    const WCHAR *op_title = NULL;
+    const WCHAR *op_msg = NULL;
+    if (!aria2_proc_is_running(&g_app.proc) && !win_file_exists(g_app.proc.aria2_exe)) {
+        op_title = i18n_tr(L"未找到 aria2c.exe", L"aria2c.exe Not Found");
+        op_msg = i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“启动 Aria2”。",
+                         L"aria2c.exe is missing from the app folder. Place it next to this program and click Start Aria2.");
+    } else if (g_app.proc.conf_exists && g_app.proc.conf_has_invalid_option) {
+        op_title = i18n_tr(L"aria2.conf 包含非法参数", L"Invalid Option in aria2.conf");
+        op_msg = i18n_tr(L"检测到布尔值或 RPC 端口不符合 aria2 规范（布尔仅接受小写 true/false），请检查配置。",
+                         L"An invalid boolean or RPC port was found in aria2.conf (booleans must be lowercase true/false).");
+    } else if (g_app.proc.conf_exists && g_app.proc.conf_readable && !g_app.proc.rpc_enabled) {
+        op_title = i18n_tr(L"aria2.conf 未启用 enable-rpc", L"enable-rpc Is Off in aria2.conf");
+        op_msg = i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
+                         L"aria2c will be terminated on exit; unsaved session progress may be lost.");
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_secure) {
+        op_title = i18n_tr(L"aria2.conf 启用了 rpc-secure", L"rpc-secure Is On in aria2.conf");
+        op_msg = i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，BT Tracker 也无法热生效。",
+                         L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be terminated on exit and tracker changes cannot apply live.");
+    } else if (aria2_proc_is_running(&g_app.proc) && !g_app.proc.running_job_protected) {
+        op_title = i18n_tr(L"进程隔离已降级", L"Process Isolation Degraded");
+        op_msg = i18n_tr(L"无法将 aria2c 加入 Job Object，管理器被强杀时 aria2c 可能残留运行。",
+                         L"Could not assign aria2c to a Job Object; killing the manager may leave aria2c running.");
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_enabled && !g_app.proc.rpc_secure &&
+               g_app.proc.rpc_allow_origin_all && g_app.proc.rpc_secret[0] == '\0') {
+        op_title = i18n_tr(L"本机 RPC 未设置密钥", L"Local RPC Has No Secret");
+        op_msg = i18n_tr(L"aria2.conf 已开启 rpc-allow-origin-all=true 且未设置 rpc-secret，建议设置密钥或关闭跨源访问。",
+                         L"rpc-allow-origin-all=true is enabled without rpc-secret. Set a secret or disable CORS.");
+    }
+
+    if (had_crash && op_msg) {
+        /* 同时存在新崩溃与当前运行/配置告警时合并展示，避免崩溃提示屏蔽更紧急的诊断告警。 */
+        WCHAR combined[256];
+        _snwprintf(combined, sizeof(combined) / sizeof(WCHAR),
+                   i18n_tr(L"%ls\n（另：上次运行异常退出，已保存崩溃转储到 crashdumps。）",
+                           L"%ls\n(Also: previous run crashed; dump saved in crashdumps.)"),
+                   op_msg);
+        combined[(sizeof(combined) / sizeof(WCHAR)) - 1] = L'\0';
+        tray_show_balloon(&g_app.tray, op_title, combined, true);
+    } else if (op_msg) {
+        tray_show_balloon(&g_app.tray, op_title, op_msg, true);
+    } else if (had_crash) {
         WCHAR dump_dir[MAX_PATH];
         WCHAR dump_msg[MAX_PATH + 64];
         crash_handler_get_dir(dump_dir, MAX_PATH);
@@ -155,49 +189,6 @@ static void show_startup_notice_once(void) {
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
                           dump_msg, true);
-    } else if (!aria2_proc_is_running(&g_app.proc) && !win_file_exists(g_app.proc.aria2_exe)) {
-        /* 第一性原理：缺少核心可执行文件时立即告知用户，避免静默等待 15 秒退避耗尽。 */
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"未找到 aria2c.exe", L"aria2c.exe Not Found"),
-                          i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“启动 Aria2”。",
-                                  L"aria2c.exe is missing from the app folder. Place it next to this program and click Start Aria2."),
-                          true);
-    } else if (g_app.proc.conf_exists && g_app.proc.conf_has_invalid_option) {
-        /* 必须在 !rpc_enabled 之前检查：如 enable-rpc=TRUE 同时满足两项，应直接指出非法参数。 */
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"aria2.conf 包含非法参数", L"Invalid Option in aria2.conf"),
-                          i18n_tr(L"检测到布尔值或 RPC 端口不符合 aria2 规范（布尔仅接受小写 true/false），请检查配置。",
-                                  L"An invalid boolean or RPC port was found in aria2.conf (booleans must be lowercase true/false)."),
-                          true);
-    } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
-        /* Without RPC the process can only be killed on exit, which may lose the
-           unsaved part of aria2.session - worth saying once per run. */
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"aria2.conf 未启用 enable-rpc", L"enable-rpc Is Off in aria2.conf"),
-                          i18n_tr(L"退出时将直接结束 aria2c，未刷盘的会话进度可能丢失。",
-                                  L"aria2c will be terminated on exit; unsaved session progress may be lost."),
-                          true);
-    } else if (g_app.proc.conf_exists && g_app.proc.rpc_secure) {
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"aria2.conf 启用了 rpc-secure", L"rpc-secure Is On in aria2.conf"),
-                          i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，"
-                                  L"BT Tracker 也无法热生效。",
-                                  L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be "
-                                  L"terminated on exit and tracker changes cannot apply live."),
-                          true);
-    } else if (aria2_proc_is_running(&g_app.proc) && !g_app.proc.running_job_protected) {
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"进程隔离已降级", L"Process Isolation Degraded"),
-                          i18n_tr(L"无法将 aria2c 加入 Job Object，管理器被强杀时 aria2c 可能残留运行。",
-                                  L"Could not assign aria2c to a Job Object; killing the manager may leave aria2c running."),
-                          true);
-    } else if (g_app.proc.conf_exists && g_app.proc.rpc_enabled && !g_app.proc.rpc_secure &&
-               g_app.proc.rpc_allow_origin_all && g_app.proc.rpc_secret[0] == '\0') {
-        tray_show_balloon(&g_app.tray,
-                          i18n_tr(L"本机 RPC 未设置密钥", L"Local RPC Has No Secret"),
-                          i18n_tr(L"aria2.conf 已开启 rpc-allow-origin-all=true 且未设置 rpc-secret，建议设置密钥或关闭跨源访问。",
-                                  L"rpc-allow-origin-all=true is enabled without rpc-secret. Set a secret or disable CORS."),
-                          true);
     }
 }
 
@@ -233,7 +224,6 @@ static void cleanup_once(void) {
 static void kill_all_timers(HWND hwnd) {
     KillTimer(hwnd, IDT_RESTART_BACKOFF);
     KillTimer(hwnd, IDT_IDLE_MEM_TRIM);
-    KillTimer(hwnd, IDT_IDLE_MEM_TRIM_FOLLOWUP);
     KillTimer(hwnd, IDT_TRAY_RETRY);
     KillTimer(hwnd, IDT_CONF_DEBOUNCE);
 }
@@ -273,11 +263,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return 0;
 
     case WM_APP_LOG_CLOSED:
-        schedule_idle_mem_trim(hwnd, true);
+        schedule_idle_mem_trim(hwnd);
         return 0;
 
-    case WM_APP_ALREADY_RUNNING:
+    case WM_APP_ALREADY_RUNNING: {
         if (g_app.cleaned_up) return 0;
+        ULONGLONG now = GetTickCount64();
+        if (g_app.last_already_running_tick != 0 &&
+            now - g_app.last_already_running_tick < ALREADY_RUNNING_THROTTLE_MS) {
+            return 0;
+        }
+        g_app.last_already_running_tick = now;
         if (!g_app.tray.icon_added) {
             tray_add_or_restore(&g_app.tray, &g_app.proc);
         }
@@ -287,31 +283,43 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                   L"Already running in the system tray. Right-click the tray icon to open the menu."),
                           false);
         return 0;
+    }
 
     case WM_APP_TRACKERS_DONE: {
         if (g_app.cleaned_up) return 0;
         tracker_updater_reap_thread();
         unsigned long count = (unsigned long)(size_t)lparam;
-        if (wparam == TRACKER_UPDATE_APPLIED ||
-            wparam == TRACKER_UPDATE_APPLIED_STALE ||
-            wparam == TRACKER_UPDATE_CONF_ONLY) {
-            aria2_proc_refresh_conf_if_changed(&g_app.proc);
-            bool applied = (wparam == TRACKER_UPDATE_APPLIED ||
-                            wparam == TRACKER_UPDATE_APPLIED_STALE);
+        if (wparam == TRACKER_UPDATE_WRITTEN) {
+            aria2_proc_refresh_conf_force(&g_app.proc);
+            bool conf_clean = false;
+            char *clean_csv = tracker_updater_take_pending_trackers(&conf_clean);
+            bool running = aria2_proc_is_running(&g_app.proc);
+            bool applied = false;
+            if (clean_csv && running && g_app.proc.running_rpc_enabled && !g_app.proc.running_rpc_secure) {
+                applied = aria2_rpc_update_trackers_cached(
+                    g_app.proc.running_rpc_port, g_app.proc.running_rpc_secret, clean_csv);
+            }
+            free(clean_csv);
+
             WCHAR msg_buf[160];
             if (applied) {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
                            i18n_tr(L"已写入 %lu 条 BT Tracker 到 aria2.conf 并热生效。",
                                    L"Updated %lu BT trackers in aria2.conf and applied live."),
                            count);
-            } else {
+            } else if (running) {
                 _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
                            i18n_tr(L"已写入 %lu 条 BT Tracker 到 aria2.conf（重启 Aria2 后生效）。",
                                    L"Updated %lu BT trackers in aria2.conf (restart Aria2 to apply)."),
                            count);
+            } else {
+                _snwprintf(msg_buf, sizeof(msg_buf) / sizeof(WCHAR),
+                           i18n_tr(L"已写入 %lu 条 BT Tracker 到 aria2.conf（下次启动 Aria2 时生效）。",
+                                   L"Updated %lu BT trackers in aria2.conf (takes effect on next start)."),
+                           count);
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
-            if (wparam == TRACKER_UPDATE_APPLIED &&
+            if (applied && conf_clean &&
                 tracker_updater_matches_written_meta(&g_app.proc.conf_mtime,
                                                      g_app.proc.conf_size_low,
                                                      g_app.proc.conf_size_high)) {
@@ -335,7 +343,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                       L"Check your network connection or write permission for aria2.conf."),
                               true);
         }
-        schedule_idle_mem_trim(hwnd, true);
+        schedule_idle_mem_trim(hwnd);
         return 0;
     }
 
@@ -347,7 +355,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 !aria2_proc_retry_gave_up(&g_app.proc)) {
                 after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
             }
-        } else if (wparam == IDT_IDLE_MEM_TRIM || wparam == IDT_IDLE_MEM_TRIM_FOLLOWUP) {
+        } else if (wparam == IDT_IDLE_MEM_TRIM) {
             KillTimer(hwnd, wparam);
             if (!g_app.cleaned_up) {
                 /* Reap any worker thread handle whose 50 ms join raced on WM_APP_TRACKERS_DONE. */
@@ -386,12 +394,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_OPEN_DOWNLOAD_DIR: {
             WCHAR dl_dir[MAX_PATH];
             aria2_proc_get_download_dir(&g_app.proc, dl_dir, MAX_PATH);
-            shell_open_path(dl_dir);
+            if (!shell_open_path(dl_dir)) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"无法打开目录", L"Could Not Open Folder"),
+                                  i18n_tr(L"启动资源管理器失败，请检查目录路径是否有效。",
+                                          L"Failed to launch Explorer; check that the folder path is valid."),
+                                  true);
+            }
             break;
         }
         case IDM_EDIT_CONFIG: {
             if (win_file_exists(g_app.proc.conf_path)) {
-                shell_open_text_file(g_app.proc.conf_path);
+                if (!shell_open_text_file(g_app.proc.conf_path)) {
+                    tray_show_balloon(&g_app.tray,
+                                      i18n_tr(L"无法打开配置文件", L"Could Not Open Config"),
+                                      i18n_tr(L"启动系统记事本失败，请手动打开 aria2.conf。",
+                                              L"Failed to launch Notepad; please open aria2.conf manually."),
+                                      true);
+                }
             } else {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"未找到配置文件", L"Config File Not Found"),
@@ -437,12 +457,31 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_RESTART_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            after_start_attempt(hwnd, aria2_proc_restart(&g_app.proc));
+            if (!aria2_proc_restart(&g_app.proc)) {
+                if (aria2_proc_is_running(&g_app.proc)) {
+                    tray_show_balloon(&g_app.tray,
+                                      i18n_tr(L"重启 Aria2 失败", L"Could Not Restart Aria2"),
+                                      i18n_tr(L"旧的 aria2c 进程未能在超时内退出，已取消重启以防双实例冲突。",
+                                              L"The previous aria2c process did not exit in time; restart cancelled to prevent duplicate instances."),
+                                      true);
+                    tray_update_status(&g_app.tray, &g_app.proc);
+                } else {
+                    after_start_attempt(hwnd, false);
+                }
+            } else {
+                after_start_attempt(hwnd, true);
+            }
             break;
 
         case IDM_STOP_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            aria2_proc_stop_manual(&g_app.proc);
+            if (!aria2_proc_stop_manual(&g_app.proc)) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"停止 Aria2 失败", L"Could Not Stop Aria2"),
+                                  i18n_tr(L"aria2c 进程未能在超时内退出，请稍后重试或通过任务管理器检查。",
+                                          L"aria2c did not exit within the timeout; try again or check Task Manager."),
+                                  true);
+            }
             tray_update_status(&g_app.tray, &g_app.proc);
             break;
 
@@ -454,9 +493,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_CLEAR_LOG:
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
             if (log_viewer_clear_file(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc))) {
+                bool still_running = aria2_proc_is_running(&g_app.proc);
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"日志已清空", L"Log Cleared"),
-                                  i18n_tr(L"日志文件已成功清空。", L"The log file has been cleared."),
+                                  still_running
+                                      ? i18n_tr(L"已截断日志文件（aria2c 运行中下次写入仍延续原偏移，重启后可彻底归零）。",
+                                                L"Log truncated (while aria2c is running, its next write keeps the old file offset until restarted).")
+                                      : i18n_tr(L"日志文件已成功清空。", L"The log file has been cleared."),
                                   false);
             } else {
                 tray_show_balloon(&g_app.tray,
@@ -469,7 +512,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
         case IDM_OPEN_APP_DIR:
             /* conf, log and crashdumps all live next to the executable */
-            shell_open_path(g_app.proc.base_dir);
+            if (!shell_open_path(g_app.proc.base_dir)) {
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"无法打开目录", L"Could Not Open Folder"),
+                                  i18n_tr(L"启动资源管理器失败。", L"Failed to launch Explorer."),
+                                  true);
+            }
             break;
 
         case IDM_TOGGLE_AUTOSTART: {
@@ -523,28 +571,78 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+static bool resolve_exe_dir_early(WCHAR *out_dir, size_t cap) {
+    if (!out_dir || cap < 4) return false;
+    DWORD len = GetModuleFileNameW(NULL, out_dir, (DWORD)cap);
+    if (len == 0 || len >= cap) {
+        out_dir[0] = L'\0';
+        return false;
+    }
+    WCHAR *slash = wcsrchr(out_dir, L'\\');
+    if (slash) *slash = L'\0';
+    if (out_dir[0] != L'\0' && out_dir[1] == L':' && out_dir[2] == L'\0') {
+        out_dir[2] = L'\\';
+        out_dir[3] = L'\0';
+    }
+    return out_dir[0] != L'\0';
+}
+
+static void notify_existing_instance(void) {
+    /* 极快双击时首实例窗口可能仍在创建，有限重试 10x50ms 以确保提示送达。 */
+    for (int i = 0; i < 10; ++i) {
+        HWND existing = FindWindowW(kWindowClass, NULL);
+        if (existing) {
+            PostMessageW(existing, WM_APP_ALREADY_RUNNING, 0, 0);
+            return;
+        }
+        Sleep(50);
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     (void)hprev;
     (void)show;
     (void)cmdline;
 
-    HANDLE mutex = CreateMutexW(NULL, TRUE, kMutexName);
+    /* 优先使用 Global\ 互斥锁防止多会话（RDP/快速切换）并发拉起两个 aria2c 争抢 6800 端口。 */
+    HANDLE mutex = CreateMutexW(NULL, TRUE, kMutexNameGlobal);
     DWORD mutex_err = GetLastError();
+    if (!mutex && mutex_err == ERROR_ACCESS_DENIED) {
+        /* 区分“他会话已有实例（OpenMutex 同样 ACCESS_DENIED）”与“无 Global 命名空间权限（FILE_NOT_FOUND）”。 */
+        HANDLE probe = OpenMutexW(SYNCHRONIZE, FALSE, kMutexNameGlobal);
+        DWORD probe_err = GetLastError();
+        if (probe) {
+            CloseHandle(probe);
+            notify_existing_instance();
+            return 0;
+        }
+        if (probe_err == ERROR_ACCESS_DENIED) {
+            notify_existing_instance();
+            return 0;
+        }
+        mutex = CreateMutexW(NULL, TRUE, kMutexNameLocal);
+        mutex_err = GetLastError();
+    }
     if ((mutex && mutex_err == ERROR_ALREADY_EXISTS) ||
         (!mutex && mutex_err == ERROR_ACCESS_DENIED)) {
-        /* 通知已运行的实例弹出托盘提示，避免用户重复双击时毫无反馈。 */
-        HWND existing = FindWindowW(kWindowClass, NULL);
-        if (existing) {
-            PostMessageW(existing, WM_APP_ALREADY_RUNNING, 0, 0);
-        }
+        notify_existing_instance();
         if (mutex) CloseHandle(mutex);
         return 0;
+    }
+    if (!mutex) {
+        return 1;
     }
 
     /* Process-wide hardening: fail fast on heap corruption and drop CWD from DLL search. */
     HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
     SetDllDirectoryW(L"");
     SetProcessShutdownParameters(0x280, 0);
+
+    /* 在配置解析与窗口创建之前尽早安装崩溃过滤器并预加载 dbghelp.dll。 */
+    WCHAR early_dir[MAX_PATH];
+    if (resolve_exe_dir_early(early_dir, MAX_PATH)) {
+        crash_handler_install(early_dir);
+    }
 
     g_app.hinst = hinst;
 
@@ -555,10 +653,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     wc.hInstance = hinst;
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc)) {
-        if (mutex) {
-            ReleaseMutex(mutex);
-            CloseHandle(mutex);
-        }
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
         return 1;
     }
 
@@ -566,15 +662,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
                                 i18n_tr(L"Aria2 管理器", L"Aria2 Manager"), 0,
                                 0, 0, 0, 0, NULL, NULL, hinst, NULL);
     if (!hwnd) {
-        if (mutex) {
-            ReleaseMutex(mutex);
-            CloseHandle(mutex);
-        }
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
         return 1;
     }
 
-    aria2_proc_init(&g_app.proc);
-    crash_handler_install(g_app.proc.base_dir);
+    if (!aria2_proc_init(&g_app.proc)) {
+        DestroyWindow(hwnd);
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
+    }
 
     tray_init(&g_app.tray, hwnd, hinst);
     /*
@@ -598,7 +696,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     conf_watch_start(g_app.proc.base_dir, g_app.proc.conf_path);
 
     set_efficiency_mode(true);
-    schedule_idle_mem_trim(hwnd, true);
+    schedule_idle_mem_trim(hwnd);
 
     /*
      * 单线程统一事件循环（第一性原理）：
@@ -651,10 +749,19 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         if (wait_rc == WAIT_FAILED) {
             /*
              * 若目录变更句柄因可移动介质拔出或网络共享断开而失效，立即停止目录监听并
-             * 继续循环，避免拖累子进程退出监管；仅当无法归因时退化为标准消息等待。
+             * 继续循环；若仍有子进程在监管中，绝不退入 WaitMessage() 以免漏掉退出事件。
              */
             if (conf_idx != (DWORD)-1 && WaitForSingleObject(handles[conf_idx], 0) == WAIT_FAILED) {
                 conf_watch_stop();
+                continue;
+            }
+            if (proc_idx != (DWORD)-1) {
+                DWORD pst = WaitForSingleObject(handles[proc_idx], 0);
+                if (pst == WAIT_OBJECT_0) {
+                    handle_aria2_exited(hwnd);
+                } else {
+                    Sleep(50);
+                }
                 continue;
             }
             if (!WaitMessage()) {
@@ -668,9 +775,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     }
 
     cleanup_once();
-    if (mutex) {
-        ReleaseMutex(mutex);
-        CloseHandle(mutex);
-    }
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
     return (int)msg.wParam;
 }

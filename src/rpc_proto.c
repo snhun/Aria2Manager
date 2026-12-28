@@ -60,7 +60,11 @@ Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, s
             st->headers_parsed = true;
             size_t hbytes = (size_t)(sep - buf + 4);
             size_t cl = 0;
-            if (aria2_rpc_parse_content_length(buf, hbytes, &cl)) {
+            Aria2RpcClStatus cl_st = aria2_rpc_parse_content_length_ex(buf, hbytes, &cl);
+            if (cl_st == ARIA2_RPC_CL_INVALID) {
+                return ARIA2_RPC_RECV_ERROR;
+            }
+            if (cl_st == ARIA2_RPC_CL_OK) {
                 if (cl > st->max_bytes - hbytes) {
                     /* 超出缓冲区容量的响应直接拒绝，绝不静默截断后误判成功。 */
                     return ARIA2_RPC_RECV_ERROR;
@@ -81,7 +85,8 @@ size_t aria2_rpc_build_simple_request(const char *method, const char *rpc_secret
     if (!method || !*method || !out_buf || out_cap == 0) return (size_t)-1;
     if (!rpc_secret) rpc_secret = "";
 
-    char esc_secret[ARIA2_CONF_SECRET_MAX * 2];
+    /* 最坏情况每个字节转义为 6 字节 \u00XX，预留 6x + 1。 */
+    char esc_secret[ARIA2_CONF_SECRET_MAX * 6 + 1];
     esc_secret[0] = '\0';
     if (rpc_secret[0] != '\0') {
         if (aria2_json_escape(rpc_secret, esc_secret, sizeof(esc_secret)) == (size_t)-1) {
@@ -114,7 +119,7 @@ size_t aria2_rpc_build_tracker_request(const char *rpc_secret, const char *track
     if (!trackers_csv || !out_buf || out_cap == 0) return (size_t)-1;
     if (!rpc_secret) rpc_secret = "";
 
-    char esc_secret[ARIA2_CONF_SECRET_MAX * 2];
+    char esc_secret[ARIA2_CONF_SECRET_MAX * 6 + 1];
     esc_secret[0] = '\0';
     size_t esc_secret_len = 0;
     if (rpc_secret[0] != '\0') {
@@ -156,8 +161,8 @@ size_t aria2_rpc_build_tracker_request(const char *rpc_secret, const char *track
     return pos + 4;
 }
 
-bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t *out_len) {
-    if (!headers || !out_len) return false;
+Aria2RpcClStatus aria2_rpc_parse_content_length_ex(const char *headers, size_t hdr_len, size_t *out_len) {
+    if (!headers || !out_len) return ARIA2_RPC_CL_INVALID;
 
     bool found = false;
     size_t parsed_val = 0;
@@ -166,28 +171,31 @@ bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t 
     while (p < end) {
         const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
         size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (line_len >= 18 && ascii_prefix_iequals(p, line_len, "transfer-encoding:", 18)) {
+            return ARIA2_RPC_CL_INVALID;
+        }
         if (line_len >= 15 && ascii_prefix_iequals(p, line_len, "content-length:", 15)) {
             const char *v = p + 15;
             const char *line_end = p + line_len;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
             if (v >= line_end || *v < '0' || *v > '9') {
-                return false;
+                return ARIA2_RPC_CL_INVALID;
             }
             size_t val = 0;
             while (v < line_end && *v >= '0' && *v <= '9') {
                 size_t digit = (size_t)(*v - '0');
                 if (val > (SIZE_MAX - digit) / 10) {
-                    return false;
+                    return ARIA2_RPC_CL_INVALID;
                 }
                 val = val * 10 + digit;
                 v++;
             }
             while (v < line_end && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
             if (v != line_end) {
-                return false;
+                return ARIA2_RPC_CL_INVALID;
             }
             if (found && val != parsed_val) {
-                return false; /* 拒绝存在歧义的冲突 Content-Length 头 */
+                return ARIA2_RPC_CL_INVALID; /* 拒绝存在歧义的冲突 Content-Length 头 */
             }
             parsed_val = val;
             found = true;
@@ -197,105 +205,294 @@ bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t 
     }
     if (found) {
         *out_len = parsed_val;
+        return ARIA2_RPC_CL_OK;
     }
-    return found;
+    return ARIA2_RPC_CL_ABSENT;
+}
+
+bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t *out_len) {
+    return aria2_rpc_parse_content_length_ex(headers, hdr_len, out_len) == ARIA2_RPC_CL_OK;
 }
 
 static bool is_json_ws(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 /*
- * 零堆分配的轻量 JSON 对象完整性与顶层键校验：
- *   - 要求首尾去空白后以 '{' 开头、以 '}' 闭合且无尾随垃圾；
- *   - 校验所有字符串引号与反斜杠转义完整闭合，{} / [] 嵌套严格配对；
- *   - 仅在顶层对象（depth == 1）统计键名 "result" 与 "error"，避免字符串值里的
- *     子串误判，并拒绝任何未闭合或截断的 JSON 响应。
+ * 严格解析 RFC 8259 JSON 字符串（从开引号 '"' 开始，停在闭引号之后）。
+ * 若 key_buf 非空，同步把解码后的 ASCII 键名写入 key_buf（超出 key_cap 时置 *key_trunc=true），
+ * 使 "err\u006fr" 等合法转义键名也能被准确识别。
+ */
+static bool parse_json_string(const char *s, size_t len, size_t *pos,
+                              char *key_buf, size_t key_cap, size_t *key_len_out, bool *key_trunc) {
+    size_t i = *pos;
+    if (i >= len || s[i] != '"') return false;
+    i++;
+
+    size_t klen = 0;
+    bool trunc = false;
+
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i++];
+        if (c == '"') {
+            *pos = i;
+            if (key_len_out) *key_len_out = klen;
+            if (key_trunc) *key_trunc = trunc;
+            return true;
+        }
+        if (c < 0x20) {
+            return false;
+        }
+        if (c == '\\') {
+            if (i >= len) return false;
+            char esc = s[i++];
+            char decoded = '\0';
+            bool is_ascii = true;
+            switch (esc) {
+            case '"':  decoded = '"';  break;
+            case '\\': decoded = '\\'; break;
+            case '/':  decoded = '/';  break;
+            case 'b':  decoded = '\b'; break;
+            case 'f':  decoded = '\f'; break;
+            case 'n':  decoded = '\n'; break;
+            case 'r':  decoded = '\r'; break;
+            case 't':  decoded = '\t'; break;
+            case 'u': {
+                if (i + 4 > len) return false;
+                int h0 = hex_val(s[i]);
+                int h1 = hex_val(s[i + 1]);
+                int h2 = hex_val(s[i + 2]);
+                int h3 = hex_val(s[i + 3]);
+                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return false;
+                unsigned int cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                i += 4;
+                if (cp < 0x80U) {
+                    decoded = (char)cp;
+                } else {
+                    is_ascii = false;
+                }
+                break;
+            }
+            default:
+                return false;
+            }
+            if (key_buf) {
+                if (!is_ascii || klen >= key_cap) {
+                    trunc = true;
+                } else {
+                    key_buf[klen++] = decoded;
+                }
+            }
+        } else {
+            if (key_buf) {
+                if (klen >= key_cap) {
+                    trunc = true;
+                } else {
+                    key_buf[klen++] = (char)c;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool parse_json_number(const char *s, size_t len, size_t *pos) {
+    size_t i = *pos;
+    if (i < len && s[i] == '-') i++;
+    if (i >= len) return false;
+
+    if (s[i] == '0') {
+        i++;
+    } else if (s[i] >= '1' && s[i] <= '9') {
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+    } else {
+        return false;
+    }
+
+    if (i < len && s[i] == '.') {
+        i++;
+        if (i >= len || s[i] < '0' || s[i] > '9') return false;
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+    }
+
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) i++;
+        if (i >= len || s[i] < '0' || s[i] > '9') return false;
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+    }
+
+    *pos = i;
+    return true;
+}
+
+typedef enum JsonFrameKind {
+    JSON_FRAME_OBJ = 0,
+    JSON_FRAME_ARR = 1
+} JsonFrameKind;
+
+typedef enum JsonExpect {
+    JSON_EXP_VALUE = 0,
+    JSON_EXP_OBJ_KEY_OR_END,
+    JSON_EXP_OBJ_KEY,
+    JSON_EXP_OBJ_COLON,
+    JSON_EXP_OBJ_COMMA_OR_END,
+    JSON_EXP_ARR_VAL_OR_END,
+    JSON_EXP_ARR_COMMA_OR_END
+} JsonExpect;
+
+/*
+ * 零堆分配、迭代式严格 RFC 8259 JSON 对象校验与顶层键识别：
+ *   - 拒绝畸形字面量（如 tru）、多余逗号/冒号、缺失分隔符、非法转义；
+ *   - 正确解码顶层键名中的 \uXXXX 转义（如 "err\u006fr"），防止绕过 error 检测；
+ *   - 最大 32 层嵌套，足以覆盖所有合法 aria2 JSON-RPC 响应。
  */
 static bool verify_json_rpc_result_object(const char *body, size_t body_len) {
     size_t i = 0;
     while (i < body_len && is_json_ws(body[i])) i++;
     if (i >= body_len || body[i] != '{') return false;
 
-    /* 嵌套栈：最多跟踪 32 层容器类型（'{' 或 '['），足以覆盖一切合法 aria2 RPC 响应。 */
-    char stack[32];
+    JsonFrameKind stack[32];
     size_t depth = 0;
     bool has_result = false;
     bool has_error = false;
-    bool expect_top_key = true;
 
-    stack[depth++] = '{';
+    stack[depth++] = JSON_FRAME_OBJ;
+    JsonExpect expect = JSON_EXP_OBJ_KEY_OR_END;
     i++;
 
-    while (i < body_len && depth > 0) {
-        char c = body[i];
-        if (is_json_ws(c)) {
-            i++;
-            continue;
-        }
-        if (c == '"') {
-            size_t str_start = i + 1;
-            i++;
-            bool escaped = false;
-            bool closed = false;
-            while (i < body_len) {
-                char sc = body[i++];
-                if (escaped) {
-                    escaped = false;
-                } else if (sc == '\\') {
-                    escaped = true;
-                } else if (sc == '"') {
-                    closed = true;
-                    break;
-                } else if ((unsigned char)sc < 0x20) {
-                    return false;
-                }
-            }
-            if (!closed) return false;
+    while (depth > 0) {
+        while (i < body_len && is_json_ws(body[i])) i++;
+        if (i >= body_len) return false;
 
-            if (depth == 1 && expect_top_key) {
-                size_t key_len = (i - 1) - str_start;
-                size_t j = i;
-                while (j < body_len && is_json_ws(body[j])) j++;
-                if (j >= body_len || body[j] != ':') return false;
-                if (key_len == 6 && memcmp(body + str_start, "result", 6) == 0) {
+        char c = body[i];
+        switch (expect) {
+        case JSON_EXP_OBJ_KEY_OR_END:
+            if (c == '}') {
+                i++;
+                depth--;
+                expect = (depth == 0) ? JSON_EXP_VALUE
+                                      : (stack[depth - 1] == JSON_FRAME_OBJ
+                                             ? JSON_EXP_OBJ_COMMA_OR_END
+                                             : JSON_EXP_ARR_COMMA_OR_END);
+                break;
+            }
+            /* fallthrough */
+        case JSON_EXP_OBJ_KEY: {
+            if (c != '"') return false;
+            char key_buf[16] = {0};
+            size_t key_len = 0;
+            bool key_trunc = false;
+            bool capture = (depth == 1);
+            if (!parse_json_string(body, body_len, &i,
+                                   capture ? key_buf : NULL, sizeof(key_buf),
+                                   capture ? &key_len : NULL,
+                                   capture ? &key_trunc : NULL)) {
+                return false;
+            }
+            if (capture && !key_trunc) {
+                if (key_len == 6 && memcmp(key_buf, "result", 6) == 0) {
                     has_result = true;
-                } else if (key_len == 5 && memcmp(body + str_start, "error", 5) == 0) {
+                } else if (key_len == 5 && memcmp(key_buf, "error", 5) == 0) {
                     has_error = true;
                 }
-                expect_top_key = false;
-                i = j + 1;
-                /* 键冒号后面必须存在值（不能紧跟 '}'、',' 或 EOF）。 */
-                while (i < body_len && is_json_ws(body[i])) i++;
-                if (i >= body_len || body[i] == '}' || body[i] == ',' || body[i] == ']') {
+            }
+            expect = JSON_EXP_OBJ_COLON;
+            break;
+        }
+        case JSON_EXP_OBJ_COLON:
+            if (c != ':') return false;
+            i++;
+            expect = JSON_EXP_VALUE;
+            break;
+
+        case JSON_EXP_OBJ_COMMA_OR_END:
+            if (c == ',') {
+                i++;
+                expect = JSON_EXP_OBJ_KEY;
+            } else if (c == '}') {
+                i++;
+                depth--;
+                expect = (depth == 0) ? JSON_EXP_VALUE
+                                      : (stack[depth - 1] == JSON_FRAME_OBJ
+                                             ? JSON_EXP_OBJ_COMMA_OR_END
+                                             : JSON_EXP_ARR_COMMA_OR_END);
+            } else {
+                return false;
+            }
+            break;
+
+        case JSON_EXP_ARR_VAL_OR_END:
+            if (c == ']') {
+                i++;
+                depth--;
+                expect = (depth == 0) ? JSON_EXP_VALUE
+                                      : (stack[depth - 1] == JSON_FRAME_OBJ
+                                             ? JSON_EXP_OBJ_COMMA_OR_END
+                                             : JSON_EXP_ARR_COMMA_OR_END);
+                break;
+            }
+            /* fallthrough */
+        case JSON_EXP_VALUE:
+            if (c == '{') {
+                if (depth >= sizeof(stack) / sizeof(stack[0])) return false;
+                stack[depth++] = JSON_FRAME_OBJ;
+                i++;
+                expect = JSON_EXP_OBJ_KEY_OR_END;
+            } else if (c == '[') {
+                if (depth >= sizeof(stack) / sizeof(stack[0])) return false;
+                stack[depth++] = JSON_FRAME_ARR;
+                i++;
+                expect = JSON_EXP_ARR_VAL_OR_END;
+            } else {
+                if (c == '"') {
+                    if (!parse_json_string(body, body_len, &i, NULL, 0, NULL, NULL)) {
+                        return false;
+                    }
+                } else if (c == '-' || (c >= '0' && c <= '9')) {
+                    if (!parse_json_number(body, body_len, &i)) {
+                        return false;
+                    }
+                } else if (i + 4 <= body_len && memcmp(body + i, "true", 4) == 0) {
+                    i += 4;
+                } else if (i + 5 <= body_len && memcmp(body + i, "false", 5) == 0) {
+                    i += 5;
+                } else if (i + 4 <= body_len && memcmp(body + i, "null", 4) == 0) {
+                    i += 4;
+                } else {
                     return false;
                 }
+                expect = (stack[depth - 1] == JSON_FRAME_OBJ)
+                             ? JSON_EXP_OBJ_COMMA_OR_END
+                             : JSON_EXP_ARR_COMMA_OR_END;
             }
-            continue;
+            break;
+
+        case JSON_EXP_ARR_COMMA_OR_END:
+            if (c == ',') {
+                i++;
+                expect = JSON_EXP_VALUE;
+            } else if (c == ']') {
+                i++;
+                depth--;
+                expect = (depth == 0) ? JSON_EXP_VALUE
+                                      : (stack[depth - 1] == JSON_FRAME_OBJ
+                                             ? JSON_EXP_OBJ_COMMA_OR_END
+                                             : JSON_EXP_ARR_COMMA_OR_END);
+            } else {
+                return false;
+            }
+            break;
         }
-        if (c == '{' || c == '[') {
-            if (depth == 1 && expect_top_key) return false;
-            if (depth >= sizeof(stack)) return false;
-            stack[depth++] = c;
-            i++;
-            continue;
-        }
-        if (c == '}' || c == ']') {
-            char want = (c == '}') ? '{' : '[';
-            if (stack[depth - 1] != want) return false;
-            depth--;
-            i++;
-            continue;
-        }
-        if (c == ',' && depth == 1) {
-            expect_top_key = true;
-            i++;
-            continue;
-        }
-        i++;
     }
 
-    if (depth != 0) return false;
     while (i < body_len && is_json_ws(body[i])) i++;
     if (i != body_len) return false;
 
@@ -323,7 +520,11 @@ bool aria2_rpc_verify_http_response(const char *resp, size_t total) {
     size_t body_len = total - hbytes;
 
     size_t cl = 0;
-    if (aria2_rpc_parse_content_length(resp, hbytes, &cl)) {
+    Aria2RpcClStatus cl_st = aria2_rpc_parse_content_length_ex(resp, hbytes, &cl);
+    if (cl_st == ARIA2_RPC_CL_INVALID) {
+        return false;
+    }
+    if (cl_st == ARIA2_RPC_CL_OK) {
         if (body_len < cl) {
             return false;
         }

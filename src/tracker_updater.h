@@ -10,14 +10,13 @@
 
 /* WPARAM status codes posted with WM_APP_TRACKERS_DONE */
 #define TRACKER_UPDATE_FAILED        0
-#define TRACKER_UPDATE_CONF_ONLY     1
-#define TRACKER_UPDATE_APPLIED       2
 #define TRACKER_UPDATE_NO_CONF       3
-#define TRACKER_UPDATE_APPLIED_STALE 4 /* hot-applied, but unrelated conf edits remain pending */
+#define TRACKER_UPDATE_WRITTEN       5 /* conf atomically updated; UI thread applies RPC with latest snapshot */
 
 /*
- * Asynchronously fetch https://cf.trackerslist.com/all_aria2.txt via WinHTTP,
- * atomically update `bt-tracker=` in aria2.conf, and hot-apply via local JSON-RPC.
+ * Asynchronously fetch BT trackers (multi-mirror fallback via WinHTTP) and
+ * atomically update `bt-tracker=` in aria2.conf. The UI thread hot-applies
+ * the sanitized list via local JSON-RPC using the latest running_* snapshot.
  * Posts WM_APP_TRACKERS_DONE (wparam = TRACKER_UPDATE_*, lparam = tracker_count) to hwnd.
  */
 bool tracker_updater_start_async(HWND notify_hwnd, const Aria2Proc *proc);
@@ -30,6 +29,9 @@ bool tracker_updater_is_busy(void);
  * user edited aria2.conf between the atomic rename and WM_APP_TRACKERS_DONE.
  */
 bool tracker_updater_matches_written_meta(const FILETIME *mtime, DWORD size_low, DWORD size_high);
+
+/* Take ownership of the sanitized tracker CSV produced by the completed worker (caller frees). */
+char *tracker_updater_take_pending_trackers(bool *out_conf_clean);
 
 /* Reap completed worker thread handle immediately upon WM_APP_TRACKERS_DONE */
 void tracker_updater_reap_thread(void);

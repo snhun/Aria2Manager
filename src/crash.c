@@ -6,17 +6,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CRASH_DUMPS_TO_KEEP 2
+#define CRASH_DUMPS_TO_KEEP       2
 /* Upper bound on deletions per start-up so a pathological folder cannot stall
    the process; normal runs delete zero or one. */
-#define CRASH_PRUNE_MAX_DELETES 256
-#define CRASH_NAME_PREFIX   L"crash-"
+#define CRASH_PRUNE_MAX_DELETES   256
+#define CRASH_NAME_PREFIX         L"crash-"
+#define CRASH_NOTIFIED_MARK_FILE  L"notified.mark"
 
-/* "crash-YYYYMMDD-HHMMSS.dmp" */
-#define CRASH_NAME_CHARS    25
+/* Old shape: "crash-YYYYMMDD-HHMMSS.dmp" (25 chars)
+   New shape: "crash-YYYYMMDD-HHMMSS-mmm.dmp" (29 chars) */
+#define CRASH_NAME_CHARS_OLD      25
+#define CRASH_NAME_CHARS          29
 
 /* MiniDumpNormal | MiniDumpWithThreadInfo: small, but keeps every thread's stack. */
-#define CRASH_DUMP_TYPE     0x00001000
+#define CRASH_DUMP_TYPE           0x00001000
 
 typedef struct LocalMinidumpExceptionInfo {
     DWORD               ThreadId;
@@ -24,9 +27,14 @@ typedef struct LocalMinidumpExceptionInfo {
     BOOL                ClientPointers;
 } LocalMinidumpExceptionInfo;
 
-static WCHAR  s_dir[MAX_PATH];
-static bool   s_have_previous_dump = false;
-static volatile LONG s_in_filter = 0;
+typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, int, void *, void *, void *);
+
+static WCHAR                 s_dir[MAX_PATH];
+static WCHAR                 s_latest_recent_dump[CRASH_NAME_CHARS + 1];
+static bool                  s_have_previous_dump = false;
+static volatile LONG         s_in_filter = 0;
+static HMODULE               s_hdbg = NULL;
+static PFN_MiniDumpWriteDump s_write_dump = NULL;
 
 /* ------------------------------------------------------------------------- */
 /* Path helpers - no CRT formatting on the crash path: the heap or the CRT may */
@@ -47,17 +55,13 @@ static WCHAR *append_digits(WCHAR *p, unsigned value, int width) {
 }
 
 /*
- * True only for the exact shape build_dump_path() writes.
- *
- * The prune below keeps the newest dumps by plain string ordering, which is
- * only valid for names this program produced. A dump copied aside for a bug
- * report ("crash-before-fix.dmp") sorts *above* every "crash-2026..." name, so
- * it would sit in a keeper slot forever and evict a genuine dump on every
- * start. Anything that is not exactly ours is therefore neither kept nor
- * deleted.
+ * True only for the exact shape build_dump_path() writes (or the legacy
+ * 25-char second-resolution shape). Anything else is ignored so user copies
+ * like "crash-before-fix.dmp" are never evicted or deleted.
  */
 static bool is_own_dump_name(const WCHAR *name) {
-    if (wcslen(name) != CRASH_NAME_CHARS) return false;
+    size_t len = wcslen(name);
+    if (len != CRASH_NAME_CHARS && len != CRASH_NAME_CHARS_OLD) return false;
     if (wcsncmp(name, CRASH_NAME_PREFIX, 6) != 0) return false;
 
     for (size_t i = 6; i < 14; ++i) {        /* YYYYMMDD */
@@ -67,7 +71,14 @@ static bool is_own_dump_name(const WCHAR *name) {
     for (size_t i = 15; i < 21; ++i) {       /* HHMMSS */
         if (name[i] < L'0' || name[i] > L'9') return false;
     }
-    return wcscmp(name + 21, L".dmp") == 0;
+    if (len == CRASH_NAME_CHARS_OLD) {
+        return wcscmp(name + 21, L".dmp") == 0;
+    }
+    if (name[21] != L'-') return false;
+    for (size_t i = 22; i < 25; ++i) {       /* mmm */
+        if (name[i] < L'0' || name[i] > L'9') return false;
+    }
+    return wcscmp(name + 25, L".dmp") == 0;
 }
 
 /* `cap` is checked up front, so the writes below can never run past the buffer. */
@@ -91,19 +102,42 @@ static void build_dump_path(WCHAR *out, size_t cap) {
     p = append_digits(p, st.wHour, 2);
     p = append_digits(p, st.wMinute, 2);
     p = append_digits(p, st.wSecond, 2);
+    *p++ = L'-';
+    p = append_digits(p, st.wMilliseconds, 3);
     p = append_wide(p, L".dmp");
     *p = L'\0';
 }
 
-/*
- * Keep the dump folder bounded: delete the oldest files (names sort by time).
- *
- * This used to rescan the whole directory once per deleted file and stop after
- * 64 deletions, so a folder holding more than CRASH_DUMPS_TO_KEEP + 64 dumps was
- * never fully pruned, and the work was O(deletions x entries). One pass that
- * collects the names, then a bounded number of deletes, is both complete and
- * linear. Runs at start-up only, never on the crash path.
- */
+static bool read_notified_mark(WCHAR *out_name, size_t cap) {
+    if (!out_name || cap == 0 || s_dir[0] == L'\0') return false;
+    out_name[0] = L'\0';
+
+    WCHAR mark_path[MAX_PATH];
+    int n = _snwprintf(mark_path, MAX_PATH, L"%ls\\%ls", s_dir, CRASH_NOTIFIED_MARK_FILE);
+    if (n < 0 || n >= MAX_PATH) return false;
+    mark_path[MAX_PATH - 1] = L'\0';
+
+    HANDLE hf = CreateFileW(mark_path, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    char buf[64];
+    DWORD rb = 0;
+    bool ok = win_read_file_exact(hf, buf, (DWORD)(sizeof(buf) - 1), &rb);
+    CloseHandle(hf);
+    if (!ok || rb == 0) return false;
+
+    buf[rb] = '\0';
+    while (rb > 0 && (buf[rb - 1] == '\r' || buf[rb - 1] == '\n' || buf[rb - 1] == ' ')) {
+        buf[--rb] = '\0';
+    }
+    if (rb == 0) return false;
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, buf, -1, out_name, (int)cap);
+    return wlen > 0;
+}
+
 static void prune_dumps(bool *out_have_recent) {
     WCHAR pattern[MAX_PATH];
     int npat = _snwprintf(pattern, MAX_PATH, L"%ls\\%ls*.dmp", s_dir, CRASH_NAME_PREFIX);
@@ -116,35 +150,24 @@ static void prune_dumps(bool *out_have_recent) {
     HANDLE find = FindFirstFileW(pattern, &fd);
     if (find == INVALID_HANDLE_VALUE) return;
 
-    /*
-     * The "was there a recent crash?" answer is collected in this same pass
-     * instead of a separate scan of the same directory: start-up used to walk
-     * the dump folder twice, back to back.
-     */
     FILETIME now_ft;
     GetSystemTimeAsFileTime(&now_ft);
     ULARGE_INTEGER now;
     now.u.LowPart = now_ft.dwLowDateTime;
     now.u.HighPart = now_ft.dwHighDateTime;
     const ULONGLONG recent_window = 7ULL * 24ULL * 60ULL * 60ULL * 10000000ULL;
+    const ULONGLONG future_skew   = 5ULL * 60ULL * 10000000ULL; /* 容忍 5 分钟 NTP 回拨 */
 
-    /*
-     * Order primarily by UTC ftLastWriteTime (immune to DST fall-back and
-     * timezone changes that affect local-time filenames), breaking ties by
-     * filename. Every entry accepted by is_own_dump_name() is exactly
-     * CRASH_NAME_CHARS wide, so we store fixed 26-WCHAR slots instead of
-     * MAX_PATH (10x smaller on both stack and heap).
-     */
     struct {
         ULONGLONG mtime;
         WCHAR     name[CRASH_NAME_CHARS + 1];
     } keep[CRASH_DUMPS_TO_KEEP];
     int keep_count = 0;
 
-    /*
-     * Allocated on the first victim, not up front: a healthy install has nothing
-     * to prune, so healthy runs do zero heap allocations here.
-     */
+    ULONGLONG newest_recent_mtime = 0;
+    WCHAR newest_recent_name[CRASH_NAME_CHARS + 1];
+    newest_recent_name[0] = L'\0';
+
     WCHAR (*victims)[CRASH_NAME_CHARS + 1] = NULL;
     int victim_count = 0;
     bool victim_oom = false;
@@ -157,24 +180,25 @@ static void prune_dumps(bool *out_have_recent) {
         written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
         written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
 
-        if (out_have_recent && !*out_have_recent) {
-            /* Only nag about dumps that are still worth investigating. */
-            if (now.QuadPart >= written.QuadPart &&
-                (now.QuadPart - written.QuadPart) < recent_window) {
-                *out_have_recent = true;
+        bool is_recent = false;
+        if (now.QuadPart >= written.QuadPart) {
+            is_recent = ((now.QuadPart - written.QuadPart) < recent_window);
+        } else {
+            is_recent = ((written.QuadPart - now.QuadPart) <= future_skew);
+        }
+        if (is_recent) {
+            if (newest_recent_name[0] == L'\0' ||
+                written.QuadPart > newest_recent_mtime ||
+                (written.QuadPart == newest_recent_mtime &&
+                 wcscmp(fd.cFileName, newest_recent_name) > 0)) {
+                newest_recent_mtime = written.QuadPart;
+                wcsncpy(newest_recent_name, fd.cFileName, CRASH_NAME_CHARS);
+                newest_recent_name[CRASH_NAME_CHARS] = L'\0';
             }
         }
 
         if (victim_oom) continue;
 
-        /*
-         * Decide what this file displaces *before* shifting the keeper list:
-         * once the insertion loop has moved entries down, keep[KEEP-1] no longer
-         * holds the dump that is falling off the end, so reading it afterwards
-         * deleted the second-newest dump and left the oldest one in place
-         * forever. A file that belongs in the list always evicts the current
-         * last entry; a file older than everything kept is itself the victim.
-         */
         WCHAR evicted[CRASH_NAME_CHARS + 1];
         evicted[0] = L'\0';
 
@@ -201,11 +225,12 @@ static void prune_dumps(bool *out_have_recent) {
 
         if (slot < CRASH_DUMPS_TO_KEEP) {
             keep[slot].mtime = written.QuadPart;
-            memcpy(keep[slot].name, fd.cFileName, sizeof(keep[slot].name));
+            wcsncpy(keep[slot].name, fd.cFileName, CRASH_NAME_CHARS);
+            keep[slot].name[CRASH_NAME_CHARS] = L'\0';
             if (keep_count < CRASH_DUMPS_TO_KEEP) keep_count++;
         } else {
-            /* Older than every keeper: it is the one to delete. */
-            memcpy(evicted, fd.cFileName, sizeof(evicted));
+            wcsncpy(evicted, fd.cFileName, CRASH_NAME_CHARS);
+            evicted[CRASH_NAME_CHARS] = L'\0';
         }
 
         if (evicted[0] != L'\0' && victim_count < CRASH_PRUNE_MAX_DELETES) {
@@ -213,7 +238,6 @@ static void prune_dumps(bool *out_have_recent) {
                 victims = (WCHAR (*)[CRASH_NAME_CHARS + 1])malloc(
                     sizeof(WCHAR[CRASH_NAME_CHARS + 1]) * CRASH_PRUNE_MAX_DELETES);
                 if (!victims) {
-                    /* Cannot queue deletions: keep scanning for recent flag only. */
                     victim_oom = true;
                     continue;
                 }
@@ -221,18 +245,22 @@ static void prune_dumps(bool *out_have_recent) {
             memcpy(victims[victim_count], evicted, sizeof(evicted));
             victim_count++;
         }
-        /* Beyond the bound the surplus simply stays until the next start. */
     } while (FindNextFileW(find, &fd));
     FindClose(find);
 
-    /*
-     * Collect the surplus in the same scan that found the keepers, then delete
-     * it after the find handle is closed. Deleting during enumeration makes
-     * FindNextFile's results undefined, and rescanning once per victim would
-     * make this O(deletions x entries) - noticeable on a folder that has
-     * accumulated hundreds of dumps. The list is bounded so a pathological
-     * folder cannot drive the memory use either.
-     */
+    if (newest_recent_name[0] != L'\0') {
+        WCHAR last_notified[CRASH_NAME_CHARS + 1];
+        bool already_notified = read_notified_mark(last_notified, CRASH_NAME_CHARS + 1) &&
+                                wcscmp(last_notified, newest_recent_name) == 0;
+        if (!already_notified) {
+            wcsncpy(s_latest_recent_dump, newest_recent_name, CRASH_NAME_CHARS);
+            s_latest_recent_dump[CRASH_NAME_CHARS] = L'\0';
+            if (out_have_recent) {
+                *out_have_recent = true;
+            }
+        }
+    }
+
     if (victims) {
         for (int i = 0; i < victim_count; ++i) {
             WCHAR full[MAX_PATH];
@@ -248,24 +276,13 @@ static void prune_dumps(bool *out_have_recent) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Dump writer                                                                */
+/* Dump writer - zero LoadLibrary / Loader Lock on the crash path             */
 /* ------------------------------------------------------------------------- */
 
 static void write_minidump(const WCHAR *path, EXCEPTION_POINTERS *ep) {
-    HMODULE hdbg = aria2_load_system_dll(L"dbghelp.dll");
-    if (!hdbg) return;
+    PFN_MiniDumpWriteDump write_dump = s_write_dump;
+    if (!write_dump) return;
 
-    typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, int, void *, void *, void *);
-    PFN_MiniDumpWriteDump write_dump =
-        (PFN_MiniDumpWriteDump)(ULONG_PTR)GetProcAddress(hdbg, "MiniDumpWriteDump");
-    if (!write_dump) {
-        FreeLibrary(hdbg);
-        return;
-    }
-
-    /* The folder is created here, not at start-up: a portable program should not
-       leave an empty directory behind on every run. The parent (the app folder)
-       always exists, so a single call is enough. */
     CreateDirectoryW(s_dir, NULL);
 
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
@@ -279,17 +296,15 @@ static void write_minidump(const WCHAR *path, EXCEPTION_POINTERS *ep) {
                              ep ? &info : NULL, NULL, NULL);
         CloseHandle(file);
         if (!ok) {
-            /* Do not leave an empty/corrupt dump to trigger a bogus alert on next launch. */
             DeleteFileW(path);
         }
     }
-
-    FreeLibrary(hdbg);
 }
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
-    /* A fault inside the handler itself must not recurse. */
     if (InterlockedExchange(&s_in_filter, 1) != 0) {
+        /* 另一线程正在落盘 minidump：短暂等待避免进程提前终止导致转储文件截断损坏。 */
+        Sleep(5000);
         return EXCEPTION_EXECUTE_HANDLER;
     }
 
@@ -298,9 +313,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     if (path[0] != L'\0') {
         write_minidump(path, ep);
     }
-    /* Deliberately no directory scan here: the folder is pruned at start-up. */
 
-    InterlockedExchange(&s_in_filter, 0);
+    /* 进程即将终止，不复位 s_in_filter，防止并发线程重复写盘覆盖。 */
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -320,27 +334,59 @@ static bool set_dir_from(const WCHAR *base, const WCHAR *suffix) {
 
 void crash_handler_install(const WCHAR *app_dir) {
     s_dir[0] = L'\0';
+    s_latest_recent_dump[0] = L'\0';
     s_have_previous_dump = false;
     if (!app_dir || !*app_dir) return;
 
-    /* Portable layout: dumps stay inside the program folder, nothing in %APPDATA%.
-       At a drive root the folder already ends with a separator (E:\ ), and
-       appending another one produced a doubled separator in the dump path that
-       also showed up verbatim in the start-up balloon. */
     const WCHAR *suffix = (win_path_sep(app_dir)[0] == L'\0') ? L"crashdumps" : L"\\crashdumps";
     if (!set_dir_from(app_dir, suffix)) return;
 
-    /*
-     * One directory walk answers both questions: whether a recent dump should
-     * be surfaced on start-up, and which old dumps to delete. These used to be
-     * two back-to-back scans of the same folder.
-     */
+    /* 启动阶段预加载 dbghelp.dll 并保留句柄，避免在崩溃过滤器内触发 Loader Lock 死锁。 */
+    if (!s_hdbg) {
+        HMODULE hdbg = aria2_load_system_dll(L"dbghelp.dll");
+        if (hdbg) {
+            PFN_MiniDumpWriteDump fn =
+                (PFN_MiniDumpWriteDump)(ULONG_PTR)GetProcAddress(hdbg, "MiniDumpWriteDump");
+            if (fn) {
+                s_hdbg = hdbg;
+                s_write_dump = fn;
+            } else {
+                FreeLibrary(hdbg);
+            }
+        }
+    }
+
+    /* 预留 64 KB 异常处理栈空间，确保栈溢出崩溃时仍能顺利落盘 minidump。 */
+    ULONG stack_guarantee = 65536UL;
+    (void)SetThreadStackGuarantee(&stack_guarantee);
+
     prune_dumps(&s_have_previous_dump);
     SetUnhandledExceptionFilter(crash_filter);
 }
 
 bool crash_handler_has_previous_dump(void) {
     return s_have_previous_dump;
+}
+
+void crash_handler_mark_notified(void) {
+    s_have_previous_dump = false;
+    if (s_dir[0] == L'\0' || s_latest_recent_dump[0] == L'\0') return;
+
+    WCHAR mark_path[MAX_PATH];
+    int n = _snwprintf(mark_path, MAX_PATH, L"%ls\\%ls", s_dir, CRASH_NOTIFIED_MARK_FILE);
+    if (n < 0 || n >= MAX_PATH) return;
+    mark_path[MAX_PATH - 1] = L'\0';
+
+    char utf8[64];
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, s_latest_recent_dump, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (ulen <= 1) return;
+
+    HANDLE hf = CreateFileW(mark_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        (void)win_write_file_exact(hf, utf8, (DWORD)(ulen - 1));
+        CloseHandle(hf);
+    }
 }
 
 void crash_handler_get_dir(WCHAR *out, size_t cap) {

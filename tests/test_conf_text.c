@@ -108,9 +108,10 @@ static void test_path_normalization(void) {
     aria2_normalize_win_path(buf);
     assert(strcmp(buf, "C:\\") == 0);
 
+    /* Outer quotes are NOT stripped (matches aria2 OptionParser). */
     strcpy(buf, "\"D:\\Quoted Path\\file.bin\"");
     aria2_normalize_win_path(buf);
-    assert(strcmp(buf, "D:\\Quoted Path\\file.bin") == 0);
+    assert(strcmp(buf, "\"D:\\Quoted Path\\file.bin\"") == 0);
 }
 
 static void test_tracker_edge_cases(void) {
@@ -172,16 +173,26 @@ static void test_conf_updater_edge_cases(void) {
     assert(len == (size_t)-1);
     len = aria2_update_conf_key_in_memory(conf, "", "udp://a:80", out, sizeof(out));
     assert(len == (size_t)-1);
+
+    /* CR-only line endings must not swallow subsequent keys. */
+    const char *conf_cr = "bt-tracker=udp://old:80\rdir=D:/dl\r";
+    len = aria2_update_conf_key_in_memory(conf_cr, "bt-tracker", "udp://new:80", out, sizeof(out));
+    assert(len != (size_t)-1);
+    assert(strcmp(out, "bt-tracker=udp://new:80\rdir=D:/dl\r") == 0);
+
+    /* Reject CR/LF in key or new_value to prevent config line injection. */
+    assert(aria2_update_conf_key_in_memory(conf, "bt-tracker\n", "udp://a:80", out, sizeof(out)) == (size_t)-1);
+    assert(aria2_update_conf_key_in_memory(conf, "bt-tracker", "udp://a:80\nenable-rpc=false", out, sizeof(out)) == (size_t)-1);
 }
 
 static void test_json_escape(void) {
     char esc[128];
-    assert(aria2_json_escape("my\"sec\\ret\n\x7F!", esc, sizeof(esc)) != (size_t)-1);
-    assert(strcmp(esc, "my\\\"sec\\\\ret!") == 0);
+    assert(aria2_json_escape("my\"sec\\ret\n\t\x7F!", esc, sizeof(esc)) != (size_t)-1);
+    assert(strcmp(esc, "my\\\"sec\\\\ret\\n\\t\\u007f!") == 0);
 
-    /* Control characters are dropped, not emitted raw. */
-    assert(aria2_json_escape("\x01\x02ok", esc, sizeof(esc)) == 2);
-    assert(strcmp(esc, "ok") == 0);
+    /* Control characters are RFC 8259 escaped, never dropped or emitted raw. */
+    assert(aria2_json_escape("\x01\x02ok", esc, sizeof(esc)) == 14);
+    assert(strcmp(esc, "\\u0001\\u0002ok") == 0);
 
     /* Insufficient space reports -1 and still NUL-terminates. */
     char tiny[4];
@@ -481,6 +492,14 @@ static void test_parse_settings(void) {
     assert(!st.has_log);
     assert(st.log_path[0] == '\0');
     assert(strcmp(st.download_dir, "D:/dl") == 0);
+
+    /* Oversized log-level= must also clear an earlier has_log_level (last key wins). */
+    size_t ll = (size_t)snprintf(huge_override, sizeof(huge_override), "log-level=warn\nlog-level=");
+    for (size_t i = 0; i < ARIA2_CONF_PATH_MAX + 32; ++i) huge_override[ll++] = 'z';
+    huge_override[ll++] = '\n';
+    huge_override[ll] = '\0';
+    aria2_conf_parse_settings(huge_override, ll, true, &st);
+    assert(!st.has_log_level);
 
     /*
      * A NUL byte inside the buffer ends the scan: the caller's read length may

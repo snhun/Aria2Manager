@@ -241,7 +241,9 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     const WCHAR *active_log = aria2_proc_active_log_path(proc);
     bool log_enabled = (active_log && active_log[0] != L'\0');
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_TOGGLE_LOG_VIEWER,
+    AppendMenuW(menu,
+                MF_STRING | ((!log_open && !log_enabled) ? (MF_DISABLED | MF_GRAYED) : 0),
+                IDM_TOGGLE_LOG_VIEWER,
                 log_open
                     ? i18n_tr(L"关闭日志窗口", L"Close Log Window")
                     : (log_enabled
@@ -264,8 +266,20 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     GetCursorPos(&pt);
     SetForegroundWindow(tray->hwnd);
 
+    UINT align_flags = TPM_BOTTOMALIGN | TPM_LEFTALIGN;
+    APPBARDATA abd;
+    memset(&abd, 0, sizeof(abd));
+    abd.cbSize = sizeof(abd);
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd)) {
+        switch (abd.uEdge) {
+        case ABE_TOP:    align_flags = TPM_TOPALIGN    | TPM_LEFTALIGN;  break;
+        case ABE_LEFT:   align_flags = TPM_BOTTOMALIGN | TPM_LEFTALIGN;  break;
+        case ABE_RIGHT:  align_flags = TPM_BOTTOMALIGN | TPM_RIGHTALIGN; break;
+        default:         align_flags = TPM_BOTTOMALIGN | TPM_LEFTALIGN;  break;
+        }
+    }
     UINT cmd = TrackPopupMenuEx(menu,
-                                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                                TPM_RIGHTBUTTON | align_flags | TPM_RETURNCMD,
                                 pt.x, pt.y, tray->hwnd, NULL);
     tray->menu_open = false;
     DestroyMenu(menu);

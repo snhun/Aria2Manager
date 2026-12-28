@@ -1,15 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 
-set(APP_VERSION "1.0.0" CACHE STRING "Release version (MAJOR.MINOR.PATCH)")
-string(REGEX MATCH "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)" _ver_match "${APP_VERSION}")
+set(APP_VERSION "1.1.3" CACHE STRING "Release version (MAJOR.MINOR.PATCH)")
+string(REGEX MATCH "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)$" _ver_match "${APP_VERSION}")
 if(_ver_match)
     set(APP_VER_MAJOR "${CMAKE_MATCH_1}")
     set(APP_VER_MINOR "${CMAKE_MATCH_2}")
     set(APP_VER_PATCH "${CMAKE_MATCH_3}")
 else()
-    set(APP_VER_MAJOR 1)
-    set(APP_VER_MINOR 0)
-    set(APP_VER_PATCH 0)
+    message(FATAL_ERROR "Invalid APP_VERSION '${APP_VERSION}': expected MAJOR.MINOR.PATCH (e.g. 1.1.3)")
 endif()
 set(APP_VERSION_CLEAN "${APP_VER_MAJOR}.${APP_VER_MINOR}.${APP_VER_PATCH}")
 
@@ -20,7 +18,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 # ---------------------------------------------------------------------------
 # 主程序（仅 Windows 目标；下方的可移植单元测试可在任意宿主平台编译运行，
-# 以便 Linux CI 用 ASan/UBSan 持续验证核心解析与协议逻辑）。
+# 以便 Linux/Windows CI 用 ASan/UBSan 持续验证核心解析与协议逻辑）。
 # ---------------------------------------------------------------------------
 if(WIN32)
     add_executable(Aria2Manager WIN32
@@ -59,20 +57,26 @@ if(WIN32)
     )
 
     if(MSVC)
+        # 静态链接 CRT（/MT），兑现“单文件绿色、零 VCRUNTIME140.dll 依赖”承诺；Debug 仍可正常调试。
+        set_property(TARGET Aria2Manager PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(Aria2Manager PRIVATE
-            /utf-8 /W4 /WX /O1 /GL /Gy /Gw /GF /Zc:inline
+            /utf-8 /W4 /WX
+            $<$<NOT:$<CONFIG:Debug>>:/O1 /GL /Gy /Gw /GF /Zc:inline>
         )
         target_link_options(Aria2Manager PRIVATE
-            /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
+            /SUBSYSTEM:WINDOWS /MANIFEST:NO
+            $<$<NOT:$<CONFIG:Debug>>:/LTCG /OPT:REF /OPT:ICF>
         )
         set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
     else()
         target_compile_options(Aria2Manager PRIVATE
-            -finput-charset=UTF-8 -fexec-charset=UTF-8 -DNDEBUG -Wall -Wextra -Os
-            -ffunction-sections -fdata-sections
+            -finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra
+            $<$<NOT:$<CONFIG:Debug>>:-DNDEBUG -Os -ffunction-sections -fdata-sections>
         )
         target_link_options(Aria2Manager PRIVATE
-            -municode -mwindows -s -Wl,--gc-sections
+            -municode -mwindows
+            $<$<NOT:$<CONFIG:Debug>>:-s -Wl,--gc-sections>
         )
         set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
     endif()

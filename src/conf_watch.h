@@ -2,14 +2,15 @@
 #define ARIA2_CONF_WATCH_H
 
 /*
- * 单线程事件驱动的 aria2.conf 变更监听（零后台线程）
+ * 单线程事件驱动的 aria2.conf 精确变更监听（零后台线程、零日志噪声唤醒）
  *
  * 第一性原理设计：
- *   - 进程空闲时主线程已在 MsgWaitForMultipleObjectsEx 中阻塞，直接把
- *     FindFirstChangeNotificationW 句柄纳入同一等待集合，彻底省去专用监听线程、
- *     线程栈与退出同步事件。
- *   - 触发后通过 250ms 定时器防抖合并 aria2.log / aria2.session 连续刷盘事件，
- *     并在 stat aria2.conf 之前先 FindNextChangeNotification，保证零漏报。
+ *   - 采用 OVERLAPPED ReadDirectoryChangesW，将其手动重置事件句柄纳入主循环的
+ *     MsgWaitForMultipleObjectsEx 等待集合：既保持零后台线程，又能按文件名精确
+ *     过滤掉同目录 aria2.log / aria2.session 的高频写入噪声；
+ *   - 仅当通知记录命中目标配置文件（或内核事件缓冲溢出）时才启动 250ms 防抖定时器，
+ *     并在防抖到期前先重新投递 ReadDirectoryChangesW，随后由调用方强制按内容哈希
+ *     校验配置，从而在 FAT32/exFAT 等 2 秒粗时间戳文件系统上同样零漏报。
  */
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,19 +19,19 @@
 #include <windows.h>
 #include <stdbool.h>
 
-/* 启动目录监听并采样 aria2.conf 基线元数据；失败返回 false（不影响主流程）。 */
+/* 启动目录监听；失败返回 false（不影响主流程）。 */
 bool conf_watch_start(const WCHAR *dir, const WCHAR *conf_path);
 
-/* 返回当前应加入 MsgWaitForMultipleObjects 的通知句柄；防抖暂停或未启动时返回 NULL。 */
+/* 返回当前应加入 MsgWaitForMultipleObjectsEx 的事件句柄；防抖暂停或未启动时返回 NULL。 */
 HANDLE conf_watch_wait_handle(void);
 
-/* 当目录通知句柄被触发时由主循环调用：暂停监听并启动 250ms 防抖定时器。 */
+/* 当事件句柄被触发时由主循环调用：按文件名过滤，命中目标配置才启动 250ms 防抖定时器。 */
 void conf_watch_on_signaled(HWND hwnd);
 
-/* 当 IDT_CONF_DEBOUNCE 触发时调用：重新布防并核对 aria2.conf 元数据，真正变化时返回 true。 */
+/* 当 IDT_CONF_DEBOUNCE 触发时调用：重新布防并返回 true，通知调用方强制按内容哈希重读配置。 */
 bool conf_watch_on_debounce_timer(HWND hwnd);
 
-/* 立即释放目录监听句柄（无阻塞、无线程 join）。 */
+/* 取消挂起 I/O 并释放句柄（无后台线程 join）。 */
 void conf_watch_stop(void);
 
 #endif /* ARIA2_CONF_WATCH_H */

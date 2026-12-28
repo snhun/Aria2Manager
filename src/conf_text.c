@@ -239,6 +239,8 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                 out->has_log_key = true;
                 out->has_log = false;
                 out->log_path[0] = '\0';
+            } else if (strcmp(key, "log-level") == 0) {
+                out->has_log_level = false;
             } else if (strcmp(key, "dir") == 0) {
                 out->download_dir[0] = '\0';
             } else if (strcmp(key, "input-file") == 0) {
@@ -259,12 +261,6 @@ void aria2_normalize_win_path(char *path) {
     if (!path || !*path) return;
 
     size_t len = strlen(path);
-
-    if (len >= 2 && path[0] == '"' && path[len - 1] == '"') {
-        memmove(path, path + 1, len - 2);
-        path[len - 2] = '\0';
-        len -= 2;
-    }
 
     for (size_t i = 0; i < len; ++i) {
         if (path[i] == '/') {
@@ -552,6 +548,9 @@ static bool append_bytes(char *dst, size_t *pos, size_t cap, const char *src, si
 size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
                                        const char *new_value, char *out_buf, size_t out_cap) {
     if (!key || !*key || !new_value || !out_buf || out_cap == 0) return (size_t)-1;
+    if (strpbrk(key, "\r\n=") != NULL || strpbrk(new_value, "\r\n") != NULL) {
+        return (size_t)-1;
+    }
     if (!conf_text) conf_text = "";
 
     size_t key_len = strlen(key);
@@ -560,9 +559,26 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     size_t bom_len = 0;
     out_buf[0] = '\0';
 
-    const char *first_nl = strchr(conf_text, '\n');
-    const char *eol = (first_nl && (first_nl == conf_text || first_nl[-1] != '\r')) ? "\n" : "\r\n";
-    size_t eol_len = (eol[0] == '\r') ? 2 : 1;
+    /* 检测原文件首处换行风格（CRLF / LF / 单独 CR），无换行时默认 Windows CRLF。 */
+    const char *eol = "\r\n";
+    size_t eol_len = 2;
+    for (const char *q = conf_text; *q; ++q) {
+        if (*q == '\r') {
+            if (q[1] == '\n') {
+                eol = "\r\n";
+                eol_len = 2;
+            } else {
+                eol = "\r";
+                eol_len = 1;
+            }
+            break;
+        }
+        if (*q == '\n') {
+            eol = "\n";
+            eol_len = 1;
+            break;
+        }
+    }
 
     const char *p = conf_text;
     /* 短路求值确保在 0/1/2 字节短串上不会越过 '\0' 越界读取。 */
@@ -576,29 +592,32 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
 
     bool replaced = false;
     while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t full_len = nl ? (size_t)(nl - p + 1) : strlen(p);
-        size_t body_len = full_len;
-        bool had_crlf = false;
-        bool had_lf = false;
-
-        if (body_len >= 2 && p[body_len - 2] == '\r' && p[body_len - 1] == '\n') {
-            body_len -= 2;
-            had_crlf = true;
-        } else if (body_len >= 1 && p[body_len - 1] == '\n') {
-            body_len -= 1;
-            had_lf = true;
+        const char *q = p;
+        while (*q && *q != '\n' && *q != '\r') q++;
+        size_t body_len = (size_t)(q - p);
+        const char *line_eol = "";
+        size_t line_eol_len = 0;
+        if (*q == '\r') {
+            if (q[1] == '\n') {
+                line_eol = "\r\n";
+                line_eol_len = 2;
+            } else {
+                line_eol = "\r";
+                line_eol_len = 1;
+            }
+        } else if (*q == '\n') {
+            line_eol = "\n";
+            line_eol_len = 1;
         }
+        size_t full_len = body_len + line_eol_len;
 
         if (line_matches_key(p, body_len, key, key_len)) {
             if (!replaced) {
                 if (!append_bytes(out_buf, &out_pos, out_cap, key, key_len)) return (size_t)-1;
                 if (!append_bytes(out_buf, &out_pos, out_cap, "=", 1)) return (size_t)-1;
                 if (!append_bytes(out_buf, &out_pos, out_cap, new_value, val_len)) return (size_t)-1;
-                if (had_crlf) {
-                    if (!append_bytes(out_buf, &out_pos, out_cap, "\r\n", 2)) return (size_t)-1;
-                } else if (had_lf) {
-                    if (!append_bytes(out_buf, &out_pos, out_cap, "\n", 1)) return (size_t)-1;
+                if (line_eol_len > 0) {
+                    if (!append_bytes(out_buf, &out_pos, out_cap, line_eol, line_eol_len)) return (size_t)-1;
                 }
                 replaced = true;
             }
@@ -610,7 +629,7 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     }
 
     if (!replaced) {
-        if (out_pos > bom_len && out_buf[out_pos - 1] != '\n') {
+        if (out_pos > bom_len && out_buf[out_pos - 1] != '\n' && out_buf[out_pos - 1] != '\r') {
             if (!append_bytes(out_buf, &out_pos, out_cap, eol, eol_len)) return (size_t)-1;
         }
         if (!append_bytes(out_buf, &out_pos, out_cap, key, key_len)) return (size_t)-1;
@@ -622,15 +641,28 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     return out_pos;
 }
 
+static char json_short_escape(unsigned char c) {
+    switch (c) {
+    case '"':  return '"';
+    case '\\': return '\\';
+    case '\b': return 'b';
+    case '\f': return 'f';
+    case '\n': return 'n';
+    case '\r': return 'r';
+    case '\t': return 't';
+    default:   return '\0';
+    }
+}
+
 size_t aria2_json_escaped_len(const char *src) {
     if (!src) return 0;
     size_t n = 0;
     for (const unsigned char *p = (const unsigned char *)src; *p; ++p) {
         unsigned char c = *p;
-        if (c == '"' || c == '\\') {
+        if (json_short_escape(c) != '\0') {
             n += 2;
         } else if (c < 0x20 || c == 0x7F) {
-            continue;
+            n += 6; /* \u00XX */
         } else {
             n += 1;
         }
@@ -641,18 +673,29 @@ size_t aria2_json_escaped_len(const char *src) {
 size_t aria2_json_escape(const char *src, char *dst, size_t dst_cap) {
     if (!src || !dst || dst_cap == 0) return (size_t)-1;
 
+    static const char kHex[] = "0123456789abcdef";
     size_t o = 0;
     for (const unsigned char *p = (const unsigned char *)src; *p; ++p) {
         unsigned char c = *p;
-        if (c == '"' || c == '\\') {
+        char sh = json_short_escape(c);
+        if (sh != '\0') {
             if (o + 2 >= dst_cap) {
                 dst[o] = '\0';
                 return (size_t)-1;
             }
             dst[o++] = '\\';
-            dst[o++] = (char)c;
+            dst[o++] = sh;
         } else if (c < 0x20 || c == 0x7F) {
-            continue;
+            if (o + 6 >= dst_cap) {
+                dst[o] = '\0';
+                return (size_t)-1;
+            }
+            dst[o++] = '\\';
+            dst[o++] = 'u';
+            dst[o++] = '0';
+            dst[o++] = '0';
+            dst[o++] = kHex[(c >> 4) & 0x0F];
+            dst[o++] = kHex[c & 0x0F];
         } else {
             if (o + 1 >= dst_cap) {
                 dst[o] = '\0';

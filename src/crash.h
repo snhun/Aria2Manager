@@ -18,6 +18,9 @@ void crash_handler_install(const WCHAR *app_dir);
 /* True when at least one dump from a previous run exists in the dump folder. */
 bool crash_handler_has_previous_dump(void);
 
+/* Marks the latest crash dump as notified so subsequent launches do not re-alert. */
+void crash_handler_mark_notified(void);
+
 /* Copies the diagnostics folder path (exists after crash_handler_install). */
 void crash_handler_get_dir(WCHAR *out, size_t cap);
 
