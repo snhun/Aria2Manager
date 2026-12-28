@@ -127,8 +127,11 @@ jobs:
   build-and-release:
     needs: [prepare, unit-test, cross-compile, static-analysis]
     runs-on: windows-latest
+    # GitHub runner requires literal permission levels (no expressions).
+    # Write is scoped to this job only; tag/Release mutations are gated on
+    # workflow_dispatch + publish_release, and fork PR tokens are read-only.
     permissions:
-      contents: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release && 'write' || 'read' }}
+      contents: write
     env:
       CLEAN_VER: ${{ needs.prepare.outputs.version }}
     steps:
@@ -220,7 +223,7 @@ jobs:
             local err_file ref_info obj_type obj_sha peeled
             err_file=$(mktemp)
             if ! ref_info=$(gh api "repos/$REPO/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha' 2>"$err_file"); then
-              if grep -q 'HTTP 404' "$err_file"; then
+              if grep -Eq '\(HTTP 404\)$|^gh: HTTP 404$' "$err_file"; then
                 rm -f "$err_file"
                 return 1
               fi
@@ -313,7 +316,7 @@ jobs:
           set -e
           if [ "$rel_rc" -eq 0 ]; then
             release_exists=true
-          elif grep -q 'HTTP 404' "$rel_err"; then
+          elif grep -Eq '\(HTTP 404\)$|^gh: HTTP 404$' "$rel_err"; then
             release_exists=false
           else
             echo "::error::Failed to query release $tag (non-404 error; refusing to create or overwrite):" >&2
@@ -332,7 +335,7 @@ jobs:
           latest_rc=$?
           set -e
           if [ "$latest_rc" -ne 0 ]; then
-            if grep -q 'HTTP 404' "$latest_err"; then
+            if grep -Eq '\(HTTP 404\)$|^gh: HTTP 404$' "$latest_err"; then
               latest_args=(--latest)
             else
               echo "::error::Failed to query latest release (non-404 error):" >&2
