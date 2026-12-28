@@ -91,34 +91,54 @@ static HFONT create_font(const WCHAR *face, int points, int weight, int dpi, boo
     return CreateFontIndirectW(&lf);
 }
 
-/* Best effort: ask DWM for a dark title bar (Win10 1809+ / Win11). */
+/*
+ * Best effort: ask DWM for a dark title bar (Win10 1809+ / Win11).
+ * Runs on the UI thread only. Prefer a module already mapped into the process
+ * (system GUI sessions normally load dwmapi/uxtheme via shell/comctl32) and fall
+ * back to the safe System32 loader. Cache both HMODULE and the entry point for
+ * the process lifetime and never FreeLibrary: repeated load/unload on theme
+ * changes needlessly acquires the Loader Lock and can unload/reload the DLL.
+ */
 static void apply_title_theme(HWND hwnd, bool dark) {
-    HMODULE hdwm = aria2_load_system_dll(L"dwmapi.dll");
-    if (!hdwm) return;
-
     typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
-    PFN_DwmSetWindowAttribute set_attr =
-        (PFN_DwmSetWindowAttribute)(ULONG_PTR)GetProcAddress(hdwm, "DwmSetWindowAttribute");
-    if (set_attr) {
-        BOOL on = dark ? TRUE : FALSE;
-        /* 20 = DWMWA_USE_IMMERSIVE_DARK_MODE, 19 = the pre-20H1 attribute id */
-        if (FAILED(set_attr(hwnd, 20, &on, sizeof(on)))) {
-            set_attr(hwnd, 19, &on, sizeof(on));
+    static HMODULE s_hdwm = NULL;
+    static PFN_DwmSetWindowAttribute s_set_attr = NULL;
+    if (!s_hdwm) {
+        s_hdwm = GetModuleHandleW(L"dwmapi.dll");
+        if (!s_hdwm) {
+            s_hdwm = aria2_load_system_dll(L"dwmapi.dll");
+        }
+        if (s_hdwm) {
+            /* Reference intentionally kept for the lifetime of the process. */
+            s_set_attr = (PFN_DwmSetWindowAttribute)(ULONG_PTR)GetProcAddress(s_hdwm, "DwmSetWindowAttribute");
         }
     }
-    FreeLibrary(hdwm);
+    if (s_set_attr) {
+        BOOL on = dark ? TRUE : FALSE;
+        /* 20 = DWMWA_USE_IMMERSIVE_DARK_MODE, 19 = the pre-20H1 attribute id */
+        if (FAILED(s_set_attr(hwnd, 20, &on, sizeof(on)))) {
+            s_set_attr(hwnd, 19, &on, sizeof(on));
+        }
+    }
 }
 
 /* Best effort: themed scrollbar (uxtheme is already resident in most sessions). */
 static void apply_edit_theme(HWND edit, bool dark) {
-    HMODULE hux = aria2_load_system_dll(L"uxtheme.dll");
-    if (!hux) return;
     typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
-    PFN_SetWindowTheme set_theme = (PFN_SetWindowTheme)(ULONG_PTR)GetProcAddress(hux, "SetWindowTheme");
-    if (set_theme) {
-        set_theme(edit, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    static HMODULE s_hux = NULL;
+    static PFN_SetWindowTheme s_set_theme = NULL;
+    if (!s_hux) {
+        s_hux = GetModuleHandleW(L"uxtheme.dll");
+        if (!s_hux) {
+            s_hux = aria2_load_system_dll(L"uxtheme.dll");
+        }
+        if (s_hux) {
+            s_set_theme = (PFN_SetWindowTheme)(ULONG_PTR)GetProcAddress(s_hux, "SetWindowTheme");
+        }
     }
-    FreeLibrary(hux);
+    if (s_set_theme) {
+        s_set_theme(edit, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    }
 }
 
 static void iswap_brush(HBRUSH *slot, HBRUSH fresh) {
@@ -365,10 +385,84 @@ static int trim_oldest_lines(HWND edit, int cur_len, int incoming,
     return cur_len - new_len;
 }
 
-static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, bool append) {
+typedef enum LogRenderMode {
+    LOG_RENDER_REPLACE_RESET = 0,  /* true reset: reset line counter to 1 and follow tail */
+    LOG_RENDER_APPEND,             /* append incrementally onto current view */
+    LOG_RENDER_REPLACE_TAIL        /* burst window slide: replace text, keep line counter & prior follow */
+} LogRenderMode;
+
+/*
+ * Upper bound (and saturation point) for the informational stall counter.
+ * Reaching it never authorizes consuming an incomplete UTF-8 sequence.
+ */
+#define LOG_UTF8_STALL_SATURATE 10U
+
+typedef struct LogTailConsume {
+    size_t       bytes;        /* bytes of the current read to render and consume */
+    unsigned int stall_polls;  /* updated utf8_tail_stall_polls counter */
+} LogTailConsume;
+
+/*
+ * Pure EOF UTF-8 consumption policy, independent of whether
+ * log_trim_incomplete_utf8_tail keeps or drops invalid (non-incomplete) bytes:
+ * it only relies on the general contract 0 <= trim_keep <= bytes_read.
+ *
+ * `consume_bytes` is never larger than `trim_keep`, so structurally incomplete
+ * lead/continuation bytes at the end of the buffer are never rendered early and
+ * never pushed past `last_offset`. They stay on disk and are re-read from
+ * `last_offset` together with later bytes on a subsequent poll; once the late
+ * continuation arrives, one complete codepoint is decoded (no double U+FFFD).
+ * They are likewise unblocked if any later byte (e.g. '\n') makes the tail end
+ * on a character boundary, at which point `trim_keep` covers them.
+ *
+ * Upper-bound strategy under an indefinitely stuck writer: there is no carry
+ * heap buffer (unconsumed bytes remain in the file and each poll reads at most
+ * LOG_TAIL_MAX_BYTES), no inner retry loop, and no view update when
+ * `consume_bytes == 0`. A permanently stuck incomplete suffix holds back at
+ * most `bytes_read - trim_keep` unconsumed bytes on disk (<= 3 bytes for any
+ * valid RFC 3629 partial sequence) and never blocks bytes appended after a
+ * line break.
+ */
+static LogTailConsume decide_log_tail_consume(size_t bytes_read, size_t trim_keep,
+                                              bool at_eof, bool true_reset, bool tail_skip,
+                                              bool same_mtime_as_cached, unsigned int prev_stall_polls) {
+    LogTailConsume out;
+    out.bytes = (trim_keep <= bytes_read) ? trim_keep : bytes_read;
+    out.stall_polls = 0;
+    if (!true_reset && !tail_skip && at_eof && out.bytes < bytes_read) {
+        if (same_mtime_as_cached && out.bytes == 0) {
+            out.stall_polls = (prev_stall_polls < LOG_UTF8_STALL_SATURATE)
+                                  ? (prev_stall_polls + 1U)
+                                  : LOG_UTF8_STALL_SATURATE;
+        } else {
+            out.stall_polls = 1U;
+        }
+    }
+    return out;
+}
+
+typedef struct LogViewPos {
+    DWORD sel_s;
+    DWORD sel_e;
+    int   target_vis;
+} LogViewPos;
+
+/* Clamp a saved selection/first-visible-line pair into a replacement buffer of
+   end_len characters. Pure so both the renderer and host tests share it. */
+static LogViewPos log_clamp_view_pos(DWORD sel_s, DWORD sel_e, int first_vis, int end_len) {
+    LogViewPos p;
+    DWORD limit = (end_len > 0) ? (DWORD)end_len : (DWORD)0;
+    p.sel_s = (sel_s < limit) ? sel_s : limit;
+    p.sel_e = (sel_e < limit) ? sel_e : limit;
+    if (p.sel_e < p.sel_s) p.sel_e = p.sel_s;
+    p.target_vis = (first_vis > 0) ? first_vis : 0;
+    return p;
+}
+
+static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, LogRenderMode mode) {
     if (!lv || !lv->edit_hwnd) return;
     if (len == 0) {
-        if (!append) {
+        if (mode == LOG_RENDER_REPLACE_RESET) {
             reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
             invalidate_status(lv);
         }
@@ -395,7 +489,13 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     }
     wbuf[wlen] = L'\0';
 
-    bool do_append = append && lv->has_real_content;
+    bool do_append = (mode == LOG_RENDER_APPEND) && lv->has_real_content;
+    bool tail_skip = (mode == LOG_RENDER_REPLACE_TAIL);
+    /* tail_skip never resets line_num; first real content replacing a placeholder
+       starts numbering at 1 just like a full reset. */
+    bool reset_counter = !do_append && !tail_skip;
+    unsigned int saved_line_count = lv->line_count;
+    bool saved_at_line_start = lv->at_line_start;
 
     /*
      * Make room first, then decide how much of the new chunk to keep. The other
@@ -470,10 +570,16 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
     WCHAR *norm = heap_norm ? (WCHAR *)malloc(norm_cap * sizeof(WCHAR)) : stack_norm;
 
     if (norm) {
-        if (!do_append) {
+        if (reset_counter) {
             /* The prefix is a display counter, not a file offset: dropped lines
                were never shown, so the first visible one is line 1 again. */
             lv->line_num = 1;
+        }
+        if (!do_append) {
+            /* Window replacement discards all retained lines. During tail_skip,
+               line_num keeps its running display-counter value (monotonic line
+               sequence of rendered line starts, not exact file line offsets),
+               while line_count/at_line_start describe the new window. */
             lv->line_count = 0;
             lv->at_line_start = true;
         }
@@ -519,18 +625,48 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
 
         if (!do_append) {
             if (o == 0) {
-                reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
-                invalidate_status(lv);
+                if (tail_skip) {
+                    lv->line_count = saved_line_count;
+                    lv->at_line_start = saved_at_line_start;
+                    invalidate_status(lv);
+                } else {
+                    reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
+                    invalidate_status(lv);
+                }
             } else {
-                /* Full replacement: freeze, then invalidate client + scrollbar together. */
+                /* Preserve the pre-refresh follow state and, for paused readers,
+                   the caret/first-visible-line to restore after replacement. */
+                bool want_follow = true;
+                DWORD saved_sel_s = 0, saved_sel_e = 0;
+                int saved_first_vis = 0;
+                if (tail_skip) {
+                    want_follow = lv->follow;
+                    if (!want_follow) {
+                        SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&saved_sel_s, (LPARAM)&saved_sel_e);
+                        saved_first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+                    }
+                }
+
+                /* Full replacement: freeze, then invalidate client + scrollbar
+                   together once redraw is restored (single paint, no flash). */
                 SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
                 SetWindowTextW(lv->edit_hwnd, norm);
                 int end_len = GetWindowTextLengthW(lv->edit_hwnd);
-                SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
-                SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
+                if (tail_skip && !want_follow) {
+                    LogViewPos pos = log_clamp_view_pos(saved_sel_s, saved_sel_e, saved_first_vis, end_len);
+                    SendMessageW(lv->edit_hwnd, EM_SETSEL, pos.sel_s, pos.sel_e);
+                    int cur_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+                    if (cur_vis != pos.target_vis) {
+                        SendMessageW(lv->edit_hwnd, EM_LINESCROLL, 0, (LPARAM)(pos.target_vis - cur_vis));
+                    }
+                    lv->follow = false;
+                } else {
+                    SendMessageW(lv->edit_hwnd, EM_SETSEL, end_len, end_len);
+                    SendMessageW(lv->edit_hwnd, EM_SCROLLCARET, 0, 0);
+                    lv->follow = true;
+                }
                 SendMessageW(lv->edit_hwnd, WM_SETREDRAW, TRUE, 0);
                 RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
-                lv->follow = true;
                 lv->has_real_content = true;
                 /* 首次加载到真实日志后立刻点亮“全选/复制全部”，无需等待用户打开菜单。 */
                 if (lv->menu_file_state >= 0) {
@@ -707,10 +843,12 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         }
     }
 
-    bool full_reload = initial_load || mtime_changed_same_size || recreated ||
-                       (fsize.QuadPart < lv->last_offset.QuadPart);
+    /* true_reset covers genuine file rebuilds: initial load, same-size rewrite,
+       rotation/recreation, truncation, or in-place overwrite detected below. */
+    bool true_reset = initial_load || mtime_changed_same_size || recreated ||
+                      (fsize.QuadPart < lv->last_offset.QuadPart);
     LARGE_INTEGER start_pos;
-    if (full_reload) {
+    if (true_reset) {
         start_pos.QuadPart = (fsize.QuadPart > LOG_TAIL_MAX_BYTES)
                                  ? (fsize.QuadPart - LOG_TAIL_MAX_BYTES)
                                  : 0;
@@ -723,7 +861,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         /* 增量追加前核验旧偏移处的尾部哈希：若文件被原地覆写且新尺寸增大，及时转全量重载避免新旧混排。 */
         if (lv->last_offset.QuadPart > 0 && lv->tail_hash_len > 0 &&
             !verify_tail_unchanged(hfile, lv->last_offset.QuadPart, lv)) {
-            full_reload = true;
+            true_reset = true;
             start_pos.QuadPart = (fsize.QuadPart > LOG_TAIL_MAX_BYTES)
                                      ? (fsize.QuadPart - LOG_TAIL_MAX_BYTES)
                                      : 0;
@@ -733,10 +871,14 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     }
 
     LONGLONG to_read = fsize.QuadPart - start_pos.QuadPart;
+    bool tail_skip = false;
     if (to_read > LOG_TAIL_MAX_BYTES) {
         start_pos.QuadPart = fsize.QuadPart - LOG_TAIL_MAX_BYTES;
         to_read = LOG_TAIL_MAX_BYTES;
-        full_reload = true;
+        /* Pure incremental span > 64 KiB is a sliding tail window, not a file
+           reset: still replace the window text (never splice onto stale text),
+           but preserve line_num continuity and a paused follow state. */
+        tail_skip = !true_reset;
     }
 
     if (to_read == 0) {
@@ -746,7 +888,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         lv->tail_hash = 0;
         lv->tail_hash_len = 0;
         CloseHandle(hfile);
-        if (full_reload) {
+        if (true_reset) {
             reset_placeholder(lv, i18n_tr(L"（aria2.log 当前为空）", L"(aria2.log is currently empty)"));
             invalidate_status(lv);
         }
@@ -760,30 +902,21 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (buf) {
             DWORD bytes_read = 0;
             if (win_read_file_exact(hfile, buf, (DWORD)to_read, &bytes_read) && bytes_read > 0) {
-                size_t valid_bytes = log_trim_incomplete_utf8_tail(buf, bytes_read);
+                size_t trim_keep = log_trim_incomplete_utf8_tail(buf, bytes_read);
                 bool same_mtime_as_cached =
                     (cur_mtime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                      cur_mtime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
                 bool at_eof = (start_pos.QuadPart + (LONGLONG)bytes_read == fsize.QuadPart);
-                if (!full_reload && valid_bytes < (size_t)bytes_read && at_eof) {
-                    if (same_mtime_as_cached && valid_bytes == 0) {
-                        lv->utf8_tail_stall_polls++;
-                    } else {
-                        lv->utf8_tail_stall_polls = 1;
-                    }
-                    if (lv->utf8_tail_stall_polls >= 10U) {
-                        /* 连续 10 个轮询周期（约 10 秒）文件停滞且尾部仍非法：按 U+FFFD 兜底落显。 */
-                        valid_bytes = bytes_read;
-                        lv->utf8_tail_stall_polls = 0;
-                    }
-                } else {
-                    lv->utf8_tail_stall_polls = 0;
-                }
+                LogTailConsume consume = decide_log_tail_consume(
+                    (size_t)bytes_read, trim_keep, at_eof, true_reset, tail_skip,
+                    same_mtime_as_cached, lv->utf8_tail_stall_polls);
+                size_t valid_bytes = consume.bytes;
+                lv->utf8_tail_stall_polls = consume.stall_polls;
                 buf[valid_bytes] = '\0';
                 const char *text = buf;
                 size_t text_len = valid_bytes;
 
-                if (full_reload) {
+                if (true_reset || tail_skip) {
                     if (start_pos.QuadPart == 0 && aria2_has_utf8_bom(text, text_len)) {
                         text += 3;
                         text_len -= 3;
@@ -801,17 +934,22 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                         }
                     }
                 }
+
                 /*
                  * Only render when there is something to render. An empty
-                 * full_reload result (BOM-only, incomplete leading UTF-8 bytes
+                 * true-reset result (BOM-only, incomplete leading UTF-8 bytes
                  * after truncation, or lone continuation bytes) must still
                  * clear stale lines so later appends never concatenate onto an
-                 * older file's view.
+                 * older file's view. A tail_skip with no displayable text keeps
+                 * the current view for this tick instead.
                  */
+                LogRenderMode mode = LOG_RENDER_APPEND;
+                if (true_reset) mode = LOG_RENDER_REPLACE_RESET;
+                else if (tail_skip) mode = LOG_RENDER_REPLACE_TAIL;
                 if (text_len > 0) {
-                    convert_and_render_log(lv, text, text_len, !full_reload);
-                } else if (full_reload) {
-                    convert_and_render_log(lv, "", 0, false);
+                    convert_and_render_log(lv, text, text_len, mode);
+                } else if (true_reset) {
+                    convert_and_render_log(lv, "", 0, LOG_RENDER_REPLACE_RESET);
                 }
 
                 store_file_id(lv, &finfo);
@@ -821,7 +959,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                     DWORD tail_len = (valid_bytes >= LOG_TAIL_HASH_BYTES) ? LOG_TAIL_HASH_BYTES : (DWORD)valid_bytes;
                     lv->tail_hash = aria2_fnv1a_64(buf + (valid_bytes - tail_len), tail_len);
                     lv->tail_hash_len = tail_len;
-                } else if (full_reload) {
+                } else if (true_reset || tail_skip) {
                     lv->tail_hash = 0;
                     lv->tail_hash_len = 0;
                 }

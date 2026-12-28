@@ -44,16 +44,20 @@ typedef struct LogViewer {
     bool            have_file_id;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
+    /* Consecutive polls where an unconsumed UTF-8 tail at EOF made no progress
+       (0 = not stalled, saturates at 10). Purely observational: it never forces
+       partial UTF-8 sequences to render; incomplete tails stay at last_offset
+       until continuation bytes (or a following byte/newline) resolve them. */
     unsigned int    utf8_tail_stall_polls;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */
-    unsigned int    line_num;
+    unsigned int    line_num;    /* 下一条渲染行使用的显示行号：真重置归 1；突发 tail_skip 窗口滑动时不清零、继续递增 */
     unsigned int    line_count;  /* 控件内当前保留的逻辑行数（顶部裁剪后同步扣减） */
     bool            at_line_start;
     bool            has_real_content;
     bool            was_minimized;
     bool            needs_full_reload;
     bool            follow;      /* last rendered view was following the tail */
-    int             menu_file_state; /* -1 unknown, 0 missing, 1 present */
+    int             menu_file_state; /* -1 unknown; otherwise bit0=file_exists, bit1=has_real_content */
     RECT            last_rect;   /* session-only window geometry (never persisted) */
     bool            has_rect;
 } LogViewer;
