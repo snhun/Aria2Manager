@@ -835,7 +835,7 @@ static void test_rpc_secret_overflow_skips_rpc(void) {
     size_t plen = strlen(pfx);
     memcpy(conf, pfx, plen);
     memset(conf + plen, 'k', 300);
-    memcpy(conf + plen + 300, "\n", 2);
+    memcpy(conf + plen + 300, "\n", sizeof("\n")); /* newline + NUL terminator */
     setup_conf_text(conf, 1000);
     Aria2Proc ctx;
     CHECK(aria2_proc_init(&ctx));
@@ -1109,8 +1109,9 @@ static void test_oversized_conf_rejected(void) {
     size_t len = ARIA2_CONF_MAX_BYTES + 100;
     char *big = (char *)malloc(len + 1);
     CHECK(big != NULL);
-    memcpy(big, "enable-rpc=true\nrpc-listen-port=7000\n", 35);
-    memset(big + 35, '#', len - 35);
+    const char prefix[] = "enable-rpc=true\nrpc-listen-port=7000\n";
+    memcpy(big, prefix, sizeof(prefix) - 1);
+    memset(big + sizeof(prefix) - 1, '#', len - (sizeof(prefix) - 1));
     big[len] = '\0';
     put_vfile(L"C:\\app\\aria2.conf", big, len, 2000);
     free(big);
@@ -1171,7 +1172,8 @@ static void test_log_directory_paths_cleared(void) {
 static void test_session_pairing_matrix(void) {
     reset_mocks();
     setup_conf_text("enable-rpc=true\ninput-file=mylinks.txt\n", 1000);
-    put_vfile(L"C:\\app\\mylinks.txt", "https://example.com/a.zip\n", 28, 1000);
+    put_vfile(L"C:\\app\\mylinks.txt", "https://example.com/a.zip\n",
+              sizeof("https://example.com/a.zip\n") - 1, 1000);
     Aria2Proc ctx;
     CHECK(aria2_proc_init(&ctx));
     CHECK(ctx.save_session[0] == L'\0');
