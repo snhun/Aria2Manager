@@ -33,7 +33,9 @@ bool tracker_updater_matches_written_meta(const FILETIME *mtime, DWORD size_low,
 /* Take ownership of the sanitized tracker CSV produced by the completed worker (caller frees). */
 char *tracker_updater_take_pending_trackers(bool *out_conf_clean);
 
-/* Reap completed worker thread handle immediately upon WM_APP_TRACKERS_DONE */
+/* Non-blocking (0 ms) reap of a completed worker thread handle, called on WM_APP_TRACKERS_DONE
+ * and in the idle maintenance timer. Handles not yet exited are reaped by a later idle
+ * maintenance tick or the next start_async. */
 void tracker_updater_reap_thread(void);
 
 /* Abort any in-flight background tracker update cleanly on app exit/shutdown */

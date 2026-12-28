@@ -36,8 +36,8 @@ static const TrackerMirror kTrackerMirrors[] = {
 /* 单镜像与全局墙钟硬截止：防止缓慢滴漏响应无限占住 g_updating 锁死更新功能。 */
 #define TRACKER_MIRROR_DEADLINE_MS          15000ULL
 #define TRACKER_TOTAL_DEADLINE_MS           45000ULL
-/* 退出等待预算：UI 线程退出时最多等待 1 s，避免阻塞 Windows 5 s 关机窗口。 */
-#define TRACKER_CANCEL_WAIT_MS              1000UL
+/* 退出等待预算：UI 线程退出时最多等待 300 ms，避免阻塞 Windows 5 s 关机窗口。 */
+#define TRACKER_CANCEL_WAIT_MS              300UL
 /* 后台抓包与写配置仅需轻量栈空间，显式预约 256 KB 代替默认 1 MB 以降低虚拟内存占用。 */
 #define TRACKER_WORKER_STACK_BYTES          (256U * 1024U)
 #ifndef STACK_SIZE_PARAM_IS_A_RESERVATION

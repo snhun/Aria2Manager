@@ -60,8 +60,24 @@ static void schedule_idle_mem_trim(HWND hwnd) {
     SetTimer(hwnd, IDT_IDLE_MEM_TRIM, IDLE_MEM_TRIM_DELAY_MS, NULL);
 }
 
+static void show_conf_oversized_balloon(void) {
+    tray_show_balloon(&g_app.tray,
+                      i18n_tr(L"aria2.conf 超过 512KB 管理上限", L"aria2.conf Exceeds 512KB Limit"),
+                      i18n_tr(L"aria2c 虽可读取该文件，但管理器无法确认真实 RPC 参数；为避免退出时误杀丢会话，已拒绝托管启动。请将 aria2.conf 精简到 512KB 以下。",
+                              L"aria2c can read this file, but the manager cannot verify its real RPC settings, so managed start was refused to prevent session loss on exit. Reduce aria2.conf below 512KB."),
+                      true);
+}
+
 /* Retry with backoff after a failed start; report once the budget is exhausted. */
-static void schedule_start_retry_or_report(HWND hwnd) {
+static void schedule_start_retry_or_report(HWND hwnd, bool user_initiated) {
+    if (g_app.proc.conf_oversized) {
+        /* 超 512KB 在精简配置前重试毫无意义：不记失败退避、不挂退避定时器。 */
+        KillTimer(hwnd, IDT_RESTART_BACKOFF);
+        if (user_initiated) {
+            show_conf_oversized_balloon();
+        }
+        return;
+    }
     bool gave_up = false;
     DWORD retry_ms = aria2_proc_on_start_failed(&g_app.proc, &gave_up);
     if (retry_ms > 0) {
@@ -75,11 +91,11 @@ static void schedule_start_retry_or_report(HWND hwnd) {
     }
 }
 
-static void after_start_attempt(HWND hwnd, bool started) {
+static void after_start_attempt(HWND hwnd, bool started, bool user_initiated) {
     if (started) {
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
     } else {
-        schedule_start_retry_or_report(hwnd);
+        schedule_start_retry_or_report(hwnd, user_initiated);
     }
     tray_update_status(&g_app.tray, &g_app.proc);
     log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
@@ -93,6 +109,7 @@ static void handle_aria2_exited(HWND hwnd) {
     if (delay_ms > 0) {
         SetTimer(hwnd, IDT_RESTART_BACKOFF, delay_ms, NULL);
     } else {
+        KillTimer(hwnd, IDT_RESTART_BACKOFF);
         if (gave_up) {
             tray_show_balloon(&g_app.tray,
                               i18n_tr(L"Aria2 异常退出", L"Aria2 Stopped Unexpectedly"),
@@ -103,23 +120,34 @@ static void handle_aria2_exited(HWND hwnd) {
     }
 }
 
-static void handle_conf_changed(HWND hwnd) {
+static void refresh_conf_and_apply(HWND hwnd) {
     if (g_app.cleaned_up) return;
     /* 目录监听已确认 aria2.conf 发生写入，绕过 mtime+size 捷径直接按内容哈希核对。 */
+    unsigned int prev_gen = g_app.proc.conf_generation;
+    bool prev_oversized = g_app.proc.conf_oversized;
     aria2_proc_refresh_conf_force(&g_app.proc);
     /*
-     * A repaired config is exactly the case the give-up latch must not
-     * block. After ARIA2_RETRY_MAX_FAILURES failed starts the manager
-     * stops retrying until something re-arms it; editing aria2.conf is that
-     * something.
+     * Only a real content/existence change (conf_generation bump) may re-arm
+     * the retry backoff. A plain touch or a degraded-mode poll must never
+     * clear the circuit-breaker failures and cause a restart loop. Oversized
+     * refusal leaves failures==0, so shrinking below 512KB re-arms once too
+     * (never when manually stopped, never while still oversized).
      */
-    if (!aria2_proc_is_running(&g_app.proc) && aria2_proc_should_retry_on_conf_change(&g_app.proc)) {
+    if (g_app.proc.conf_generation != prev_gen &&
+        !g_app.proc.conf_oversized &&
+        !aria2_proc_is_running(&g_app.proc) &&
+        !aria2_proc_is_manual_stopped(&g_app.proc) &&
+        (aria2_proc_should_retry_on_conf_change(&g_app.proc) || prev_oversized)) {
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
-        after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
+        after_start_attempt(hwnd, aria2_proc_start(&g_app.proc), false);
     } else {
         tray_update_status(&g_app.tray, &g_app.proc);
         log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
     }
+}
+
+static void handle_conf_changed(HWND hwnd) {
+    refresh_conf_and_apply(hwnd);
 }
 
 /*
@@ -133,9 +161,6 @@ static void show_startup_notice_once(void) {
     g_app.startup_notice_shown = true;
 
     bool had_crash = crash_handler_has_previous_dump();
-    if (had_crash) {
-        crash_handler_mark_notified();
-    }
 
     const WCHAR *op_title = NULL;
     const WCHAR *op_msg = NULL;
@@ -143,6 +168,14 @@ static void show_startup_notice_once(void) {
         op_title = i18n_tr(L"未找到 aria2c.exe", L"aria2c.exe Not Found");
         op_msg = i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“启动 Aria2”。",
                          L"aria2c.exe is missing from the app folder. Place it next to this program and click Start Aria2.");
+    } else if (g_app.proc.conf_exists && g_app.proc.conf_oversized) {
+        op_title = i18n_tr(L"aria2.conf 超过 512KB 管理上限", L"aria2.conf Exceeds 512KB Limit");
+        op_msg = i18n_tr(L"aria2c 虽可读取该文件，但管理器无法确认真实 RPC 参数；为避免退出时误杀丢会话，已拒绝托管启动。请将 aria2.conf 精简到 512KB 以下。",
+                         L"aria2c can read this file, but the manager cannot verify its real RPC settings, so managed start was refused to prevent session loss on exit. Reduce aria2.conf below 512KB.");
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_secret_overflow) {
+        op_title = i18n_tr(L"rpc-secret 超出管理器长度上限", L"rpc-secret Too Long for Manager");
+        op_msg = i18n_tr(L"密钥超过 255 字节，管理器无法携带完整 token；退出时将跳过 RPC 直接结束进程，下载进度可能丢失。请将 rpc-secret 缩短到 255 字节以内。",
+                         L"The secret exceeds 255 bytes, so the manager cannot send a complete token. Exit skips RPC and terminates aria2c directly, risking download progress. Shorten rpc-secret to 255 bytes or fewer.");
     } else if (g_app.proc.conf_exists && g_app.proc.conf_has_invalid_option) {
         op_title = i18n_tr(L"aria2.conf 包含非法参数", L"Invalid Option in aria2.conf");
         op_msg = i18n_tr(L"检测到布尔值或 RPC 端口不符合 aria2 规范（布尔仅接受小写 true/false），请检查配置。",
@@ -200,10 +233,12 @@ static void set_efficiency_mode(bool enable) {
 
 /*
  * Shutdown order matters. Windows only allows a few seconds between
- * WM_ENDSESSION and the kill (HungAppTimeout, 5 s by default), and
- * aria2_proc_stop alone can spend ~2 s waiting for the session flush.
- * Signal the tracker worker first (non-blocking), flush aria2.session, then
- * join the worker and tear down local handles.
+ * WM_ENDSESSION and the kill (HungAppTimeout, 5 s by default).
+ * aria2_proc_cleanup bounds process stop under one monotonic budget
+ * (<= 2600 ms on shutdown, <= 1450 ms on manual exit). Signal the tracker
+ * worker first (non-blocking), cancel the directory watch with a bounded
+ * wait, flush aria2.session, then join the worker (<= 300 ms wait) and tear
+ * down local handles, leaving ample margin inside the 5 s window.
  */
 static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
@@ -211,12 +246,14 @@ static void cleanup_once(void) {
 
     set_efficiency_mode(false);
     tracker_updater_cancel_begin();
-    conf_watch_stop();                 /* O(1) handle close, zero blocking */
+    conf_watch_stop();                 /* bounded cancel: non-blocking normally, <= 1 s worst case */
 
     aria2_proc_cleanup(&g_app.proc);   /* critical: flush aria2.session */
 
-    tracker_updater_cancel();          /* join whatever is still running */
+    tracker_updater_cancel();          /* short join (<= 300 ms) of any still-running worker */
     log_viewer_close(&g_app.log_viewer);
+    /* 仅在正常退出清理完成后才抑制下次启动的崩溃提醒；进程再次崩溃退出则仍会提醒。 */
+    crash_handler_mark_notified();
     tray_cleanup(&g_app.tray);
 }
 
@@ -295,7 +332,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             char *clean_csv = tracker_updater_take_pending_trackers(&conf_clean);
             bool running = aria2_proc_is_running(&g_app.proc);
             bool applied = false;
-            if (clean_csv && running && g_app.proc.running_rpc_enabled && !g_app.proc.running_rpc_secure) {
+            if (clean_csv && running && g_app.proc.running_rpc_enabled && !g_app.proc.running_rpc_secure &&
+                !g_app.proc.running_rpc_secret_overflow) {
                 applied = aria2_rpc_update_trackers_cached(
                     g_app.proc.running_rpc_port, g_app.proc.running_rpc_secret, clean_csv);
             }
@@ -339,8 +377,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         } else {
             tray_show_balloon(&g_app.tray,
                               i18n_tr(L"BT Tracker 更新失败", L"BT Tracker Update Failed"),
-                              i18n_tr(L"请检查网络连接或确认同目录 aria2.conf 具有写入权限。",
-                                      L"Check your network connection or write permission for aria2.conf."),
+                              i18n_tr(L"请检查网络连接、文件写入权限，或确认 aria2.conf 为纯文本编码（不支持 UTF-16 或含 NUL 字节，请另存为 UTF-8 后重试）。",
+                                      L"Check network connectivity and file write permission, or verify aria2.conf is plain text (UTF-16 or embedded NUL bytes are unsupported; save as UTF-8 and retry)."),
                               true);
         }
         schedule_idle_mem_trim(hwnd);
@@ -353,12 +391,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             if (!g_app.cleaned_up &&
                 !aria2_proc_is_manual_stopped(&g_app.proc) &&
                 !aria2_proc_retry_gave_up(&g_app.proc)) {
-                after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
+                after_start_attempt(hwnd, aria2_proc_start(&g_app.proc), false);
             }
         } else if (wparam == IDT_IDLE_MEM_TRIM) {
             KillTimer(hwnd, wparam);
             if (!g_app.cleaned_up) {
-                /* Reap any worker thread handle whose 50 ms join raced on WM_APP_TRACKERS_DONE. */
+                conf_watch_on_idle_timer(hwnd);
+                /* Non-blocking 0 ms reap; a handle not yet exited is left to later maintenance or the next start. */
                 tracker_updater_reap_thread();
                 if (!g_app.tray.menu_open &&
                     !log_viewer_is_active(&g_app.log_viewer) &&
@@ -367,8 +406,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 }
             }
         } else if (wparam == IDT_CONF_DEBOUNCE) {
-            if (!g_app.cleaned_up && conf_watch_on_debounce_timer(hwnd)) {
-                handle_conf_changed(hwnd);
+            if (!g_app.cleaned_up) {
+                if (conf_watch_on_debounce_timer(hwnd)) {
+                    handle_conf_changed(hwnd);
+                } else if (conf_watch_take_degraded_poll()) {
+                    refresh_conf_and_apply(hwnd);
+                }
             }
         } else if (wparam == IDT_TRAY_RETRY) {
             if (g_app.cleaned_up) {
@@ -466,10 +509,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                                       true);
                     tray_update_status(&g_app.tray, &g_app.proc);
                 } else {
-                    after_start_attempt(hwnd, false);
+                    after_start_attempt(hwnd, false, true);
                 }
             } else {
-                after_start_attempt(hwnd, true);
+                after_start_attempt(hwnd, true, true);
             }
             break;
 
@@ -632,6 +675,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
     if (!mutex) {
         return 1;
     }
+    /* 互斥锁确认获得后、窗口/子进程创建前预热语言缓存，避免 static 懒加载竞争。 */
+    (void)i18n_is_zh();
 
     /* Process-wide hardening: fail fast on heap corruption and drop CWD from DLL search. */
     HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
@@ -685,7 +730,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
         ChangeWindowMessageFilterEx(hwnd, g_app.tray.taskbar_created_msg, MSGFLT_ALLOW, NULL);
     }
 
-    after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
+    after_start_attempt(hwnd, aria2_proc_start(&g_app.proc), false);
 
     if (tray_add_or_restore(&g_app.tray, &g_app.proc)) {
         show_startup_notice_once();
@@ -748,11 +793,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
             count, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait_rc == WAIT_FAILED) {
             /*
-             * 若目录变更句柄因可移动介质拔出或网络共享断开而失效，立即停止目录监听并
-             * 继续循环；若仍有子进程在监管中，绝不退入 WaitMessage() 以免漏掉退出事件。
+             * 若目录变更句柄因可移动介质拔出或网络共享断开而失效，交给 conf_watch
+             * 做非致命降级重连并继续循环；若仍有子进程在监管中，绝不退入
+             * WaitMessage() 以免漏掉退出事件。
              */
             if (conf_idx != (DWORD)-1 && WaitForSingleObject(handles[conf_idx], 0) == WAIT_FAILED) {
-                conf_watch_stop();
+                conf_watch_handle_broken(hwnd);
                 continue;
             }
             if (proc_idx != (DWORD)-1) {
