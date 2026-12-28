@@ -1,6 +1,9 @@
 name: Release Aria2Manager
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
@@ -27,17 +30,59 @@ on:
 permissions:
   contents: read
 
+# Manual release runs are globally serialized to protect tags/releases and --latest.
+# Push/PR runs queue per ref without cancelling in-progress runs, and never share
+# a concurrency group with release runs.
+concurrency:
+  group: aria2manager-${{ github.event_name == 'workflow_dispatch' && 'release' || github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: 规范化并校验版本号
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            raw="$INPUT_VERSION"
+            # Trim surrounding whitespace and strip at most one leading 'v'.
+            raw="${raw#"${raw%%[![:space:]]*}"}"
+            raw="${raw%"${raw##*[![:space:]]}"}"
+            ver="${raw#v}"
+          else
+            ver="0.0.0"
+          fi
+          if [[ ! "$ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid version '$ver': expected MAJOR.MINOR.PATCH (ASCII digits, no leading zeros)." >&2
+            exit 1
+          fi
+          IFS='.' read -r major minor patch <<< "$ver"
+          for part in "$major" "$minor" "$patch"; do
+            if [ "${#part}" -gt 5 ] || [ "$part" -gt 65535 ]; then
+              echo "Version component '$part' exceeds the 65535 limit of PE FILEVERSION." >&2
+              exit 1
+            fi
+          done
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
   unit-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: 单元测试
         run: |
           cmake -B build-tests -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-tests
-          ctest --test-dir build-tests --output-on-failure
+          ctest --test-dir build-tests --output-on-failure --no-tests=error
 
       - name: 单元测试（ASan/UBSan）
         run: |
@@ -46,28 +91,29 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
-            ctest --test-dir build-asan --output-on-failure
+            ctest --test-dir build-asan --output-on-failure --no-tests=error
 
   cross-compile:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: 安装 MinGW-w64
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: 交叉编译（零警告）
         run: |
-          cmake -B build-mingw -DCMAKE_BUILD_TYPE=Release -DAPP_VERSION=1.1.3 \
+          cmake -B build-mingw -DCMAKE_BUILD_TYPE=Release -DAPP_VERSION=${{ needs.prepare.outputs.version }} \
             -DCMAKE_SYSTEM_NAME=Windows \
             -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
             -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
-            -DCMAKE_C_FLAGS="-Werror" \
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Werror" \
             -DARIA2_BUILD_TESTS=OFF
           cmake --build build-mingw
 
   static-analysis:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: 静态分析
         run: |
           sudo apt-get update && sudo apt-get install -y cppcheck
@@ -79,28 +125,28 @@ jobs:
                    src/
 
   build-and-release:
-    needs: [unit-test, cross-compile, static-analysis]
+    needs: [prepare, unit-test, cross-compile, static-analysis]
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release && 'write' || 'read' }}
+    env:
+      CLEAN_VER: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: 编译与 Windows 单元测试（MSVC x64）
         shell: pwsh
         run: |
-          $ver = "${{ inputs.version }}".Trim().TrimStart('v')
-          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
-            throw "版本号格式错误：'$ver'（需要 MAJOR.MINOR.PATCH，如 1.1.3）"
-          }
-          "CLEAN_VER=$ver" >> $env:GITHUB_ENV
+          $ErrorActionPreference = 'stop'; $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:CLEAN_VER
           cmake -B build -A x64 -DAPP_VERSION="$ver" -DARIA2_BUILD_TESTS=ON
           cmake --build build --config Release --verbose
-          ctest --test-dir build -C Release --output-on-failure
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
       - name: 打包与校验和
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'stop'; $PSNativeCommandUseErrorActionPreference = $true
           $ver = $env:CLEAN_VER
           New-Item -ItemType Directory -Force -Path "dist\pkg" | Out-Null
           Copy-Item "build\Release\Aria2Manager.exe" "dist\Aria2Manager.exe"
@@ -119,7 +165,7 @@ jobs:
             -NoNewline -Encoding UTF8
 
       - name: 上传构建产物
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: Aria2Manager-v${{ env.CLEAN_VER }}-win64
           path: |
@@ -127,20 +173,13 @@ jobs:
             dist/Aria2Manager-v${{ env.CLEAN_VER }}-win64.zip
             dist/SHA256SUMS.txt
 
-      - name: 发布 Release
-        if: ${{ inputs.publish_release }}
+      - name: 生成 Release 说明
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
           EXTRA_NOTES: ${{ inputs.release_notes }}
-          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
-          BUILD_SHA: ${{ github.sha }}
         run: |
-          $ver = $env:CLEAN_VER
-          $tag = "v$ver"
-          $zipPath = "dist\Aria2Manager-v$ver-win64.zip"
-          $notesFile = "dist\release_notes.md"
-
+          $ErrorActionPreference = 'stop'; $PSNativeCommandUseErrorActionPreference = $true
           $readme = Get-Content "README.md" -Raw -Encoding UTF8
           $head = '## 中文介绍'
           $tail = '## English'
@@ -151,29 +190,205 @@ jobs:
           } else {
             $body = 'Aria2Manager：Windows 超轻量 Aria2 后台管理器（纯 C + Win32 API）。'
           }
-
           $extra = "$env:EXTRA_NOTES".Trim()
           if ($extra.Length -gt 0) {
             $body += "`n`n---`n`n" + $extra
           }
-          Set-Content -Path $notesFile -Value $body -Encoding UTF8
+          Set-Content -Path "dist\release_notes.md" -Value $body -Encoding UTF8
 
-          $null = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            if ($env:ALLOW_OVERWRITE -ne 'true') {
-              throw "Release $tag 已存在：默认禁止覆盖已发布资产（如需重传同一提交，请显式勾选 allow_overwrite）。"
-            }
-            git fetch --no-tags --depth=1 origin "refs/tags/${tag}:refs/tags/${tag}" 2>$null
-            $tagSha = (git rev-list -n 1 $tag 2>$null).Trim()
-            if ([string]::IsNullOrEmpty($tagSha) -or $tagSha -ne $env:BUILD_SHA) {
-              throw "拒绝覆盖：tag $tag 指向 '$tagSha'，与当前构建提交 '$($env:BUILD_SHA)' 不一致。"
-            }
-            gh release upload $tag "dist\Aria2Manager.exe" $zipPath "dist\SHA256SUMS.txt" --clobber
-            gh release edit $tag --title "Aria2Manager $tag" --notes-file $notesFile
-          } else {
-            gh release create $tag "dist\Aria2Manager.exe" $zipPath "dist\SHA256SUMS.txt" `
-              --target $env:BUILD_SHA `
-              --title "Aria2Manager $tag" `
-              --notes-file $notesFile `
-              --latest
+      - name: 发布 Release（校验 tag 溯源）
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite || false }}
+          BUILD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          tag="v$VERSION"
+          zip_path="dist/Aria2Manager-v${VERSION}-win64.zip"
+          notes_file="dist/release_notes.md"
+          assets=("dist/Aria2Manager.exe" "$zip_path" "dist/SHA256SUMS.txt")
+
+          # Resolve remote tag to a commit SHA (peeling annotated tags).
+          # Returns 0 and prints SHA if tag exists, 1 if tag is absent (HTTP 404),
+          # 2 on any other error (403 rate-limit, auth failure, network error, ...).
+          resolve_remote_tag() {
+            local err_file ref_info obj_type obj_sha peeled
+            err_file=$(mktemp)
+            if ! ref_info=$(gh api "repos/$REPO/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha' 2>"$err_file"); then
+              if grep -q 'HTTP 404' "$err_file"; then
+                rm -f "$err_file"
+                return 1
+              fi
+              echo "::error::Failed to query tag $tag (non-404 error):" >&2
+              cat "$err_file" >&2
+              rm -f "$err_file"
+              return 2
+            fi
+            rm -f "$err_file"
+            obj_type=${ref_info%% *}
+            obj_sha=${ref_info#* }
+            # Peel annotated tag objects down to the target commit (bounded loop).
+            local depth=0
+            while [ "$obj_type" = "tag" ]; do
+              depth=$((depth + 1))
+              if [ "$depth" -gt 5 ]; then
+                echo "::error::Too many nested annotated tags for $tag" >&2
+                return 2
+              fi
+              if ! peeled=$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.type + " " + .object.sha' 2>"$err_file"); then
+                echo "::error::Failed to peel annotated tag $tag ($obj_sha):" >&2
+                cat "$err_file" >&2
+                rm -f "$err_file"
+                return 2
+              fi
+              rm -f "$err_file"
+              obj_type=${peeled%% *}
+              obj_sha=${peeled#* }
+            done
+            if [ "$obj_type" != "commit" ]; then
+              echo "::error::Tag $tag resolves to unexpected object type '$obj_type'" >&2
+              return 2
+            fi
+            printf '%s\n' "$obj_sha"
+            return 0
           }
+
+          set +e
+          tag_sha=$(resolve_remote_tag)
+          tag_rc=$?
+          set -e
+          if [ "$tag_rc" -eq 2 ]; then
+            exit 1
+          fi
+
+          if [ "$tag_rc" -eq 0 ]; then
+            if [ "$tag_sha" != "$BUILD_SHA" ]; then
+              echo "::error::Tag $tag points to commit $tag_sha, which differs from build commit $BUILD_SHA. Refusing to publish binaries built from another commit (even with allow_overwrite=true)." >&2
+              exit 1
+            fi
+            echo "Remote tag $tag already points to build commit $BUILD_SHA."
+          else
+            echo "Remote tag $tag not found; pushing lightweight tag at $BUILD_SHA."
+            git tag -d "$tag" >/dev/null 2>&1 || true
+            git tag "$tag" "$BUILD_SHA"
+            if git push origin "refs/tags/$tag"; then
+              echo "Pushed tag $tag to origin."
+            else
+              echo "git push tag failed; checking whether a concurrent run created $tag..."
+              verified=false
+              tag_sha=""
+              for attempt in 1 2 3; do
+                set +e
+                tag_sha=$(resolve_remote_tag)
+                tag_rc=$?
+                set -e
+                if [ "$tag_rc" -eq 2 ]; then
+                  echo "::error::Failed to re-query remote tag after push race."
+                  exit 1
+                fi
+                if [ "$tag_rc" -eq 0 ] && [ "$tag_sha" = "$BUILD_SHA" ]; then
+                  verified=true
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$verified" != true ]; then
+                echo "::error::Tag push failed and remote tag $tag resolves to '$tag_sha' instead of '$BUILD_SHA'."
+                exit 1
+              fi
+              echo "Concurrently created tag $tag resolves to $BUILD_SHA; continuing."
+            fi
+          fi
+
+          # Probe Release existence, strictly distinguishing 404 from other failures.
+          rel_err=$(mktemp)
+          set +e
+          gh api "repos/$REPO/releases/tags/$tag" >/dev/null 2>"$rel_err"
+          rel_rc=$?
+          set -e
+          if [ "$rel_rc" -eq 0 ]; then
+            release_exists=true
+          elif grep -q 'HTTP 404' "$rel_err"; then
+            release_exists=false
+          else
+            echo "::error::Failed to query release $tag (non-404 error; refusing to create or overwrite):" >&2
+            cat "$rel_err" >&2
+            rm -f "$rel_err"
+            exit 1
+          fi
+          rm -f "$rel_err"
+
+          # Decide --latest by numeric semver comparison against remote latest release.
+          latest_args=(--latest=false)
+          latest_out=$(mktemp)
+          latest_err=$(mktemp)
+          set +e
+          gh api "repos/$REPO/releases/latest" --jq '.tag_name' >"$latest_out" 2>"$latest_err"
+          latest_rc=$?
+          set -e
+          if [ "$latest_rc" -ne 0 ]; then
+            if grep -q 'HTTP 404' "$latest_err"; then
+              latest_args=(--latest)
+            else
+              echo "::error::Failed to query latest release (non-404 error):" >&2
+              cat "$latest_err" >&2
+              rm -f "$latest_out" "$latest_err"
+              exit 1
+            fi
+          else
+            latest_tag=$(tr -d '[:space:]' <"$latest_out")
+            latest_ver=${latest_tag#v}
+            ver_ge() {
+              local IFS=.
+              local a=($1) b=($2) i x y
+              for i in 0 1 2; do
+                x="${a[$i]:-0}"
+                y="${b[$i]:-0}"
+                if (( 10#$x > 10#$y )); then return 0; fi
+                if (( 10#$x < 10#$y )); then return 1; fi
+              done
+              return 0
+            }
+            if [[ "$latest_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && ver_ge "$VERSION" "$latest_ver"; then
+              latest_args=(--latest)
+            else
+              echo "Version $VERSION is older than remote latest '$latest_tag'; using --latest=false." >&2
+              latest_args=(--latest=false)
+            fi
+          fi
+          rm -f "$latest_out" "$latest_err"
+
+          if [ "$release_exists" = true ]; then
+            if [ "$ALLOW_OVERWRITE" != "true" ]; then
+              echo "::error::Release $tag already exists and allow_overwrite is not enabled." >&2
+              exit 1
+            fi
+            # Tag commit == BUILD_SHA has already been verified above.
+            # set -e guarantees a failed upload aborts before gh release edit.
+            gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" --title "Aria2Manager $tag" --notes-file "$notes_file" "${latest_args[@]}"
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --verify-tag \
+              --title "Aria2Manager $tag" \
+              --notes-file "$notes_file" \
+              "${latest_args[@]}"
+          fi
+
+          # Verify all three expected assets are present on the Release.
+          assets_out=$(mktemp)
+          gh release view "$tag" --json assets --jq '.assets[].name' >"$assets_out"
+          for asset_name in "Aria2Manager.exe" "Aria2Manager-v${VERSION}-win64.zip" "SHA256SUMS.txt"; do
+            if ! grep -Fxq "$asset_name" "$assets_out"; then
+              echo "::error::Release $tag is missing expected asset '$asset_name' after publish." >&2
+              rm -f "$assets_out"
+              exit 1
+            fi
+          done
+          rm -f "$assets_out"
+          echo "Release $tag published and verified (assets present, tag -> $BUILD_SHA)."
