@@ -1,5 +1,6 @@
 #include "conf_text.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,7 @@ static unsigned char ascii_to_lower(unsigned char c) {
 /* Initial de-duplication capacity; the set doubles as the load factor rises. */
 #define TRACKER_HASH_SLOTS      1024U
 
-/* 长度受限的 UTF-8 BOM (EF BB BF) 检测，供配置解析与日志查看器共用。 */
+/* 长度受限的 UTF-8 BOM (EF BB BF) 检测，供 Tracker 清洗与日志查看器共用。 */
 bool aria2_has_utf8_bom(const char *s, size_t len) {
     return s && len >= 3 &&
            (unsigned char)s[0] == 0xEF &&
@@ -141,23 +142,21 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
     const char *end = (const char *)memchr(text, '\0', len);
     if (!end) end = text + len;
 
+    /* 上游 option_processing.cc 以 "rb" 读取且不做 BOM 剥离：文件首 BOM 会成为首行
+       键名前缀使其匹配不到已知键而被忽略（而非按剥除 BOM 后的键生效）。 */
     const char *p = text;
-    if (aria2_has_utf8_bom(text, (size_t)(end - text))) p += 3;
 
     char key[64];
     char val[ARIA2_CONF_PATH_MAX];
 
     while (p < end) {
-        /* 支持 CRLF、LF 及单独 CR 换行（与 aria2_update_conf_key_in_memory 口径一致）：
-           遇到 \r\n 作为一个换行整体跳过，单独 \r 或 \n 各自成一行结束。 */
-        const char *br = p;
-        while (br < end && *br != '\n' && *br != '\r') br++;
+        /* 与上游 std::getline(is, line) 一致只按 '\n' 切行：
+           CRLF 行尾紧邻的 '\r' 由 split_line_n_status 的 strip 字符集剥除；
+           行内裸 '\r' 保留在值中参与解析（如 CR-only 粘连导致布尔值非法）。 */
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *br = nl ? nl : end;
         size_t line_len = (size_t)(br - p);
-        const char *next = br;
-        if (next < end) {
-            if (*next == '\r' && next + 1 < end && next[1] == '\n') next += 2;
-            else next++;
-        }
+        const char *next = nl ? (nl + 1) : end;
 
         if (line_len >= ARIA2_CONF_LINE_MAX_BYTES) {
             p = next;
@@ -188,20 +187,26 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                     out->has_invalid_option = true;
                 }
             } else if (strcmp(key, "rpc-listen-port") == 0) {
-                bool port_ok = false;
-                if (val[0] >= '0' && val[0] <= '9') {
-                    char *num_end = NULL;
-                    long port = strtol(val, &num_end, 10);
-                    if (num_end && *num_end == '\0' && port > 0 && port <= 65535) {
-                        out->rpc_port = (int)port;
-                        port_ok = true;
-                    }
-                }
-                if (!port_ok) {
+                /* NumberOptionHandler(..., 1024, 65535)：strtol 支持前导 '+'（对齐上游 parseLong）。 */
+                char *num_end = NULL;
+                errno = 0;
+                long port = strtol(val, &num_end, 10);
+                if (errno != ERANGE && num_end != val && *num_end == '\0' &&
+                    port >= 1024L && port <= 65535L) {
+                    out->rpc_port = (int)port;
+                } else {
                     out->has_invalid_option = true;
                 }
             } else if (strcmp(key, "rpc-secret") == 0) {
-                out->rpc_secret_overflow = !copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
+                if (val[0] == '\0') {
+                    /* setAllowEmpty(false)：上游遇到空 rpc-secret 立即抛异常退出，
+                       即使后续行有好密钥也救不回来，因此 has_invalid_option 粘性保持 true。 */
+                    out->has_invalid_option = true;
+                    out->rpc_secret[0] = '\0';
+                    out->rpc_secret_overflow = false;
+                } else {
+                    out->rpc_secret_overflow = !copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
+                }
             } else if (strcmp(key, "log") == 0) {
                 out->has_log_key = true;
                 if (val[0] != '\0' && strcmp(val, "-") != 0) {
@@ -570,80 +575,76 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     size_t key_len = strlen(key);
     size_t val_len = strlen(new_value);
     size_t out_pos = 0;
-    size_t bom_len = 0;
     out_buf[0] = '\0';
 
-    /* 检测原文件首处换行风格（CRLF / LF / 单独 CR），无换行时默认 Windows CRLF。 */
+    /* 检测原文件首处换行风格（CRLF / LF），绝不选择单独 CR；无 '\n' 时默认 CRLF。 */
     const char *eol = "\r\n";
     size_t eol_len = 2;
     for (const char *q = conf_text; *q; ++q) {
-        if (*q == '\r') {
-            if (q[1] == '\n') {
+        if (*q == '\n') {
+            if (q > conf_text && q[-1] == '\r') {
                 eol = "\r\n";
                 eol_len = 2;
             } else {
-                eol = "\r";
+                eol = "\n";
                 eol_len = 1;
             }
-            break;
-        }
-        if (*q == '\n') {
-            eol = "\n";
-            eol_len = 1;
             break;
         }
     }
 
     const char *p = conf_text;
+    /* 跳过输入 BOM 以便首行键正常匹配合并，但不向输出写 BOM（落盘规范化为无 BOM UTF-8）。 */
     /* 短路求值确保在 0/1/2 字节短串上不会越过 '\0' 越界读取。 */
     if ((unsigned char)p[0] == 0xEF &&
         (unsigned char)p[1] == 0xBB &&
         (unsigned char)p[2] == 0xBF) {
-        if (!append_bytes(out_buf, &out_pos, out_cap, p, 3)) return (size_t)-1;
-        bom_len = 3;
         p += 3;
     }
 
     bool replaced = false;
     while (*p) {
         const char *q = p;
-        while (*q && *q != '\n' && *q != '\r') q++;
-        size_t body_len = (size_t)(q - p);
-        const char *line_eol = "";
-        size_t line_eol_len = 0;
-        if (*q == '\r') {
-            if (q[1] == '\n') {
+        while (*q && *q != '\n') q++;
+        const char *next = (*q == '\n') ? (q + 1) : q;
+        size_t raw_body_len = (size_t)(q - p);
+        size_t body_len = raw_body_len;
+        const char *line_eol = eol;
+        size_t line_eol_len = eol_len;
+        if (*q == '\n') {
+            if (body_len > 0 && p[body_len - 1] == '\r') {
+                /* CRLF：行体不含末尾 CR，写出的行尾恰好一个 \r\n（不产生 \r\r\n）。 */
+                body_len--;
                 line_eol = "\r\n";
                 line_eol_len = 2;
             } else {
-                line_eol = "\r";
+                line_eol = "\n";
                 line_eol_len = 1;
             }
-        } else if (*q == '\n') {
-            line_eol = "\n";
-            line_eol_len = 1;
+        } else if (body_len > 0 && p[body_len - 1] == '\r') {
+            /* EOF 行无 '\n' 但末尾残留裸 '\r'：剥除该残留 CR，统一以合法 EOL 收尾。 */
+            body_len--;
         }
-        size_t full_len = body_len + line_eol_len;
 
         if (line_matches_key(p, body_len, key, key_len)) {
             if (!replaced) {
                 if (!append_bytes(out_buf, &out_pos, out_cap, key, key_len)) return (size_t)-1;
                 if (!append_bytes(out_buf, &out_pos, out_cap, "=", 1)) return (size_t)-1;
                 if (!append_bytes(out_buf, &out_pos, out_cap, new_value, val_len)) return (size_t)-1;
-                if (line_eol_len > 0) {
-                    if (!append_bytes(out_buf, &out_pos, out_cap, line_eol, line_eol_len)) return (size_t)-1;
-                }
+                if (!append_bytes(out_buf, &out_pos, out_cap, line_eol, line_eol_len)) return (size_t)-1;
                 replaced = true;
             }
         } else {
-            if (!append_bytes(out_buf, &out_pos, out_cap, p, full_len)) return (size_t)-1;
+            /* 非目标行：行内裸 '\r' 作为行内字节原样保留，行尾统一为合法 CRLF/LF。 */
+            if (!append_bytes(out_buf, &out_pos, out_cap, p, body_len)) return (size_t)-1;
+            if (!append_bytes(out_buf, &out_pos, out_cap, line_eol, line_eol_len)) return (size_t)-1;
         }
 
-        p += full_len;
+        p = next;
     }
 
     if (!replaced) {
-        if (out_pos > bom_len && out_buf[out_pos - 1] != '\n' && out_buf[out_pos - 1] != '\r') {
+        if (out_pos > 0 && out_buf[out_pos - 1] != '\n') {
             if (!append_bytes(out_buf, &out_pos, out_cap, eol, eol_len)) return (size_t)-1;
         }
         if (!append_bytes(out_buf, &out_pos, out_cap, key, key_len)) return (size_t)-1;

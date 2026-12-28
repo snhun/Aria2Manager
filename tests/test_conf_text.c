@@ -81,12 +81,23 @@ static void test_tracker_sanitizer_and_conf_updater(void) {
     const char *conf_bom = "\xEF\xBB\xBF" "bt-tracker=udp://old:80\r\ndir=D:/Downloads\r\n";
     size_t len3 = aria2_update_conf_key_in_memory(conf_bom, "bt-tracker", "udp://new:80", out, sizeof(out));
     assert(len3 != (size_t)-1);
-    assert(strcmp(out, "\xEF\xBB\xBF" "bt-tracker=udp://new:80\r\ndir=D:/Downloads\r\n") == 0);
+    /* 重写器不输出 BOM：定位首行时跳过输入 BOM 合并替换键，落盘为无 BOM UTF-8。 */
+    assert(strcmp(out, "bt-tracker=udp://new:80\r\ndir=D:/Downloads\r\n") == 0);
 
     const char *conf_bom_only = "\xEF\xBB\xBF";
     size_t len4 = aria2_update_conf_key_in_memory(conf_bom_only, "bt-tracker", "udp://new:80", out, sizeof(out));
     assert(len4 != (size_t)-1);
-    assert(strcmp(out, "\xEF\xBB\xBF" "bt-tracker=udp://new:80\r\n") == 0);
+    assert(strcmp(out, "bt-tracker=udp://new:80\r\n") == 0);
+
+    /* 上述 raw 首行带 BOM 的注释文本：Tracker 清洗器仍剥 BOM 去注释（count==3 已在上方验证）；
+       而 aria2.conf 解析器不剥 BOM，首行 BOM 粘在 '#' 前不会误解析其中的 URL 或置 invalid。 */
+    {
+        Aria2ConfSettings st;
+        aria2_conf_parse_settings(raw, strlen(raw), true, &st);
+        assert(!st.has_invalid_option);
+        assert(st.rpc_secret[0] == '\0');
+        assert(strcmp(st.download_dir, "") == 0);
+    }
 }
 
 static void test_path_normalization(void) {
@@ -188,11 +199,18 @@ static void test_conf_updater_edge_cases(void) {
     len = aria2_update_conf_key_in_memory(conf, "", "udp://a:80", out, sizeof(out));
     assert(len == (size_t)-1);
 
-    /* CR-only line endings must not swallow subsequent keys. */
+    /* CR-only 文件只按 '\n' 视为一行：bt-tracker 是该行键名，替换整行后以合法 CRLF 收尾。 */
     const char *conf_cr = "bt-tracker=udp://old:80\rdir=D:/dl\r";
     len = aria2_update_conf_key_in_memory(conf_cr, "bt-tracker", "udp://new:80", out, sizeof(out));
     assert(len != (size_t)-1);
-    assert(strcmp(out, "bt-tracker=udp://new:80\rdir=D:/dl\r") == 0);
+    assert(strcmp(out, "bt-tracker=udp://new:80\r\n") == 0);
+
+    /* CR-only 非目标行：行内裸 '\r' 原样保留在行文本内，行尾与追加键统一用 CRLF（无 \r\r\n）。 */
+    const char *conf_cr_non_target = "dir=D:/dl\renable-rpc=true\r";
+    len = aria2_update_conf_key_in_memory(conf_cr_non_target, "bt-tracker", "udp://a:80", out, sizeof(out));
+    assert(len != (size_t)-1);
+    assert(strcmp(out, "dir=D:/dl\renable-rpc=true\r\nbt-tracker=udp://a:80\r\n") == 0);
+    assert(strstr(out, "\r\r\n") == NULL);
 
     /* Reject CR/LF in key or new_value to prevent config line injection. */
     assert(aria2_update_conf_key_in_memory(conf, "bt-tracker\n", "udp://a:80", out, sizeof(out)) == (size_t)-1);
@@ -236,10 +254,10 @@ static void test_bom_short_buffers(void) {
     assert(aria2_update_conf_key_in_memory(two_bytes, "bt-tracker", "udp://a:80", out, sizeof(out)) != (size_t)-1);
     assert((unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBB);
 
-    /* A complete BOM is still recognised and preserved exactly once. */
+    /* A complete BOM is skipped when matching line 1, and omitted from output (no BOM written). */
     assert(aria2_update_conf_key_in_memory("\xEF\xBB\xBF" "dir=D:/x\r\n", "bt-tracker", "udp://a:80",
                                            out, sizeof(out)) != (size_t)-1);
-    assert(strcmp(out, "\xEF\xBB\xBF" "dir=D:/x\r\nbt-tracker=udp://a:80\r\n") == 0);
+    assert(strcmp(out, "dir=D:/x\r\nbt-tracker=udp://a:80\r\n") == 0);
 
     /* aria2_conf_parse_settings handles short buffers and BOMs safely. */
     aria2_conf_parse_settings("", 0, true, &st);
@@ -250,7 +268,8 @@ static void test_bom_short_buffers(void) {
     assert(st.download_dir[0] == '\0');
     const char *bom_dir = "\xEF\xBB\xBF" "dir=D:/x";
     aria2_conf_parse_settings(bom_dir, strlen(bom_dir), true, &st);
-    assert(strcmp(st.download_dir, "D:/x") == 0);
+    /* 上游不剥 BOM：BOM 粘在首键名 'dir' 前导致该键不被识别（不会读到 "D:/x"）。 */
+    assert(st.download_dir[0] == '\0');
 
     /* And the tracker sanitiser, which is the only length-based caller. */
     assert(aria2_sanitize_trackers("\xEF", 1, out, sizeof(out)) == 0);
@@ -464,22 +483,143 @@ static void test_conf_line_length_and_bom_and_cr(void) {
     assert(!st.rpc_enabled);
     assert(strcmp(st.download_dir, "D:/base") == 0);
 
-    /* 文件首 BOM 仍正常剥离（首行有效）。 */
+    /* 文件首 BOM 不剥离：首行 enable-rpc 键名带 BOM 前缀而匹配不到，与上游忽略首键一致。 */
     const char *top_bom = "\xEF\xBB\xBF" "enable-rpc=true\n";
     aria2_conf_parse_settings(top_bom, strlen(top_bom), true, &st);
-    assert(st.rpc_enabled);
+    assert(!st.rpc_enabled);
+    assert(!st.has_invalid_option);
 
-    /* CR-only 与混合换行：解析器与重写器口径一致。 */
+    /* CR-only 换行：上游只按 '\n' 切行，整段是一行，值内嵌 '\r' 使布尔值非法。 */
     const char *cr_only = "enable-rpc=false\renable-rpc=true\r";
     aria2_conf_parse_settings(cr_only, strlen(cr_only), true, &st);
+    assert(!st.rpc_enabled);
+    assert(st.has_invalid_option);
+
+    /* 混合换行中第一行含裸 CR 粘连：rpc-listen-port 值非纯数字判非法，第二行 dir 正常解析。 */
+    const char *mixed = "rpc-listen-port=6801\renable-rpc=false\r\ndir=D:/cr\n";
+    aria2_conf_parse_settings(mixed, strlen(mixed), true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+    assert(!st.rpc_enabled);
+    assert(strcmp(st.download_dir, "D:/cr") == 0);
+}
+
+static void test_upstream_bom_secret_port_alignment(void) {
+    Aria2ConfSettings st;
+    char out[1024];
+
+    /* 首行 BOM + enable-rpc=true：管理器与上游 k2p 一致忽略首行键，不置 invalid。 */
+    const char *bom_rpc = "\xEF\xBB\xBF" "enable-rpc=true\nrpc-listen-port=7000\n";
+    aria2_conf_parse_settings(bom_rpc, strlen(bom_rpc), true, &st);
+    assert(!st.rpc_enabled);
+    assert(!st.has_invalid_option);
+    assert(st.rpc_port == 7000);
+
+    /* 重写器清除输入 BOM：重写后首行键不再粘 BOM，重新解析与上游一致可识别 enable-rpc。 */
+    const char *bom_first_other = "\xEF\xBB\xBF" "enable-rpc=true\r\ndir=D:/d\r\n";
+    size_t olen = aria2_update_conf_key_in_memory(bom_first_other, "bt-tracker", "udp://t:1",
+                                                  out, sizeof(out));
+    assert(olen != (size_t)-1 && olen > 0);
+    assert(!aria2_has_utf8_bom(out, olen));
+    assert(memcmp(out, "\xEF\xBB\xBF", 3) != 0);
+    aria2_conf_parse_settings(out, olen, true, &st);
     assert(st.rpc_enabled);
     assert(!st.has_invalid_option);
 
-    const char *mixed = "rpc-listen-port=6801\renable-rpc=false\r\ndir=D:/cr\n";
-    aria2_conf_parse_settings(mixed, strlen(mixed), true, &st);
-    assert(st.rpc_port == 6801);
+    /* BOM 在 # 注释行首行：无害、不误判 invalid，后续行正常解析。 */
+    const char *bom_comment = "\xEF\xBB\xBF" "# comment http://ignored.example/announce\n"
+                              "# another = ignored\nenable-rpc=true\n";
+    aria2_conf_parse_settings(bom_comment, strlen(bom_comment), true, &st);
+    assert(st.rpc_enabled);
+    assert(!st.has_invalid_option);
+    assert(st.download_dir[0] == '\0');
+
+    /* CR-only 输入 has_invalid_option=true；重写输出无裸 CR 行分隔（无 \r\r\n，行尾均为 \r\n）。 */
+    const char *cr_only = "enable-rpc=true\rrpc-listen-port=7001\r";
+    aria2_conf_parse_settings(cr_only, strlen(cr_only), true, &st);
+    assert(st.has_invalid_option);
     assert(!st.rpc_enabled);
-    assert(strcmp(st.download_dir, "D:/cr") == 0);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+
+    olen = aria2_update_conf_key_in_memory(cr_only, "bt-tracker", "udp://t:1", out, sizeof(out));
+    assert(olen != (size_t)-1 && olen > 0);
+    assert(strstr(out, "\r\r\n") == NULL);
+    assert(out[olen - 1] == '\n' && out[olen - 2] == '\r');
+    /* 输出中每个 '\n' 前恰有一个 '\r'（行尾恰一个 CRLF），追加的 bt-tracker 独占一行。 */
+    for (size_t i = 0; i < olen; ++i) {
+        if (out[i] == '\n') {
+            assert(i > 0 && out[i - 1] == '\r');
+        }
+    }
+    assert(strstr(out, "\nbt-tracker=udp://t:1\r\n") != NULL);
+
+    /* CR-only 目标键被替换时，残留裸 '\r' 一并规范为合法 EOL，输出不含任何裸 '\r'。 */
+    olen = aria2_update_conf_key_in_memory("enable-rpc=true\r", "enable-rpc", "false",
+                                           out, sizeof(out));
+    assert(olen != (size_t)-1);
+    assert(strcmp(out, "enable-rpc=false\r\n") == 0);
+
+    /* CRLF / LF 混合正常解析与重写：各行保留自身 EOL，追加行沿用首个 EOL 风格。 */
+    const char *mixed_lf_crlf = "enable-rpc=true\r\nrpc-listen-port=7002\ndir=D:/m\r\n";
+    aria2_conf_parse_settings(mixed_lf_crlf, strlen(mixed_lf_crlf), true, &st);
+    assert(st.rpc_enabled && st.rpc_port == 7002 && !st.has_invalid_option);
+    assert(strcmp(st.download_dir, "D:/m") == 0);
+    olen = aria2_update_conf_key_in_memory(mixed_lf_crlf, "bt-tracker", "udp://m:1", out, sizeof(out));
+    assert(olen != (size_t)-1);
+    assert(strcmp(out, "enable-rpc=true\r\nrpc-listen-port=7002\ndir=D:/m\r\nbt-tracker=udp://m:1\r\n") == 0);
+
+    /* 空 rpc-secret：与 setAllowEmpty(false) 对齐置粘性 invalid，后续好密钥不能救回。 */
+    aria2_conf_parse_settings("rpc-secret=\n", strlen("rpc-secret=\n"), true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_secret[0] == '\0');
+    assert(!st.rpc_secret_overflow);
+
+    aria2_conf_parse_settings("rpc-secret=\nrpc-secret=goodtok\n",
+                              strlen("rpc-secret=\nrpc-secret=goodtok\n"), true, &st);
+    assert(st.has_invalid_option);
+    assert(strcmp(st.rpc_secret, "goodtok") == 0);
+    assert(!st.rpc_secret_overflow);
+
+    /* 空 rpc-secret 的粘性 invalid 不被后续超长 secret overflow 覆盖或清除。 */
+    char bigsec[600];
+    const char *sec_prefix = "rpc-secret=\nrpc-secret=";
+    size_t sec_pre_len = strlen(sec_prefix);
+    memcpy(bigsec, sec_prefix, sec_pre_len);
+    memset(bigsec + sec_pre_len, 'k', 256);
+    bigsec[sec_pre_len + 256] = '\n';
+    aria2_conf_parse_settings(bigsec, sec_pre_len + 256 + 1, true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_secret_overflow);
+    assert(st.rpc_secret[0] == '\0');
+
+    /* rpc-listen-port：1024–65535 合法，支持前导 '+'，非法值保持默认端口且置 invalid。 */
+    struct { const char *val; bool ok; int port; } pcases[] = {
+        {"1023", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"1024", true, 1024},
+        {"65535", true, 65535},
+        {"65536", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"+6800", true, 6800},
+        {"-6800", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"6800x", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"80", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"0", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+        {"99999999999999999999999", false, ARIA2_CONF_DEFAULT_RPC_PORT},
+    };
+    for (size_t i = 0; i < sizeof(pcases) / sizeof(pcases[0]); ++i) {
+        char line[128];
+        int n = snprintf(line, sizeof(line), "rpc-listen-port=%s\n", pcases[i].val);
+        assert(n > 0);
+        aria2_conf_parse_settings(line, (size_t)n, true, &st);
+        assert(st.has_invalid_option == !pcases[i].ok);
+        assert(st.rpc_port == pcases[i].port);
+    }
+
+    /* 端口非法的 invalid 标志同样具有粘性：后续合法端口只更新 rpc_port 不复位 invalid。 */
+    aria2_conf_parse_settings("rpc-listen-port=80\nrpc-listen-port=7000\n",
+                              strlen("rpc-listen-port=80\nrpc-listen-port=7000\n"), true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_port == 7000);
 }
 
 static void test_parse_settings(void) {
@@ -551,7 +691,8 @@ static void test_parse_settings(void) {
     assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
     const char *signed_port = "rpc-listen-port=+6801\r\n";
     aria2_conf_parse_settings(signed_port, strlen(signed_port), true, &st);
-    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+    assert(st.rpc_port == 6801);
+    assert(!st.has_invalid_option);
     const char *spaced_port = "rpc-listen-port=\" 6801\"\r\n";
     aria2_conf_parse_settings(spaced_port, strlen(spaced_port), true, &st);
     assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
@@ -670,6 +811,7 @@ int main(void) {
     test_aria2_upstream_semantics();
     test_rpc_secret_overflow_flag();
     test_conf_line_length_and_bom_and_cr();
+    test_upstream_bom_secret_port_alignment();
     test_parse_settings();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;

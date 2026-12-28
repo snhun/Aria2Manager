@@ -17,7 +17,7 @@ extern "C" {
  *   1. 「解码文本」：按与 aria2 上游 OptionParser / prefs.cc 一致的精确规则，
  *      把字节流里的 key=value 解析为结构化字段（本模块负责）；
  *   2. 「落盘解析」：把相对路径拼到程序所在目录（由 aria2_proc.c 负责）。
- * 拆开之后，长行、UTF-8 BOM、重复键、超长值、Tracker 去重等最容易藏 Bug 的
+ * 拆开之后，长行、UTF-8 BOM 首键忽略（对齐上游）、重复键、超长值、Tracker 去重等最容易藏 Bug 的
  * 文本边界逻辑，无需 Windows 环境即可在 Linux CI 中通过 ASan/UBSan 彻底验证。
  */
 
@@ -44,7 +44,7 @@ typedef struct Aria2ConfSettings {
     bool has_log_level;                       /* 配置中是否显式指定了 log-level= */
     bool has_input_file_key;                  /* 配置中是否出现过 input-file= 键 */
     bool has_save_session_key;                /* 配置中是否出现过 save-session= 键 */
-    bool has_invalid_option;                  /* 是否检测到 aria2 会拒绝的非法布尔/端口值 */
+    bool has_invalid_option;                  /* 是否检测到 aria2 会拒绝的非法布尔/端口值或空 rpc-secret */
     char log_path[ARIA2_CONF_PATH_MAX];       /* 配置原文，可能为相对路径 */
     char download_dir[ARIA2_CONF_PATH_MAX];
     char input_file[ARIA2_CONF_PATH_MAX];
@@ -69,12 +69,18 @@ uint64_t aria2_fnv1a_64(const char *data, size_t len);
  *
  * 与 aria2 上游一致的解析规则：
  *   - 键名精确区分大小写（与 prefs.cc 的 std::map 保持一致）；
- *   - 支持 CRLF、LF 与单独 CR 三种换行符（与内存重写器一致）；
- *   - 仅文件开头剥离一次 UTF-8 BOM，非首行行首的 U+FEFF 属于键名一部分（与上游一致）；
+ *   - 支持 CRLF 与 LF 换行，只按 '\n' 切行（与上游 std::getline 一致）；行内裸 '\r'
+ *     不另起新行而是保留在键值文本中参与解析（CRLF 行尾 '\r' 由首尾空白剥除）；
+ *   - 不剥离 UTF-8 BOM（与上游 "rb" 原样读入一致）：首行带 BOM 时 BOM 成为首键名前缀，
+ *     使首键匹配不到已知键而被忽略（不置 has_invalid_option）；
  *   - 仅剥离首尾空白字符（' ', '\t', '\r', '\n'），绝不剥离外层双引号；
  *   - 布尔选项（enable-rpc / rpc-secure / rpc-allow-origin-all）为 OPT_ARG，
  *     仅接受精确小写 "true"、"false" 或空值（空值按 true 处理），其余值标记
  *     has_invalid_option=true；
+ *   - rpc-listen-port 合法区间为 1024–65535（支持前导 '+' 如 +6800），越界或畸形值
+ *     置 has_invalid_option=true 且不写入 rpc_port；
+ *   - rpc-secret 空值（rpc-secret=）与上游 setAllowEmpty(false) 一致置粘性
+ *     has_invalid_option=true（后续非空 rpc-secret 可更新 rpc_secret 值但不复位该标志）；
  *   - 同名键后出现者覆盖前者；超过字段容量的值直接丢弃（绝不静默截断）；
  *     其中 rpc-secret 值超过 ARIA2_CONF_SECRET_MAX-1 被丢弃时置 rpc_secret_overflow=true、
  *     rpc_secret[0]='\0'（不置 has_invalid_option），后续较短 rpc-secret 覆盖会复位该标志；
@@ -92,7 +98,8 @@ void aria2_normalize_win_path(char *path);
  * 允许 out_buf == raw 原地清洗（输出长度严格不大于已扫描的输入前缀），避免双份大缓冲。 */
 size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, size_t out_cap);
 
-/* 在内存中替换或追加 `key=new_value`（精确匹配键名，保留原文件 BOM 与换行符风格，清理重复同名键）。 */
+/* 在内存中替换或追加 `key=new_value`（精确匹配键名，清理重复同名键；不写出输入 BOM，
+ * 输出规范化为无 BOM UTF-8；只按 '\n' 分行并保留 CRLF/LF 风格，绝不产出单独 CR 换行）。 */
 size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
                                        const char *new_value, char *out_buf, size_t out_cap);
 
