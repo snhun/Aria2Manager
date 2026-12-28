@@ -79,9 +79,14 @@ static bool copy_field(char *dst, size_t cap, const char *src) {
  * Internal line splitter matching aria2's OptionParser.cc (util::divide with
  * DEFAULT_STRIP_CHARSET = "\r\n\t ", no quote stripping):
  *   1  - valid key=value copied into out_key / out_val
- *   0  - blank, comment, malformed, or key exceeds key_cap
+ *        (or bare non-empty key without '=' -> value is "", matching util::divide)
+ *   0  - blank, comment, empty stripped key, or key exceeds key_cap
  *  -1  - valid key copied into out_key, but value exceeds val_cap
  */
+static bool is_conf_strip_char(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 static int split_line_n_status(const char *line, size_t line_len,
                                char *out_key, size_t key_cap,
                                char *out_val, size_t val_cap) {
@@ -89,15 +94,12 @@ static int split_line_n_status(const char *line, size_t line_len,
 
     const char *end = line + line_len;
 
-    while (line < end && (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n')) line++;
+    while (line < end && is_conf_strip_char(*line)) line++;
     if (line >= end || *line == '#') return 0;
 
     const char *eq = (const char *)memchr(line, '=', (size_t)(end - line));
-    if (!eq) return 0;
-
-    const char *key_end = eq;
-    while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t' ||
-                              key_end[-1] == '\r' || key_end[-1] == '\n')) {
+    const char *key_end = eq ? eq : end;
+    while (key_end > line && is_conf_strip_char(key_end[-1])) {
         key_end--;
     }
 
@@ -108,12 +110,18 @@ static int split_line_n_status(const char *line, size_t line_len,
     memcpy(out_key, line, key_len);
     out_key[key_len] = '\0';
 
+    if (!eq) {
+        /* 上游 util::divide 无 '=' 时返回 stripped 非空键名与空值 ""：
+           裸布尔键（OPT_ARG）按空值置 true，裸 rpc-port/rpc-secret 因空值非法而拒绝。 */
+        out_val[0] = '\0';
+        return 1;
+    }
+
     const char *val = eq + 1;
-    while (val < end && (*val == ' ' || *val == '\t' || *val == '\r' || *val == '\n')) val++;
+    while (val < end && is_conf_strip_char(*val)) val++;
 
     const char *val_end = end;
-    while (val_end > val && (val_end[-1] == '\r' || val_end[-1] == '\n' ||
-                             val_end[-1] == ' ' || val_end[-1] == '\t')) {
+    while (val_end > val && is_conf_strip_char(val_end[-1])) {
         val_end--;
     }
 
@@ -187,11 +195,18 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
                     out->has_invalid_option = true;
                 }
             } else if (strcmp(key, "rpc-listen-port") == 0) {
-                /* NumberOptionHandler(..., 1024, 65535)：strtol 支持前导 '+'（对齐上游 parseLong）。 */
+                /* NumberOptionHandler(..., 1024, 65535)：strtol 支持前导 '+'（对齐上游 parseLong），
+                   数字后允许任意 isspace（空格、\t、\n、\r、\v、\f）直到结尾。 */
                 char *num_end = NULL;
                 errno = 0;
                 long port = strtol(val, &num_end, 10);
-                if (errno != ERANGE && num_end != val && *num_end == '\0' &&
+                if (num_end) {
+                    while (*num_end == ' ' || *num_end == '\t' || *num_end == '\r' ||
+                           *num_end == '\n' || *num_end == '\v' || *num_end == '\f') {
+                        num_end++;
+                    }
+                }
+                if (errno != ERANGE && num_end && num_end != val && *num_end == '\0' &&
                     port >= 1024L && port <= 65535L) {
                     out->rpc_port = (int)port;
                 } else {
@@ -539,21 +554,23 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
 }
 
 static bool line_matches_key(const char *line, size_t line_len, const char *key, size_t key_len) {
-    size_t i = 0;
-    while (i < line_len && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i >= line_len || line[i] == '#') return false;
+    /* 与解析器 / util::divide 共用同一键名 strip 字符集 "\r\n\t "，首 '=' 切键名（无 '=' 用整行）；
+       避免 'bt-tracker\r=...' 或 '\rbt-tracker=...' 漏判导致旧键残留覆盖新值。 */
+    size_t start = 0;
+    while (start < line_len && is_conf_strip_char(line[start])) start++;
+    if (start >= line_len || line[start] == '#') return false;
 
-    size_t key_start = i;
-    while (i < line_len && line[i] != '=' && line[i] != '\r' && line[i] != '\n') i++;
-    if (i >= line_len || line[i] != '=') return false;
-
-    size_t key_end = i;
-    while (key_end > key_start && (line[key_end - 1] == ' ' || line[key_end - 1] == '\t')) {
-        key_end--;
+    size_t key_end = line_len;
+    for (size_t i = start; i < line_len; ++i) {
+        if (line[i] == '=') {
+            key_end = i;
+            break;
+        }
     }
+    while (key_end > start && is_conf_strip_char(line[key_end - 1])) key_end--;
 
-    if (key_end - key_start != key_len) return false;
-    return memcmp(line + key_start, key, key_len) == 0;
+    if (key_end - start != key_len) return false;
+    return memcmp(line + start, key, key_len) == 0;
 }
 
 static bool append_bytes(char *dst, size_t *pos, size_t cap, const char *src, size_t len) {
@@ -594,11 +611,12 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     }
 
     const char *p = conf_text;
-    /* 跳过输入 BOM 以便首行键正常匹配合并，但不向输出写 BOM（落盘规范化为无 BOM UTF-8）。 */
+    /* 循环跳过开头连续全部 UTF-8 BOM 以便首行键正常匹配合并，但不向输出写 BOM
+       （即使输入双 BOM，落盘也规范化为无 BOM UTF-8）。 */
     /* 短路求值确保在 0/1/2 字节短串上不会越过 '\0' 越界读取。 */
-    if ((unsigned char)p[0] == 0xEF &&
-        (unsigned char)p[1] == 0xBB &&
-        (unsigned char)p[2] == 0xBF) {
+    while ((unsigned char)p[0] == 0xEF &&
+           (unsigned char)p[1] == 0xBB &&
+           (unsigned char)p[2] == 0xBF) {
         p += 3;
     }
 

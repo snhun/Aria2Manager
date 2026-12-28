@@ -74,11 +74,15 @@ uint64_t aria2_fnv1a_64(const char *data, size_t len);
  *   - 不剥离 UTF-8 BOM（与上游 "rb" 原样读入一致）：首行带 BOM 时 BOM 成为首键名前缀，
  *     使首键匹配不到已知键而被忽略（不置 has_invalid_option）；
  *   - 仅剥离首尾空白字符（' ', '\t', '\r', '\n'），绝不剥离外层双引号；
+ *   - 无 '=' 的非空非注释裸键行与上游 util::divide 一致：键名为 strip 后整行、值为空串 ""
+ *     交给对应选项处理（如裸 enable-rpc 同 enable-rpc= 置 true，裸 rpc-listen-port 与裸
+ *     rpc-secret 因空值被拒置 has_invalid_option=true；空 stripped 键跳过）；
  *   - 布尔选项（enable-rpc / rpc-secure / rpc-allow-origin-all）为 OPT_ARG，
  *     仅接受精确小写 "true"、"false" 或空值（空值按 true 处理），其余值标记
  *     has_invalid_option=true；
- *   - rpc-listen-port 合法区间为 1024–65535（支持前导 '+' 如 +6800），越界或畸形值
- *     置 has_invalid_option=true 且不写入 rpc_port；
+ *   - rpc-listen-port 合法区间为 1024–65535（支持前导 '+' 如 +6800，数字后允许
+ *     isspace 空白如 ' '、'\t'、'\v'、'\f' 至行尾），越界或畸形值置 has_invalid_option=true
+ *     且不写入 rpc_port；
  *   - rpc-secret 空值（rpc-secret=）与上游 setAllowEmpty(false) 一致置粘性
  *     has_invalid_option=true（后续非空 rpc-secret 可更新 rpc_secret 值但不复位该标志）；
  *   - 同名键后出现者覆盖前者；超过字段容量的值直接丢弃（绝不静默截断）；

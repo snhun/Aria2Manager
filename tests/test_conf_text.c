@@ -787,6 +787,97 @@ static void test_parse_settings(void) {
     assert(ARIA2_CONF_LINE_MAX_BYTES == 65536);
 }
 
+static void test_bare_keys_ws_and_rewriter_strip(void) {
+    Aria2ConfSettings st;
+    char out[1024];
+
+    /* 无 '=' 裸键行：上游 util::divide 返回 stripped 键名与空值 ""，交 handler 处理。 */
+    aria2_conf_parse_settings("rpc-listen-port\n", strlen("rpc-listen-port\n"), true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+
+    aria2_conf_parse_settings("rpc-listen-port", strlen("rpc-listen-port"), true, &st);
+    assert(st.has_invalid_option);
+
+    aria2_conf_parse_settings("rpc-listen-port\t\r\n", strlen("rpc-listen-port\t\r\n"), true, &st);
+    assert(st.has_invalid_option);
+
+    aria2_conf_parse_settings("rpc-secret\n", strlen("rpc-secret\n"), true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_secret[0] == '\0');
+
+    aria2_conf_parse_settings("rpc-secret=goodtok\nrpc-secret\n",
+                              strlen("rpc-secret=goodtok\nrpc-secret\n"), true, &st);
+    assert(st.has_invalid_option);
+    assert(st.rpc_secret[0] == '\0');
+
+    /* 裸 enable-rpc 与 enable-rpc=（OPT_ARG 空值）均置 true 且不置 invalid。 */
+    aria2_conf_parse_settings("enable-rpc\n", strlen("enable-rpc\n"), true, &st);
+    assert(st.rpc_enabled && !st.has_invalid_option);
+
+    aria2_conf_parse_settings("enable-rpc=false\nenable-rpc\n",
+                              strlen("enable-rpc=false\nenable-rpc\n"), true, &st);
+    assert(st.rpc_enabled && !st.has_invalid_option);
+
+    aria2_conf_parse_settings("enable-rpc=\n", strlen("enable-rpc=\n"), true, &st);
+    assert(st.rpc_enabled && !st.has_invalid_option);
+
+    aria2_conf_parse_settings("rpc-secure\nrpc-allow-origin-all\n",
+                              strlen("rpc-secure\nrpc-allow-origin-all\n"), true, &st);
+    assert(st.rpc_secure && st.rpc_allow_origin_all && !st.has_invalid_option);
+
+    /* 空 stripped 键（空行、纯空白行、'=value'）跳过；未知裸键与注释行不误伤。 */
+    aria2_conf_parse_settings("\n   \n\t\r \n=value\n   =value2\n unknown-bare \n  #comment enable-rpc=true\n",
+                              strlen("\n   \n\t\r \n=value\n   =value2\n unknown-bare \n  #comment enable-rpc=true\n"),
+                              true, &st);
+    assert(!st.has_invalid_option);
+    assert(!st.rpc_enabled);
+
+    /* 端口尾部允许 isspace 全集（\v \f 空格 tab 等），但非空白杂质仍拒绝。 */
+    const char *ok_ports[] = {
+        "rpc-listen-port=6800\v\n",
+        "rpc-listen-port=6800\f\n",
+        "rpc-listen-port=6800 \v \f\t\r\n",
+        "rpc-listen-port=\v6800\n",
+        "rpc-listen-port=+6800\f\n",
+    };
+    for (size_t i = 0; i < sizeof(ok_ports) / sizeof(ok_ports[0]); ++i) {
+        aria2_conf_parse_settings(ok_ports[i], strlen(ok_ports[i]), true, &st);
+        assert(!st.has_invalid_option);
+        assert(st.rpc_port == 6800);
+    }
+    aria2_conf_parse_settings("rpc-listen-port=6800\vx\n", strlen("rpc-listen-port=6800\vx\n"), true, &st);
+    assert(st.has_invalid_option);
+    aria2_conf_parse_settings("rpc-listen-port=6800x\n", strlen("rpc-listen-port=6800x\n"), true, &st);
+    assert(st.has_invalid_option);
+
+    /* 重写器键名 strip 与 divide 对齐：键名首尾的 '\r' / '\t' 不再漏判残留旧键。 */
+    size_t n1 = aria2_update_conf_key_in_memory("bt-tracker=first\nbt-tracker\r=second\n",
+                                                "bt-tracker", "udp://new:80", out, sizeof(out));
+    assert(n1 != (size_t)-1);
+    assert(strcmp(out, "bt-tracker=udp://new:80\n") == 0);
+
+    size_t n2 = aria2_update_conf_key_in_memory("bt-tracker=first\n\rbt-tracker=second\n",
+                                                "bt-tracker", "udp://new:80", out, sizeof(out));
+    assert(n2 != (size_t)-1);
+    assert(strcmp(out, "bt-tracker=udp://new:80\n") == 0);
+    assert(strstr(out, "second") == NULL);
+
+    /* 连续多个 BOM：重写输出开头绝不残留任何 BOM，回读首行键正常识别。 */
+    const char *double_bom = "\xEF\xBB\xBF\xEF\xBB\xBF" "bt-tracker=old\nenable-rpc=true\n";
+    size_t nb = aria2_update_conf_key_in_memory(double_bom, "bt-tracker", "udp://new:80", out, sizeof(out));
+    assert(nb != (size_t)-1 && nb > 0);
+    assert(!aria2_has_utf8_bom(out, nb));
+    assert(strcmp(out, "bt-tracker=udp://new:80\nenable-rpc=true\n") == 0);
+    aria2_conf_parse_settings(out, nb, true, &st);
+    assert(st.rpc_enabled && !st.has_invalid_option);
+
+    const char *triple_bom = "\xEF\xBB\xBF\xEF\xBB\xBF\xEF\xBB\xBF" "dir=D:/x\n";
+    nb = aria2_update_conf_key_in_memory(triple_bom, "bt-tracker", "udp://new:80", out, sizeof(out));
+    assert(nb != (size_t)-1 && !aria2_has_utf8_bom(out, nb));
+    assert(strcmp(out, "dir=D:/x\nbt-tracker=udp://new:80\n") == 0);
+}
+
 int main(void) {
     test_path_normalization();
     test_fnv1a_64();
@@ -813,6 +904,7 @@ int main(void) {
     test_conf_line_length_and_bom_and_cr();
     test_upstream_bom_secret_port_alignment();
     test_parse_settings();
+    test_bare_keys_ws_and_rewriter_strip();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;
 }
