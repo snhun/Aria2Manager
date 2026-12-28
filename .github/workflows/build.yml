@@ -181,22 +181,59 @@ jobs:
         shell: pwsh
         env:
           EXTRA_NOTES: ${{ inputs.release_notes }}
+          BUILD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'stop'; $PSNativeCommandUseErrorActionPreference = $true
           $readme = Get-Content "README.md" -Raw -Encoding UTF8
-          $head = '## 中文介绍'
-          $tail = '## English'
-          $start = $readme.IndexOf($head)
-          $end = $readme.IndexOf($tail)
-          if ($start -ge 0 -and $end -gt $start) {
-            $body = $readme.Substring($start + $head.Length, $end - $start - $head.Length).Trim()
-          } else {
-            $body = 'Aria2Manager：Windows 超轻量 Aria2 后台管理器（纯 C + Win32 API）。'
+          $startMark = '<!-- release-notes:start -->'
+          $endMark = '<!-- release-notes:end -->'
+          $startIdx = $readme.IndexOf($startMark)
+          $endIdx = $readme.IndexOf($endMark)
+          if ($startIdx -lt 0 -or $endIdx -lt 0 -or $endIdx -le $startIdx) {
+            throw "README.md 缺少有效的 release-notes 标记（$startMark / $endMark）或顺序错误，拒绝发布兜底说明。"
           }
+          $snippetStart = $startIdx + $startMark.Length
+          $snippet = $readme.Substring($snippetStart, $endIdx - $snippetStart).Trim()
+          if ($snippet.Length -eq 0) {
+            throw "README.md 的 release-notes 标记块内容为空。"
+          }
+
+          $exeItem = Get-Item "dist\Aria2Manager.exe" -ErrorAction Stop
+          $exeKiB = [math]::Round($exeItem.Length / 1KB, 1)
+          $zipName = "Aria2Manager-v$env:VERSION-win64.zip"
+          if (-not (Test-Path "dist\SHA256SUMS.txt" -PathType Leaf)) {
+            throw "缺少 dist\SHA256SUMS.txt，拒绝生成校验页脚。"
+          }
+          if (-not (Test-Path "dist\$zipName" -PathType Leaf)) {
+            throw "缺少压缩包 dist\$zipName，拒绝生成发布说明。"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:BUILD_SHA) -or $env:BUILD_SHA.Length -lt 12) {
+            throw "BUILD_SHA 无效（长度需 ≥12）。"
+          }
+          $shortSha = $env:BUILD_SHA.Substring(0, 12)
+
           $extra = "$env:EXTRA_NOTES".Trim()
+          $sections = @()
           if ($extra.Length -gt 0) {
-            $body += "`n`n---`n`n" + $extra
+            $sections += "## 更新内容`n`n$extra"
           }
+          $sections += $snippet
+
+          $footer = @'
+          ## 产物与校验
+
+          - **下载选择**：`Aria2Manager.exe`（单文件主程序）或完整压缩包 `Aria2Manager-v__VER__-win64.zip`（含 `aria2.conf.example`、README 与 LICENSE）；校验清单见 `SHA256SUMS.txt`。
+          - **链接与体积**：MSVC `/MT` 静态链接 CRT，零 `VCRUNTIME140.dll` 依赖，本包 EXE 实际大小 **__SIZE__ KiB**（较动态 CRT 版本略大，换来干净系统免安装运行库直接运行）。
+          - **构建溯源**：提交 [`__SHA__`](__URL__)（tag `v__VER__`）。
+          - **SHA-256 校验**：Windows 可运行 `certutil -hashfile Aria2Manager.exe SHA256`，将输出与 `SHA256SUMS.txt` 中 `Aria2Manager.exe` 一行比对。
+          '@
+          $footer = $footer.Trim()
+          $footer = $footer.Replace('__VER__', "$env:VERSION").Replace('__SIZE__', "$exeKiB").Replace('__SHA__', $shortSha).Replace('__URL__', "https://github.com/$env:REPO/commit/$env:BUILD_SHA")
+          $sections += $footer
+
+          $body = $sections -join "`n`n"
           Set-Content -Path "dist\release_notes.md" -Value $body -Encoding UTF8
 
       - name: 发布 Release（校验 tag 溯源）
