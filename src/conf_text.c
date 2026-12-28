@@ -1,9 +1,20 @@
 #include "conf_text.h"
 
-#include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool ascii_is_alpha(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static bool ascii_is_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static unsigned char ascii_to_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
 
 /* Initial de-duplication capacity; the set doubles as the load factor rises. */
 #define TRACKER_HASH_SLOTS      1024U
@@ -16,13 +27,40 @@ bool aria2_has_utf8_bom(const char *s, size_t len) {
            (unsigned char)s[2] == 0xBF;
 }
 
-/* Case-insensitive key compare lives in aria2_conf_key_equals() below; the
-   boolean parser reuses it instead of keeping a second copy of the same loop. */
-static bool parse_conf_bool(const char *val, bool default_val) {
-    if (!val || !*val) return default_val;
-    if (aria2_conf_key_equals(val, "true") || strcmp(val, "1") == 0) return true;
-    if (aria2_conf_key_equals(val, "false") || strcmp(val, "0") == 0) return false;
-    return default_val;
+uint64_t aria2_fnv1a_64(const char *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!data) return h;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (unsigned char)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * 与 aria2 上游 OptionHandlerImpl.cc 的 BooleanOptionHandler::parseArg 一致：
+ *   - 仅接受精确小写 "true" / "false"；
+ *   - 对于 OPT_ARG 选项（enable-rpc / rpc-secure / rpc-allow-origin-all），空值按 true 处理；
+ *   - 其余值（如 "TRUE"、"1"、"0"、"yes"）在 aria2 启动时会直接抛异常终止，返回 false 交由调用方标记非法配置。
+ */
+static bool parse_conf_bool_strict(const char *val, bool opt_arg_empty_true, bool *out_val) {
+    if (!val || !out_val) return false;
+    if (val[0] == '\0') {
+        if (opt_arg_empty_true) {
+            *out_val = true;
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(val, "true") == 0) {
+        *out_val = true;
+        return true;
+    }
+    if (strcmp(val, "false") == 0) {
+        *out_val = false;
+        return true;
+    }
+    return false;
 }
 
 /* Copy only when it fits, NUL included. Returns false on a would-be truncation. */
@@ -37,7 +75,8 @@ static bool copy_field(char *dst, size_t cap, const char *src) {
 }
 
 /*
- * Internal line splitter returning:
+ * Internal line splitter matching aria2's OptionParser.cc (util::divide with
+ * DEFAULT_STRIP_CHARSET = "\r\n\t ", no quote stripping):
  *   1  - valid key=value copied into out_key / out_val
  *   0  - blank, comment, malformed, or key exceeds key_cap
  *  -1  - valid key copied into out_key, but value exceeds val_cap
@@ -50,19 +89,19 @@ static int split_line_n_status(const char *line, size_t line_len,
     const char *end = line + line_len;
     if (aria2_has_utf8_bom(line, line_len)) line += 3;
 
-    while (line < end && (*line == ' ' || *line == '\t')) line++;
+    while (line < end && (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n')) line++;
     if (line >= end || *line == '#') return 0;
 
     const char *eq = (const char *)memchr(line, '=', (size_t)(end - line));
     if (!eq) return 0;
 
     const char *key_end = eq;
-    while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
+    while (key_end > line && (key_end[-1] == ' ' || key_end[-1] == '\t' ||
+                              key_end[-1] == '\r' || key_end[-1] == '\n')) {
+        key_end--;
+    }
 
     size_t key_len = (size_t)(key_end - line);
-    /* cppcheck claims this is always true; it is not - "=value" reaches here
-       with key_end == line, and that must be rejected. Pinned by the edge-case
-       test in tests/test_conf_text.c. */
     // cppcheck-suppress knownConditionTrueFalse
     if (key_len == 0 || key_len + 1 > key_cap) return 0;
 
@@ -70,19 +109,11 @@ static int split_line_n_status(const char *line, size_t line_len,
     out_key[key_len] = '\0';
 
     const char *val = eq + 1;
-    while (val < end && (*val == ' ' || *val == '\t')) val++;
+    while (val < end && (*val == ' ' || *val == '\t' || *val == '\r' || *val == '\n')) val++;
 
     const char *val_end = end;
     while (val_end > val && (val_end[-1] == '\r' || val_end[-1] == '\n' ||
                              val_end[-1] == ' ' || val_end[-1] == '\t')) {
-        val_end--;
-    }
-
-    /* Same false positive: a bare `dir="` (one quote character) must keep its
-       quote, which is exactly what the >= 2 test decides. */
-    // cppcheck-suppress knownConditionTrueFalse
-    if (val_end - val >= 2 && val[0] == '"' && val_end[-1] == '"') {
-        val++;
         val_end--;
     }
 
@@ -106,8 +137,7 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
     /*
      * The scan is bounded by `len`, but also stops at the first NUL: a read may
      * return more bytes than the text it contains (embedded NULs, a sparse tail),
-     * and nothing past one is configuration. This is what the previous
-     * strchr-based parser did implicitly.
+     * and nothing past one is configuration.
      */
     const char *end = (const char *)memchr(text, '\0', len);
     if (!end) end = text + len;
@@ -118,18 +148,11 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
     char key[64];
     char val[ARIA2_CONF_PATH_MAX];
 
-    /*
-     * The input is read-only: every field is copied out of the caller's buffer,
-     * never rewritten in it. A line is processed through its length alone, so
-     * the scan works on any slice of a larger read and needs no NUL terminator.
-     */
     while (p < end) {
         const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
         size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
 
         if (line_len >= ARIA2_CONF_LINE_MAX_BYTES) {
-            /* Longer than any line worth parsing: skip it whole instead of
-               handing the splitter a truncated key/value pair. */
             if (!nl) break;
             p = nl + 1;
             continue;
@@ -137,45 +160,67 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
 
         int split_rc = split_line_n_status(p, line_len, key, sizeof(key), val, sizeof(val));
         if (split_rc == 1) {
-            if (aria2_conf_key_equals(key, "enable-rpc")) {
-                out->rpc_enabled = parse_conf_bool(val, out->rpc_enabled);
-            } else if (aria2_conf_key_equals(key, "rpc-secure")) {
-                out->rpc_secure = parse_conf_bool(val, out->rpc_secure);
-            } else if (aria2_conf_key_equals(key, "rpc-listen-port")) {
+            if (strcmp(key, "enable-rpc") == 0) {
+                bool parsed = false;
+                if (parse_conf_bool_strict(val, true, &parsed)) {
+                    out->rpc_enabled = parsed;
+                } else {
+                    out->has_invalid_option = true;
+                }
+            } else if (strcmp(key, "rpc-secure") == 0) {
+                bool parsed = false;
+                if (parse_conf_bool_strict(val, true, &parsed)) {
+                    out->rpc_secure = parsed;
+                } else {
+                    out->has_invalid_option = true;
+                }
+            } else if (strcmp(key, "rpc-allow-origin-all") == 0) {
+                bool parsed = false;
+                if (parse_conf_bool_strict(val, true, &parsed)) {
+                    out->rpc_allow_origin_all = parsed;
+                } else {
+                    out->has_invalid_option = true;
+                }
+            } else if (strcmp(key, "rpc-listen-port") == 0) {
+                bool port_ok = false;
                 if (val[0] >= '0' && val[0] <= '9') {
                     char *num_end = NULL;
                     long port = strtol(val, &num_end, 10);
                     if (num_end && *num_end == '\0' && port > 0 && port <= 65535) {
                         out->rpc_port = (int)port;
+                        port_ok = true;
                     }
                 }
-            } else if (aria2_conf_key_equals(key, "rpc-secret")) {
-                /*
-                 * A secret that does not fit is worse than none: every RPC call
-                 * would authenticate with a truncated token and fail. Drop it
-                 * instead of silently sending a half-copied token.
-                 */
+                if (!port_ok) {
+                    out->has_invalid_option = true;
+                }
+            } else if (strcmp(key, "rpc-secret") == 0) {
                 copy_field(out->rpc_secret, sizeof(out->rpc_secret), val);
-            } else if (aria2_conf_key_equals(key, "log")) {
+            } else if (strcmp(key, "log") == 0) {
+                out->has_log_key = true;
                 if (val[0] != '\0' && strcmp(val, "-") != 0) {
                     out->has_log = copy_field(out->log_path, sizeof(out->log_path), val);
                 } else {
                     out->has_log = false;
                     out->log_path[0] = '\0';
                 }
-            } else if (aria2_conf_key_equals(key, "dir")) {
+            } else if (strcmp(key, "log-level") == 0) {
+                out->has_log_level = (val[0] != '\0');
+            } else if (strcmp(key, "dir") == 0) {
                 if (val[0] != '\0') {
                     copy_field(out->download_dir, sizeof(out->download_dir), val);
                 } else {
                     out->download_dir[0] = '\0';
                 }
-            } else if (aria2_conf_key_equals(key, "input-file")) {
+            } else if (strcmp(key, "input-file") == 0) {
+                out->has_input_file_key = true;
                 if (val[0] != '\0') {
                     copy_field(out->input_file, sizeof(out->input_file), val);
                 } else {
                     out->input_file[0] = '\0';
                 }
-            } else if (aria2_conf_key_equals(key, "save-session")) {
+            } else if (strcmp(key, "save-session") == 0) {
+                out->has_save_session_key = true;
                 if (val[0] != '\0') {
                     copy_field(out->save_session, sizeof(out->save_session), val);
                 } else {
@@ -185,16 +230,22 @@ void aria2_conf_parse_settings(const char *text, size_t len, bool conf_exists,
         } else if (split_rc < 0) {
             /* An oversized later occurrence still overrides and drops an earlier
                value, matching the shorter-overflow behaviour of copy_field(). */
-            if (aria2_conf_key_equals(key, "rpc-secret")) {
+            if (strcmp(key, "enable-rpc") == 0 || strcmp(key, "rpc-secure") == 0 ||
+                strcmp(key, "rpc-allow-origin-all") == 0 || strcmp(key, "rpc-listen-port") == 0) {
+                out->has_invalid_option = true;
+            } else if (strcmp(key, "rpc-secret") == 0) {
                 out->rpc_secret[0] = '\0';
-            } else if (aria2_conf_key_equals(key, "log")) {
+            } else if (strcmp(key, "log") == 0) {
+                out->has_log_key = true;
                 out->has_log = false;
                 out->log_path[0] = '\0';
-            } else if (aria2_conf_key_equals(key, "dir")) {
+            } else if (strcmp(key, "dir") == 0) {
                 out->download_dir[0] = '\0';
-            } else if (aria2_conf_key_equals(key, "input-file")) {
+            } else if (strcmp(key, "input-file") == 0) {
+                out->has_input_file_key = true;
                 out->input_file[0] = '\0';
-            } else if (aria2_conf_key_equals(key, "save-session")) {
+            } else if (strcmp(key, "save-session") == 0) {
+                out->has_save_session_key = true;
                 out->save_session[0] = '\0';
             }
         }
@@ -226,7 +277,7 @@ void aria2_normalize_win_path(char *path) {
     while (lead < len && path[lead] == '\\') {
         lead++;
     }
-    if (lead > 0 && lead + 1 < len && isalpha((unsigned char)path[lead]) && path[lead + 1] == ':') {
+    if (lead > 0 && lead + 1 < len && ascii_is_alpha((unsigned char)path[lead]) && path[lead + 1] == ':') {
         memmove(path, path + lead, len - lead + 1);
         len -= lead;
     }
@@ -251,35 +302,11 @@ void aria2_normalize_win_path(char *path) {
     path[write_idx] = '\0';
 
     while (write_idx > 1 && path[write_idx - 1] == '\\') {
-        if (write_idx == 3 && isalpha((unsigned char)path[0]) && path[1] == ':') {
+        if (write_idx == 3 && ascii_is_alpha((unsigned char)path[0]) && path[1] == ':') {
             break;
         }
         path[--write_idx] = '\0';
     }
-}
-
-bool aria2_conf_split_line_n(const char *line, size_t line_len,
-                             char *out_key, size_t key_cap,
-                             char *out_val, size_t val_cap) {
-    return split_line_n_status(line, line_len, out_key, key_cap, out_val, val_cap) == 1;
-}
-
-bool aria2_conf_split_line(const char *line, char *out_key, size_t key_cap,
-                           char *out_val, size_t val_cap) {
-    if (!line) return false;
-    return aria2_conf_split_line_n(line, strlen(line), out_key, key_cap, out_val, val_cap);
-}
-
-bool aria2_conf_key_equals(const char *key, const char *name) {
-    if (!key || !name) return false;
-    while (*key != '\0' && *name != '\0') {
-        if (tolower((unsigned char)*key) != tolower((unsigned char)*name)) {
-            return false;
-        }
-        ++key;
-        ++name;
-    }
-    return *key == '\0' && *name == '\0';
 }
 
 static bool is_bt_tracker_scheme(const char *s, size_t len) {
@@ -290,7 +317,7 @@ static bool is_bt_tracker_scheme(const char *s, size_t len) {
         if (len != rlen) continue;
         bool match = true;
         for (size_t k = 0; k < rlen; ++k) {
-            if (tolower((unsigned char)s[k]) != (unsigned char)ref[k]) {
+            if (ascii_to_lower((unsigned char)s[k]) != (unsigned char)ref[k]) {
                 match = false;
                 break;
             }
@@ -329,15 +356,6 @@ static bool is_valid_tracker_token(const char *tok, size_t tok_len) {
     return true;
 }
 
-static uint32_t fnv1a_32(const char *data, size_t len) {
-    uint32_t h = 2166136261U;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (unsigned char)data[i];
-        h *= 16777619U;
-    }
-    return h;
-}
-
 static bool tracker_already_present_linear(const char *out_buf, size_t out_len, const char *tok, size_t tok_len) {
     size_t pos = 0;
     while (pos < out_len) {
@@ -357,17 +375,6 @@ typedef struct TrackerSlot {
     uint32_t len;
 } TrackerSlot;
 
-/*
- * Open-addressing set used to de-duplicate the tracker list in one pass.
- *
- * It starts at TRACKER_HASH_SLOTS and doubles when the load factor reaches 3/4,
- * so a list of a few hundred entries (what the upstream source ships today)
- * stays at 1024 slots, while a pathological multi-thousand-entry feed keeps O(1)
- * probing instead of collapsing into the O(n^2) linear rescan the previous
- * fixed-size table fell back to (measured: 0.07 ms at 768 entries, 73.9 ms at
- * 6000). If growth ever fails the set is abandoned and the caller degrades to a
- * linear scan, which is slower but still correct.
- */
 typedef struct TrackerTable {
     TrackerSlot *slots;
     size_t       nslots;   /* always a power of two */
@@ -392,7 +399,7 @@ static void tracker_table_free(TrackerTable *tbl) {
 static size_t tracker_table_probe(const TrackerTable *tbl, const char *out_buf,
                                   const char *tok, size_t tok_len, bool *found) {
     const size_t mask = tbl->nslots - 1;
-    size_t s = (size_t)fnv1a_32(tok, tok_len) & mask;
+    size_t s = (size_t)aria2_fnv1a_64(tok, tok_len) & mask;
     for (;;) {
         if (tbl->slots[s].len == 0) {
             *found = false;
@@ -416,7 +423,7 @@ static bool tracker_table_grow(TrackerTable *tbl, const char *out_buf) {
     const size_t mask = new_n - 1;
     for (size_t i = 0; i < tbl->nslots; ++i) {
         if (tbl->slots[i].len == 0) continue;
-        size_t s = (size_t)fnv1a_32(out_buf + tbl->slots[i].off, tbl->slots[i].len) & mask;
+        size_t s = (size_t)aria2_fnv1a_64(out_buf + tbl->slots[i].off, tbl->slots[i].len) & mask;
         while (fresh[s].len != 0) {
             s = (s + 1) & mask;
         }
@@ -446,7 +453,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
             if (c == '\r' || c == '\n') {
                 at_line_start = true;
                 i++;
-            } else if (c == ',' || isspace(c)) {
+            } else if (c == ',' || ascii_is_space(c)) {
                 i++;
             } else if (at_line_start && c == '#') {
                 while (i < raw_len && raw[i] != '\n') i++;
@@ -458,7 +465,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
 
         at_line_start = false;
         size_t start = i;
-        while (i < raw_len && raw[i] != ',' && !isspace((unsigned char)raw[i])) {
+        while (i < raw_len && raw[i] != ',' && !ascii_is_space((unsigned char)raw[i])) {
             i++;
         }
         size_t tok_len = i - start;
@@ -493,7 +500,6 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
 
         if (have_table) {
             if (tok_off > UINT32_MAX || tok_len > UINT32_MAX) {
-                /* Cannot be addressed by the table: fall back for the rest. */
                 tracker_table_free(&tbl);
                 have_table = false;
             } else {
@@ -532,12 +538,7 @@ static bool line_matches_key(const char *line, size_t line_len, const char *key,
     }
 
     if (key_end - key_start != key_len) return false;
-    for (size_t k = 0; k < key_len; ++k) {
-        if (tolower((unsigned char)line[key_start + k]) != tolower((unsigned char)key[k])) {
-            return false;
-        }
-    }
-    return true;
+    return memcmp(line + key_start, key, key_len) == 0;
 }
 
 static bool append_bytes(char *dst, size_t *pos, size_t cap, const char *src, size_t len) {

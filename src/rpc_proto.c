@@ -1,7 +1,6 @@
 #include "rpc_proto.h"
 #include "conf_text.h"
 
-#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,15 +12,68 @@
 #define RPC_PROTO_SNPRINTF snprintf
 #endif
 
-/* 大小写不敏感的前缀匹配（替代非标准的 _strnicmp，保持模块纯 C11 可移植）。 */
+static unsigned char ascii_to_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+/* 大小写不敏感的纯 ASCII 前缀匹配（不依赖区域设置与 _strnicmp，保持纯 C11 可移植）。 */
 static bool ascii_prefix_iequals(const char *s, size_t s_len, const char *prefix, size_t prefix_len) {
     if (s_len < prefix_len) return false;
     for (size_t i = 0; i < prefix_len; ++i) {
-        if (tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i])) {
+        if (ascii_to_lower((unsigned char)s[i]) != ascii_to_lower((unsigned char)prefix[i])) {
             return false;
         }
     }
     return true;
+}
+
+/* 有界字节串查找：严格限制在 [hay, hay + hay_len) 内，绝不依赖 NUL 终止符。 */
+static const char *mem_find(const char *hay, size_t hay_len,
+                            const char *needle, size_t needle_len) {
+    if (needle_len == 0 || hay_len < needle_len) return NULL;
+    const char *p = hay;
+    size_t remain = hay_len - needle_len + 1;
+    while (remain > 0) {
+        const char *hit = (const char *)memchr(p, (unsigned char)needle[0], remain);
+        if (!hit) return NULL;
+        if (memcmp(hit, needle, needle_len) == 0) return hit;
+        size_t step = (size_t)(hit - p) + 1;
+        p += step;
+        remain -= step;
+    }
+    return NULL;
+}
+
+void aria2_rpc_recv_init(Aria2RpcRecvState *st, size_t max_bytes) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->max_bytes = max_bytes;
+}
+
+Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, size_t total) {
+    if (!st || !buf || total > st->max_bytes) {
+        return ARIA2_RPC_RECV_ERROR;
+    }
+    if (!st->headers_parsed) {
+        const char *sep = mem_find(buf, total, "\r\n\r\n", 4);
+        if (sep) {
+            st->headers_parsed = true;
+            size_t hbytes = (size_t)(sep - buf + 4);
+            size_t cl = 0;
+            if (aria2_rpc_parse_content_length(buf, hbytes, &cl)) {
+                if (cl > st->max_bytes - hbytes) {
+                    /* 超出缓冲区容量的响应直接拒绝，绝不静默截断后误判成功。 */
+                    return ARIA2_RPC_RECV_ERROR;
+                }
+                st->have_cl = true;
+                st->expected_total = hbytes + cl;
+            }
+        }
+    }
+    if (st->have_cl && total >= st->expected_total) {
+        return ARIA2_RPC_RECV_COMPLETE;
+    }
+    return ARIA2_RPC_RECV_MORE;
 }
 
 size_t aria2_rpc_build_simple_request(const char *method, const char *rpc_secret,
@@ -107,55 +159,147 @@ size_t aria2_rpc_build_tracker_request(const char *rpc_secret, const char *track
 bool aria2_rpc_parse_content_length(const char *headers, size_t hdr_len, size_t *out_len) {
     if (!headers || !out_len) return false;
 
+    bool found = false;
+    size_t parsed_val = 0;
     const char *p = headers;
     const char *end = headers + hdr_len;
     while (p < end) {
         const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
         size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        if (line_len > 15 && ascii_prefix_iequals(p, line_len, "content-length:", 15)) {
+        if (line_len >= 15 && ascii_prefix_iequals(p, line_len, "content-length:", 15)) {
             const char *v = p + 15;
             const char *line_end = p + line_len;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-            if (v < line_end && *v >= '0' && *v <= '9') {
-                size_t val = 0;
-                bool overflow = false;
-                while (v < line_end && *v >= '0' && *v <= '9') {
-                    size_t digit = (size_t)(*v - '0');
-                    if (val > (SIZE_MAX - digit) / 10) {
-                        overflow = true;
-                        break;
-                    }
-                    val = val * 10 + digit;
-                    v++;
-                }
-                while (v < line_end && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
-                if (!overflow && v == line_end) {
-                    *out_len = val;
-                    return true;
-                }
+            if (v >= line_end || *v < '0' || *v > '9') {
+                return false;
             }
+            size_t val = 0;
+            while (v < line_end && *v >= '0' && *v <= '9') {
+                size_t digit = (size_t)(*v - '0');
+                if (val > (SIZE_MAX - digit) / 10) {
+                    return false;
+                }
+                val = val * 10 + digit;
+                v++;
+            }
+            while (v < line_end && (*v == ' ' || *v == '\t' || *v == '\r')) v++;
+            if (v != line_end) {
+                return false;
+            }
+            if (found && val != parsed_val) {
+                return false; /* 拒绝存在歧义的冲突 Content-Length 头 */
+            }
+            parsed_val = val;
+            found = true;
         }
         if (!nl) break;
         p = nl + 1;
     }
-    return false;
+    if (found) {
+        *out_len = parsed_val;
+    }
+    return found;
 }
 
-/* 有界字节串查找：严格限制在 [hay, hay + hay_len) 内，绝不依赖 NUL 终止符。 */
-static const char *mem_find(const char *hay, size_t hay_len,
-                            const char *needle, size_t needle_len) {
-    if (needle_len == 0 || hay_len < needle_len) return NULL;
-    const char *p = hay;
-    size_t remain = hay_len - needle_len + 1;
-    while (remain > 0) {
-        const char *hit = (const char *)memchr(p, (unsigned char)needle[0], remain);
-        if (!hit) return NULL;
-        if (memcmp(hit, needle, needle_len) == 0) return hit;
-        size_t step = (size_t)(hit - p) + 1;
-        p += step;
-        remain -= step;
+static bool is_json_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/*
+ * 零堆分配的轻量 JSON 对象完整性与顶层键校验：
+ *   - 要求首尾去空白后以 '{' 开头、以 '}' 闭合且无尾随垃圾；
+ *   - 校验所有字符串引号与反斜杠转义完整闭合，{} / [] 嵌套严格配对；
+ *   - 仅在顶层对象（depth == 1）统计键名 "result" 与 "error"，避免字符串值里的
+ *     子串误判，并拒绝任何未闭合或截断的 JSON 响应。
+ */
+static bool verify_json_rpc_result_object(const char *body, size_t body_len) {
+    size_t i = 0;
+    while (i < body_len && is_json_ws(body[i])) i++;
+    if (i >= body_len || body[i] != '{') return false;
+
+    /* 嵌套栈：最多跟踪 32 层容器类型（'{' 或 '['），足以覆盖一切合法 aria2 RPC 响应。 */
+    char stack[32];
+    size_t depth = 0;
+    bool has_result = false;
+    bool has_error = false;
+    bool expect_top_key = true;
+
+    stack[depth++] = '{';
+    i++;
+
+    while (i < body_len && depth > 0) {
+        char c = body[i];
+        if (is_json_ws(c)) {
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            size_t str_start = i + 1;
+            i++;
+            bool escaped = false;
+            bool closed = false;
+            while (i < body_len) {
+                char sc = body[i++];
+                if (escaped) {
+                    escaped = false;
+                } else if (sc == '\\') {
+                    escaped = true;
+                } else if (sc == '"') {
+                    closed = true;
+                    break;
+                } else if ((unsigned char)sc < 0x20) {
+                    return false;
+                }
+            }
+            if (!closed) return false;
+
+            if (depth == 1 && expect_top_key) {
+                size_t key_len = (i - 1) - str_start;
+                size_t j = i;
+                while (j < body_len && is_json_ws(body[j])) j++;
+                if (j >= body_len || body[j] != ':') return false;
+                if (key_len == 6 && memcmp(body + str_start, "result", 6) == 0) {
+                    has_result = true;
+                } else if (key_len == 5 && memcmp(body + str_start, "error", 5) == 0) {
+                    has_error = true;
+                }
+                expect_top_key = false;
+                i = j + 1;
+                /* 键冒号后面必须存在值（不能紧跟 '}'、',' 或 EOF）。 */
+                while (i < body_len && is_json_ws(body[i])) i++;
+                if (i >= body_len || body[i] == '}' || body[i] == ',' || body[i] == ']') {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            if (depth == 1 && expect_top_key) return false;
+            if (depth >= sizeof(stack)) return false;
+            stack[depth++] = c;
+            i++;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            char want = (c == '}') ? '{' : '[';
+            if (stack[depth - 1] != want) return false;
+            depth--;
+            i++;
+            continue;
+        }
+        if (c == ',' && depth == 1) {
+            expect_top_key = true;
+            i++;
+            continue;
+        }
+        i++;
     }
-    return NULL;
+
+    if (depth != 0) return false;
+    while (i < body_len && is_json_ws(body[i])) i++;
+    if (i != body_len) return false;
+
+    return has_result && !has_error;
 }
 
 bool aria2_rpc_verify_http_response(const char *resp, size_t total) {
@@ -165,7 +309,6 @@ bool aria2_rpc_verify_http_response(const char *resp, size_t total) {
     const char *eol = mem_find(resp, total, "\r\n", 2);
     if (!eol) return false;
 
-    /* resp[8] == ' ' is already verified above; check status code directly at offset 8. */
     const char *sp = resp + 8;
     if ((size_t)(eol - sp) < 4 || memcmp(sp, " 200", 4) != 0 ||
         ((size_t)(eol - sp) > 4 && sp[4] != ' ')) {
@@ -175,9 +318,17 @@ bool aria2_rpc_verify_http_response(const char *resp, size_t total) {
     const char *sep = mem_find(resp, total, "\r\n\r\n", 4);
     if (!sep) return false;
 
+    size_t hbytes = (size_t)(sep - resp + 4);
     const char *body = sep + 4;
-    size_t body_len = total - (size_t)(body - resp);
-    /* 仅在有界响应体内检查，避免响应头伪造或越界读取。 */
-    return mem_find(body, body_len, "\"result\"", 8) != NULL &&
-           mem_find(body, body_len, "\"error\"", 7) == NULL;
+    size_t body_len = total - hbytes;
+
+    size_t cl = 0;
+    if (aria2_rpc_parse_content_length(resp, hbytes, &cl)) {
+        if (body_len < cl) {
+            return false;
+        }
+        body_len = cl;
+    }
+
+    return verify_json_rpc_result_object(body, body_len);
 }

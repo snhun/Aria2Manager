@@ -111,7 +111,6 @@ static void handle_aria2_exited(HWND hwnd) {
                                       L"Aria2 failed repeatedly; auto-restart paused. Check aria2.conf or the log."),
                               true);
         }
-        schedule_idle_mem_trim(hwnd, false);
     }
 }
 
@@ -132,7 +131,6 @@ static void handle_conf_changed(HWND hwnd) {
         tray_update_status(&g_app.tray, &g_app.proc);
         log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
     }
-    schedule_idle_mem_trim(hwnd, false);
 }
 
 /*
@@ -158,11 +156,18 @@ static void show_startup_notice_once(void) {
                           i18n_tr(L"上次运行异常退出", L"Previous Run Crashed"),
                           dump_msg, true);
     } else if (!aria2_proc_is_running(&g_app.proc) && !win_file_exists(g_app.proc.aria2_exe)) {
-        /* 第一性原理：缺少核心可执行文件时立即告知用户，避免静默等待 31 秒退避耗尽。 */
+        /* 第一性原理：缺少核心可执行文件时立即告知用户，避免静默等待 15 秒退避耗尽。 */
         tray_show_balloon(&g_app.tray,
                           i18n_tr(L"未找到 aria2c.exe", L"aria2c.exe Not Found"),
                           i18n_tr(L"同目录下缺少 aria2c.exe，请放入程序目录后点击“启动 Aria2”。",
                                   L"aria2c.exe is missing from the app folder. Place it next to this program and click Start Aria2."),
+                          true);
+    } else if (g_app.proc.conf_exists && g_app.proc.conf_has_invalid_option) {
+        /* 必须在 !rpc_enabled 之前检查：如 enable-rpc=TRUE 同时满足两项，应直接指出非法参数。 */
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"aria2.conf 包含非法参数", L"Invalid Option in aria2.conf"),
+                          i18n_tr(L"检测到布尔值或 RPC 端口不符合 aria2 规范（布尔仅接受小写 true/false），请检查配置。",
+                                  L"An invalid boolean or RPC port was found in aria2.conf (booleans must be lowercase true/false)."),
                           true);
     } else if (g_app.proc.conf_exists && !g_app.proc.rpc_enabled) {
         /* Without RPC the process can only be killed on exit, which may lose the
@@ -179,6 +184,19 @@ static void show_startup_notice_once(void) {
                                   L"BT Tracker 也无法热生效。",
                                   L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be "
                                   L"terminated on exit and tracker changes cannot apply live."),
+                          true);
+    } else if (aria2_proc_is_running(&g_app.proc) && !g_app.proc.running_job_protected) {
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"进程隔离已降级", L"Process Isolation Degraded"),
+                          i18n_tr(L"无法将 aria2c 加入 Job Object，管理器被强杀时 aria2c 可能残留运行。",
+                                  L"Could not assign aria2c to a Job Object; killing the manager may leave aria2c running."),
+                          true);
+    } else if (g_app.proc.conf_exists && g_app.proc.rpc_enabled && !g_app.proc.rpc_secure &&
+               g_app.proc.rpc_allow_origin_all && g_app.proc.rpc_secret[0] == '\0') {
+        tray_show_balloon(&g_app.tray,
+                          i18n_tr(L"本机 RPC 未设置密钥", L"Local RPC Has No Secret"),
+                          i18n_tr(L"aria2.conf 已开启 rpc-allow-origin-all=true 且未设置 rpc-secret，建议设置密钥或关闭跨源访问。",
+                                  L"rpc-allow-origin-all=true is enabled without rpc-secret. Set a secret or disable CORS."),
                           true);
     }
 }
@@ -236,7 +254,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             } else {
                 SetTimer(hwnd, IDT_TRAY_RETRY, TRAY_RETRY_INTERVAL_MS, NULL);
             }
-            schedule_idle_mem_trim(hwnd, false);
         }
         return 0;
     }
@@ -249,7 +266,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             tray_show_menu(&g_app.tray, &g_app.proc,
                            log_viewer_is_open(&g_app.log_viewer),
                            tracker_updater_is_busy());
-            schedule_idle_mem_trim(hwnd, false);
         } else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) {
             aria2_proc_refresh_conf_if_changed(&g_app.proc);
             log_viewer_restore_or_toggle(&g_app.log_viewer, hwnd, g_app.hinst, aria2_proc_active_log_path(&g_app.proc));
@@ -270,7 +286,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                           i18n_tr(L"程序已在系统托盘后台运行，右键托盘图标可打开菜单。",
                                   L"Already running in the system tray. Right-click the tray icon to open the menu."),
                           false);
-        schedule_idle_mem_trim(hwnd, false);
         return 0;
 
     case WM_APP_TRACKERS_DONE: {
@@ -327,9 +342,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case WM_TIMER:
         if (wparam == IDT_RESTART_BACKOFF) {
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
-            if (!g_app.cleaned_up) {
+            if (!g_app.cleaned_up &&
+                !aria2_proc_is_manual_stopped(&g_app.proc) &&
+                !aria2_proc_retry_gave_up(&g_app.proc)) {
                 after_start_attempt(hwnd, aria2_proc_start(&g_app.proc));
-                schedule_idle_mem_trim(hwnd, false);
             }
         } else if (wparam == IDT_IDLE_MEM_TRIM || wparam == IDT_IDLE_MEM_TRIM_FOLLOWUP) {
             KillTimer(hwnd, wparam);
@@ -354,7 +370,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
                 show_startup_notice_once();
-                schedule_idle_mem_trim(hwnd, false);
             } else if (++g_app.tray_retry_count >= TRAY_RETRY_MAX_ATTEMPTS) {
                 KillTimer(hwnd, IDT_TRAY_RETRY);
                 g_app.tray_retry_count = 0;
@@ -362,15 +377,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         }
         return 0;
 
-    case WM_SETTINGCHANGE:
-    case WM_DISPLAYCHANGE:
-    case WM_POWERBROADCAST:
-    case WM_TIMECHANGE:
-        /* 系统广播会唤醒隐藏顶层窗口并缺页加载少量内存，空闲时顺手归还工作集。 */
-        if (!g_app.cleaned_up && !log_viewer_is_active(&g_app.log_viewer)) {
-            schedule_idle_mem_trim(hwnd, false);
-        }
-        break;
+    /* 仅在启动、关闭日志窗口、完成 Tracker 更新等重内存事件后裁剪工作集，
+       避免常规菜单操作或系统广播后强行逐出代码页造成交互卡顿。 */
 
     case WM_COMMAND:
         if (g_app.cleaned_up) return 0;
@@ -383,7 +391,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         }
         case IDM_EDIT_CONFIG: {
             if (win_file_exists(g_app.proc.conf_path)) {
-                shell_open_path(g_app.proc.conf_path);
+                shell_open_text_file(g_app.proc.conf_path);
             } else {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"未找到配置文件", L"Config File Not Found"),
@@ -448,13 +456,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             if (log_viewer_clear_file(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc))) {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"日志已清空", L"Log Cleared"),
-                                  i18n_tr(L"aria2.log 已成功清空。", L"aria2.log has been cleared."),
+                                  i18n_tr(L"日志文件已成功清空。", L"The log file has been cleared."),
                                   false);
             } else {
                 tray_show_balloon(&g_app.tray,
                                   i18n_tr(L"无法清空日志", L"Could Not Clear Log"),
-                                  i18n_tr(L"aria2.log 不存在、正被占用或没有写入权限。",
-                                          L"aria2.log does not exist, is in use, or is not writable."),
+                                  i18n_tr(L"日志文件不存在、已关闭、正被占用或没有写入权限。",
+                                          L"The log file does not exist, is disabled, is in use, or is not writable."),
                                   true);
             }
             break;
@@ -480,7 +488,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             shutdown_and_exit(hwnd);
             return 0;
         }
-        schedule_idle_mem_trim(hwnd, false);
         return 0;
 
     case WM_CLOSE:

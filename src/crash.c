@@ -129,13 +129,16 @@ static void prune_dumps(bool *out_have_recent) {
     const ULONGLONG recent_window = 7ULL * 24ULL * 60ULL * 60ULL * 10000000ULL;
 
     /*
-     * Names sort chronologically because build_dump_path() formats the local
-     * timestamp as YYYYMMDD-HHMMSS, so the lexicographically largest names are
-     * the newest dumps. Every entry accepted by is_own_dump_name() is exactly
+     * Order primarily by UTC ftLastWriteTime (immune to DST fall-back and
+     * timezone changes that affect local-time filenames), breaking ties by
+     * filename. Every entry accepted by is_own_dump_name() is exactly
      * CRASH_NAME_CHARS wide, so we store fixed 26-WCHAR slots instead of
      * MAX_PATH (10x smaller on both stack and heap).
      */
-    WCHAR keep[CRASH_DUMPS_TO_KEEP][CRASH_NAME_CHARS + 1];
+    struct {
+        ULONGLONG mtime;
+        WCHAR     name[CRASH_NAME_CHARS + 1];
+    } keep[CRASH_DUMPS_TO_KEEP];
     int keep_count = 0;
 
     /*
@@ -150,10 +153,11 @@ static void prune_dumps(bool *out_have_recent) {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (!is_own_dump_name(fd.cFileName)) continue;
 
+        ULARGE_INTEGER written;
+        written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+
         if (out_have_recent && !*out_have_recent) {
-            ULARGE_INTEGER written;
-            written.u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
-            written.u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
             /* Only nag about dumps that are still worth investigating. */
             if (now.QuadPart >= written.QuadPart &&
                 (now.QuadPart - written.QuadPart) < recent_window) {
@@ -174,21 +178,30 @@ static void prune_dumps(bool *out_have_recent) {
         WCHAR evicted[CRASH_NAME_CHARS + 1];
         evicted[0] = L'\0';
 
-        if (keep_count == CRASH_DUMPS_TO_KEEP &&
-            wcscmp(fd.cFileName, keep[CRASH_DUMPS_TO_KEEP - 1]) > 0) {
-            memcpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1], sizeof(evicted));
+        if (keep_count == CRASH_DUMPS_TO_KEEP) {
+            const bool newer_than_last =
+                (written.QuadPart > keep[CRASH_DUMPS_TO_KEEP - 1].mtime) ||
+                (written.QuadPart == keep[CRASH_DUMPS_TO_KEEP - 1].mtime &&
+                 wcscmp(fd.cFileName, keep[CRASH_DUMPS_TO_KEEP - 1].name) > 0);
+            if (newer_than_last) {
+                memcpy(evicted, keep[CRASH_DUMPS_TO_KEEP - 1].name, sizeof(evicted));
+            }
         }
 
         int slot = keep_count;
-        while (slot > 0 && wcscmp(fd.cFileName, keep[slot - 1]) > 0) {
+        while (slot > 0 &&
+               (written.QuadPart > keep[slot - 1].mtime ||
+                (written.QuadPart == keep[slot - 1].mtime &&
+                 wcscmp(fd.cFileName, keep[slot - 1].name) > 0))) {
             if (slot < CRASH_DUMPS_TO_KEEP) {
-                memcpy(keep[slot], keep[slot - 1], sizeof(keep[slot]));
+                keep[slot] = keep[slot - 1];
             }
             slot--;
         }
 
         if (slot < CRASH_DUMPS_TO_KEEP) {
-            memcpy(keep[slot], fd.cFileName, sizeof(keep[slot]));
+            keep[slot].mtime = written.QuadPart;
+            memcpy(keep[slot].name, fd.cFileName, sizeof(keep[slot].name));
             if (keep_count < CRASH_DUMPS_TO_KEEP) keep_count++;
         } else {
             /* Older than every keeper: it is the one to delete. */

@@ -66,6 +66,7 @@ typedef BOOL      (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 
 static volatile LONG g_updating = 0;
 static volatile LONG g_abort = 0;
+static volatile LONG g_tmp_seq = 0;
 static HANDLE        g_worker_thread = NULL; /* UI-thread owned */
 static bool          g_written_valid = false;
 static FILETIME      g_written_mtime;
@@ -322,6 +323,24 @@ cleanup:
  * bt-tracker would silently drop --enable-rpc (and every other user setting) on
  * the next start.
  */
+static bool conf_snapshot_matches(const WCHAR *conf_path, const BY_HANDLE_FILE_INFORMATION *snap) {
+    HANDLE hcheck = CreateFileW(conf_path, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hcheck == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION cur;
+    bool ok = (GetFileInformationByHandle(hcheck, &cur) != FALSE);
+    CloseHandle(hcheck);
+    if (!ok) return false;
+    return cur.dwVolumeSerialNumber == snap->dwVolumeSerialNumber &&
+           cur.nFileIndexHigh == snap->nFileIndexHigh &&
+           cur.nFileIndexLow == snap->nFileIndexLow &&
+           cur.ftLastWriteTime.dwLowDateTime == snap->ftLastWriteTime.dwLowDateTime &&
+           cur.ftLastWriteTime.dwHighDateTime == snap->ftLastWriteTime.dwHighDateTime &&
+           cur.nFileSizeLow == snap->nFileSizeLow &&
+           cur.nFileSizeHigh == snap->nFileSizeHigh;
+}
+
 static bool write_updated_conf_atomic(const TrackerJob *job, const char *trackers,
                                       bool *out_no_conf, bool *out_conf_untouched) {
     if (out_no_conf) *out_no_conf = false;
@@ -329,143 +348,157 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
     if (is_aborted()) return false;
 
     const WCHAR *conf_path = job->conf_path;
-    char *old_conf = NULL;
-    size_t old_len = 0;
 
-    HANDLE hfile = CreateFileW(conf_path, GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (hfile == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-            if (out_no_conf) *out_no_conf = true;
+    /* 有界读-改-写重试（最多 3 次）：若在读旧配置到改名落盘期间外部工具修改了
+       aria2.conf，立即放弃本次临时文件并基于最新文件重新合并，防止静默覆盖用户编辑。 */
+    for (int merge_try = 0; merge_try < 3 && !is_aborted(); ++merge_try) {
+        char *old_conf = NULL;
+        size_t old_len = 0;
+
+        HANDLE hfile = CreateFileW(conf_path, GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (hfile == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                if (out_no_conf) *out_no_conf = true;
+            }
+            return false;
         }
-        return false;
-    }
 
-    BY_HANDLE_FILE_INFORMATION finfo;
-    if (!GetFileInformationByHandle(hfile, &finfo)) {
-        CloseHandle(hfile);
-        return false;
-    }
-    ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
-    if (fsize > ARIA2_CONF_MAX_BYTES) {
-        CloseHandle(hfile);
-        return false;
-    }
-    FILETIME opened_mtime = finfo.ftLastWriteTime;
-    DWORD opened_size_low = finfo.nFileSizeLow;
-    DWORD opened_size_high = finfo.nFileSizeHigh;
-    if (out_conf_untouched) {
-        *out_conf_untouched =
-            (finfo.ftLastWriteTime.dwLowDateTime == job->orig_mtime.dwLowDateTime &&
-             finfo.ftLastWriteTime.dwHighDateTime == job->orig_mtime.dwHighDateTime &&
-             finfo.nFileSizeLow == job->orig_size_low &&
-             finfo.nFileSizeHigh == job->orig_size_high);
-    }
-    if (fsize > 0) {
-        old_conf = (char *)malloc((size_t)fsize + 1);
-        if (!old_conf) {
+        BY_HANDLE_FILE_INFORMATION finfo;
+        if (!GetFileInformationByHandle(hfile, &finfo)) {
             CloseHandle(hfile);
             return false;
         }
-        DWORD read_got = 0;
-        if (!win_read_file_exact(hfile, old_conf, (DWORD)fsize, &read_got) || read_got != (DWORD)fsize) {
+        ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
+        if (fsize > ARIA2_CONF_MAX_BYTES) {
+            CloseHandle(hfile);
+            return false;
+        }
+        if (out_conf_untouched) {
+            *out_conf_untouched =
+                (finfo.ftLastWriteTime.dwLowDateTime == job->orig_mtime.dwLowDateTime &&
+                 finfo.ftLastWriteTime.dwHighDateTime == job->orig_mtime.dwHighDateTime &&
+                 finfo.nFileSizeLow == job->orig_size_low &&
+                 finfo.nFileSizeHigh == job->orig_size_high);
+        }
+        if (fsize > 0) {
+            old_conf = (char *)malloc((size_t)fsize + 1);
+            if (!old_conf) {
+                CloseHandle(hfile);
+                return false;
+            }
+            DWORD read_got = 0;
+            if (!win_read_file_exact(hfile, old_conf, (DWORD)fsize, &read_got) || read_got != (DWORD)fsize) {
+                free(old_conf);
+                CloseHandle(hfile);
+                return false;
+            }
+            old_len = (size_t)fsize;
+            old_conf[old_len] = '\0';
+        }
+        CloseHandle(hfile);
+
+        size_t out_cap = old_len + strlen(trackers) + 128;
+        char *new_conf = (char *)malloc(out_cap);
+        if (!new_conf) {
             free(old_conf);
-            CloseHandle(hfile);
             return false;
         }
-        old_len = (size_t)fsize;
-        old_conf[old_len] = '\0';
-    }
-    CloseHandle(hfile);
 
-    size_t out_cap = old_len + strlen(trackers) + 128;
-    char *new_conf = (char *)malloc(out_cap);
-    if (!new_conf) {
+        size_t new_len = aria2_update_conf_key_in_memory(old_conf ? old_conf : "",
+                                                         "bt-tracker", trackers,
+                                                         new_conf, out_cap);
+        bool unchanged = (new_len != (size_t)-1 && new_len == old_len &&
+                          old_conf && memcmp(old_conf, new_conf, new_len) == 0);
         free(old_conf);
-        return false;
-    }
 
-    size_t new_len = aria2_update_conf_key_in_memory(old_conf ? old_conf : "",
-                                                     "bt-tracker", trackers,
-                                                     new_conf, out_cap);
-    bool unchanged = (new_len != (size_t)-1 && new_len == old_len &&
-                      old_conf && memcmp(old_conf, new_conf, new_len) == 0);
-    free(old_conf);
-
-    if (new_len == (size_t)-1 || is_aborted()) {
-        free(new_conf);
-        return false;
-    }
-
-    /* Skip disk write + fsync when the tracker list is already identical. */
-    if (unchanged) {
-        free(new_conf);
-        g_written_mtime = opened_mtime;
-        g_written_size_low = opened_size_low;
-        g_written_size_high = opened_size_high;
-        g_written_valid = true;
-        return true;
-    }
-
-    WCHAR tmp_path[MAX_PATH + 8];
-    int ntmp = _snwprintf(tmp_path, sizeof(tmp_path) / sizeof(WCHAR), L"%ls.tmp", conf_path);
-    if (ntmp < 0 || (size_t)ntmp >= sizeof(tmp_path) / sizeof(WCHAR)) {
-        free(new_conf);
-        return false;
-    }
-    tmp_path[(sizeof(tmp_path) / sizeof(WCHAR)) - 1] = L'\0';
-
-    HANDLE htmp = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-    if (htmp == INVALID_HANDLE_VALUE) {
-        free(new_conf);
-        return false;
-    }
-    bool wrote = win_write_file_exact(htmp, new_conf, (DWORD)new_len);
-    if (wrote) {
-        FlushFileBuffers(htmp);
-    }
-    CloseHandle(htmp);
-    free(new_conf);
-
-    if (!wrote || is_aborted()) {
-        DeleteFileW(tmp_path);
-        return false;
-    }
-
-    /* Sample the written metadata from the private temp file after closing it
-       and before renaming, so an external edit right after MoveFileExW cannot
-       masquerade as our own write and clear the stale-config marker. */
-    WIN32_FILE_ATTRIBUTE_DATA written_fad;
-    bool have_written_meta =
-        (GetFileAttributesExW(tmp_path, GetFileExInfoStandard, &written_fad) != FALSE);
-
-    bool moved = false;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (MoveFileExW(tmp_path, conf_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            moved = true;
-            break;
+        if (new_len == (size_t)-1 || is_aborted()) {
+            free(new_conf);
+            return false;
         }
-        DWORD err = GetLastError();
-        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
-            break;
+
+        /* Skip disk write + fsync when the tracker list is already identical. */
+        if (unchanged) {
+            free(new_conf);
+            g_written_mtime = finfo.ftLastWriteTime;
+            g_written_size_low = finfo.nFileSizeLow;
+            g_written_size_high = finfo.nFileSizeHigh;
+            g_written_valid = true;
+            return true;
         }
-        if (is_aborted()) break;
-        Sleep(50);
-    }
-    if (!moved) {
+
+        /* 使用 PID + 单调序号 + CREATE_NEW 生成唯一临时文件，避免与外部脚本冲突。 */
+        WCHAR tmp_path[MAX_PATH + 32];
+        HANDLE htmp = INVALID_HANDLE_VALUE;
+        for (int tmp_try = 0; tmp_try < 8; ++tmp_try) {
+            unsigned long seq = (unsigned long)InterlockedIncrement(&g_tmp_seq);
+            int ntmp = _snwprintf(tmp_path, sizeof(tmp_path) / sizeof(WCHAR),
+                                  L"%ls.%lu.%lu.tmp", conf_path,
+                                  (unsigned long)GetCurrentProcessId(), seq);
+            if (ntmp < 0 || (size_t)ntmp >= sizeof(tmp_path) / sizeof(WCHAR)) {
+                free(new_conf);
+                return false;
+            }
+            tmp_path[(sizeof(tmp_path) / sizeof(WCHAR)) - 1] = L'\0';
+            htmp = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+            if (htmp != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) {
+                break;
+            }
+        }
+        if (htmp == INVALID_HANDLE_VALUE) {
+            free(new_conf);
+            return false;
+        }
+        bool wrote = win_write_file_exact(htmp, new_conf, (DWORD)new_len) &&
+                     (FlushFileBuffers(htmp) != FALSE);
+        CloseHandle(htmp);
+        free(new_conf);
+
+        if (!wrote || is_aborted()) {
+            DeleteFileW(tmp_path);
+            return false;
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA written_fad;
+        bool have_written_meta =
+            (GetFileAttributesExW(tmp_path, GetFileExInfoStandard, &written_fad) != FALSE);
+
+        bool moved = false;
+        bool concurrent_edit = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (!conf_snapshot_matches(conf_path, &finfo)) {
+                concurrent_edit = true;
+                break;
+            }
+            if (MoveFileExW(tmp_path, conf_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                moved = true;
+                break;
+            }
+            DWORD err = GetLastError();
+            if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            if (is_aborted()) break;
+            Sleep(50);
+        }
+        if (moved) {
+            if (have_written_meta) {
+                g_written_mtime = written_fad.ftLastWriteTime;
+                g_written_size_low = written_fad.nFileSizeLow;
+                g_written_size_high = written_fad.nFileSizeHigh;
+                g_written_valid = true;
+            }
+            return true;
+        }
         DeleteFileW(tmp_path);
-        return false;
+        if (!concurrent_edit) {
+            return false;
+        }
     }
-    if (have_written_meta) {
-        g_written_mtime = written_fad.ftLastWriteTime;
-        g_written_size_low = written_fad.nFileSizeLow;
-        g_written_size_high = written_fad.nFileSizeHigh;
-        g_written_valid = true;
-    }
-    return true;
+    return false;
 }
 
 static DWORD WINAPI tracker_worker_proc(LPVOID param) {

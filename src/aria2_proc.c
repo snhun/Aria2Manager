@@ -18,12 +18,13 @@
 /*
  * Shutdown budget. Windows kills a window that blocks WM_ENDSESSION for longer
  * than HungAppTimeout (5 s by default), so the whole graceful path has to fit
- * comfortably inside that together with the rest of cleanup. Loopback RPC on a
- * local aria2 answers in single-digit milliseconds, so these are generous; they
- * only bound the pathological case (aria2 wedged, disk stalled).
+ * comfortably inside that together with the rest of cleanup:
+ *   saveSession (300 ms) + shutdown (400 ms) + wait (1000 ms) +
+ *   forceShutdown (400 ms) + wait (400 ms) + terminate (300 ms) = 2.8 s max.
  */
+#define ARIA2_SAVE_SESSION_TIMEOUT_MS   300UL
 #define ARIA2_RPC_TIMEOUT_MS            400UL
-#define ARIA2_GRACEFUL_WAIT_MS          1200UL
+#define ARIA2_GRACEFUL_WAIT_MS          1000UL
 #define ARIA2_FORCE_SHUTDOWN_WAIT_MS    400UL
 #define ARIA2_LOG_ROTATE_BYTES          (8ULL * 1024 * 1024)
 
@@ -126,10 +127,7 @@ static void resolve_base_paths(Aria2Proc *ctx) {
         }
         /*
          * The executable can live at a drive root ("C:\\Aria2Manager.exe").
-         * Stripping the last backslash then leaves "C:", and "C:" is *not* the
-         * drive root - it means "the current directory on C:", so "C:\\aria2c.exe"
-         * would resolve somewhere else entirely. Keep the separator in that one
-         * case so every join below produces an absolute path.
+         * Keep the trailing backslash so every join produces an absolute path.
          */
         if (ctx->base_dir[0] != L'\0' && ctx->base_dir[1] == L':' &&
             ctx->base_dir[2] == L'\0') {
@@ -166,15 +164,8 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
     }
 
     WCHAR tmp[MAX_PATH];
-    /*
-     * MultiByteToWideChar returns the required length including the NUL, so a
-     * value at or above MAX_PATH means the conversion was truncated. Treating
-     * that as success would hand back a path that points somewhere else - the
-     * same class of silent degradation the relative branch below already
-     * refuses, so both must reject it.
-     */
     int need = MultiByteToWideChar(CP_UTF8, 0, rel, -1, tmp, MAX_PATH);
-    if (need <= 0 || need > MAX_PATH) {
+    if (need <= 0 || need > MAX_PATH || wcschr(tmp, L'"') != NULL) {
         out_w[0] = L'\0';
         return;
     }
@@ -184,8 +175,6 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
                       tmp[1] == L':');
     bool is_abs = (tmp[0] == L'\\' || has_drive);
     if (is_abs) {
-        /* Bare drive specifier ("D:") means drive-current-dir in Win32, not root;
-           canonicalize to "D:\" so directory checks and explorer open the root. */
         if (has_drive && tmp[2] == L'\0') {
             if (out_cap < 4) {
                 out_w[0] = L'\0';
@@ -197,18 +186,12 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
             out_w[3] = L'\0';
             return;
         }
-        /*
-         * Reject rather than truncate, exactly like the relative branch below:
-         * a silently shortened path points at some *other* file, and the caller
-         * would then open the wrong log or download folder.
-         */
         if ((size_t)need > out_cap) {
             out_w[0] = L'\0';
             return;
         }
         memcpy(out_w, tmp, (size_t)need * sizeof(WCHAR));
     } else if (tmp[0] == L'.' && tmp[1] == L'\0') {
-        /* "." or "./" resolves directly to base_dir instead of "base_dir\.". */
         size_t blen = wcslen(base_dir);
         if (blen + 1 > out_cap) {
             out_w[0] = L'\0';
@@ -225,6 +208,15 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
     }
 }
 
+static void format_default_file_path(const WCHAR *base_dir, const WCHAR *filename, WCHAR *out_w, size_t out_cap) {
+    int n = _snwprintf(out_w, out_cap, L"%ls%ls%ls", base_dir, win_path_sep(base_dir), filename);
+    if (n < 0 || (size_t)n >= out_cap) {
+        out_w[0] = L'\0';
+    } else {
+        out_w[out_cap - 1] = L'\0';
+    }
+}
+
 /*
  * Reset every conf-derived field. `has_conf` keeps the launch mode stable: the
  * caller launches `aria2c --conf-path=...` whenever a conf exists, even when the
@@ -232,11 +224,18 @@ static void resolve_rel_or_abs_w(const WCHAR *base_dir, const char *utf8_path, W
  * scan, ...), so a transient I/O failure can never silently downgrade us to the
  * no-config launch path.
  */
-static void reset_conf_derived(Aria2Proc *ctx, bool has_conf) {
+static void reset_conf_derived(Aria2Proc *ctx, bool has_conf, bool readable) {
     ctx->conf_exists = has_conf;
+    ctx->conf_readable = readable;
+    ctx->conf_has_log_key = false;
     ctx->conf_has_log = false;
+    ctx->conf_has_log_level = false;
+    ctx->conf_has_input_file_key = false;
+    ctx->conf_has_save_session_key = false;
+    ctx->conf_has_invalid_option = false;
     ctx->rpc_enabled = !has_conf; /* --enable-rpc is only implied without a conf */
     ctx->rpc_secure = false;
+    ctx->rpc_allow_origin_all = false;
     ctx->conf_mtime.dwLowDateTime = 0;
     ctx->conf_mtime.dwHighDateTime = 0;
     ctx->conf_size_low = 0;
@@ -246,34 +245,43 @@ static void reset_conf_derived(Aria2Proc *ctx, bool has_conf) {
     ctx->input_file[0] = L'\0';
     ctx->save_session[0] = L'\0';
 
-    int nlog = _snwprintf(ctx->log_path, MAX_PATH, L"%ls%lsaria2.log", ctx->base_dir,
-                          win_path_sep(ctx->base_dir));
-    if (nlog < 0 || nlog >= MAX_PATH) ctx->log_path[0] = L'\0';
-    else ctx->log_path[MAX_PATH - 1] = L'\0';
+    format_default_file_path(ctx->base_dir, L"aria2.log", ctx->log_path, MAX_PATH);
+    if (!has_conf) {
+        /* 无配置文件模式也补齐默认会话文件闭环，确保退出时进度能持久化。 */
+        format_default_file_path(ctx->base_dir, L"aria2.session", ctx->save_session, MAX_PATH);
+        format_default_file_path(ctx->base_dir, L"aria2.session", ctx->input_file, MAX_PATH);
+    }
 
     wcsncpy(ctx->download_dir, ctx->base_dir, MAX_PATH - 1);
     ctx->download_dir[MAX_PATH - 1] = L'\0';
 }
 
-/*
- * Turn the decoded settings into the concrete paths this process needs. Path
- * resolution is the only Windows-specific part of reading aria2.conf, so it
- * lives here while the actual scanning stays in the portable conf_text module
- * (which is what makes it testable off Windows).
- */
 static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
     ctx->rpc_enabled = st->rpc_enabled;
     ctx->rpc_secure = st->rpc_secure;
+    ctx->rpc_allow_origin_all = st->rpc_allow_origin_all;
     ctx->rpc_port = st->rpc_port;
+    ctx->conf_has_log_key = st->has_log_key;
+    ctx->conf_has_log_level = st->has_log_level;
+    ctx->conf_has_input_file_key = st->has_input_file_key;
+    ctx->conf_has_save_session_key = st->has_save_session_key;
+    ctx->conf_has_invalid_option = st->has_invalid_option;
     memcpy(ctx->rpc_secret, st->rpc_secret, sizeof(ctx->rpc_secret));
 
-    if (st->has_log && st->log_path[0] != '\0') {
-        WCHAR candidate[MAX_PATH];
-        resolve_rel_or_abs_w(ctx->base_dir, st->log_path, candidate, MAX_PATH);
-        if (candidate[0] != L'\0') {
-            wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
-            ctx->log_path[MAX_PATH - 1] = L'\0';
-            ctx->conf_has_log = true;
+    if (st->has_log_key) {
+        if (st->has_log && st->log_path[0] != '\0') {
+            WCHAR candidate[MAX_PATH];
+            resolve_rel_or_abs_w(ctx->base_dir, st->log_path, candidate, MAX_PATH);
+            if (candidate[0] != L'\0') {
+                wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
+                ctx->log_path[MAX_PATH - 1] = L'\0';
+                ctx->conf_has_log = true;
+            } else {
+                ctx->log_path[0] = L'\0';
+            }
+        } else {
+            /* 用户显式写了 log= 或 log=-，尊重关闭文件日志的意图，不伪造默认路径。 */
+            ctx->log_path[0] = L'\0';
         }
     }
 
@@ -286,45 +294,70 @@ static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
         }
     }
 
-    if (st->input_file[0] != '\0') {
-        resolve_rel_or_abs_w(ctx->base_dir, st->input_file, ctx->input_file, MAX_PATH);
+    if (st->has_input_file_key) {
+        if (st->input_file[0] != '\0') {
+            resolve_rel_or_abs_w(ctx->base_dir, st->input_file, ctx->input_file, MAX_PATH);
+        }
     }
-    if (st->save_session[0] != '\0') {
-        resolve_rel_or_abs_w(ctx->base_dir, st->save_session, ctx->save_session, MAX_PATH);
+    if (st->has_save_session_key) {
+        if (st->save_session[0] != '\0') {
+            resolve_rel_or_abs_w(ctx->base_dir, st->save_session, ctx->save_session, MAX_PATH);
+        }
+    } else {
+        /* 配置未出现 save-session 键时自动补齐持久化闭环：
+           - 若用户已指定有效 input-file，则默认写回同一文件，避免读写分叉；
+           - 否则默认补齐到同目录 aria2.session（若显式写了 save-session= 则尊重关闭）。 */
+        if (ctx->input_file[0] != L'\0') {
+            wcsncpy(ctx->save_session, ctx->input_file, MAX_PATH - 1);
+            ctx->save_session[MAX_PATH - 1] = L'\0';
+        } else {
+            format_default_file_path(ctx->base_dir, L"aria2.session", ctx->save_session, MAX_PATH);
+            if (!st->has_input_file_key) {
+                format_default_file_path(ctx->base_dir, L"aria2.session", ctx->input_file, MAX_PATH);
+            }
+        }
     }
 }
 
-/*
- * The file exists but could not be read completely right now (sharing violation
- * during an atomic rewrite, AV scan, short read, out of memory). A cache that
- * already describes the file is kept untouched, timestamps included, so the
- * next refresh retries without wiping rpc-* and downgrading the exit path to
- * TerminateProcess. A conf seen for the first time still has to select the
- * --conf-path launch, though: launching without it would run aria2c with none
- * of the user's settings. Its timestamps stay zero, so the next refresh retries.
- */
 static void note_unreadable_conf(Aria2Proc *ctx) {
     if (!ctx->conf_exists) {
         ctx->conf_generation++;
-        reset_conf_derived(ctx, true);
+        ctx->conf_hash_valid = false;
+        reset_conf_derived(ctx, true, false);
     }
 }
 
-/*
- * `known` lets a caller that has just stat'ed the file hand its observation
- * over instead of making this function stat it a second time. Two back-to-back
- * stats can disagree (the file may be rewritten in between), and then the
- * decision to reload and the metadata recorded for that reload would describe
- * two different versions of the file - the cache would be pinned to a mtime
- * that never matches again. NULL means "stat it here".
- */
+static void apply_empty_or_oversized_conf(Aria2Proc *ctx, ULONGLONG fsize,
+                                          FILETIME mtime, DWORD size_lo, DWORD size_hi) {
+    uint64_t empty_hash = aria2_fnv1a_64("", 0);
+    bool changed = !ctx->conf_exists || !ctx->conf_hash_valid ||
+                   fsize > ARIA2_CONF_MAX_BYTES ||
+                   ctx->conf_content_hash != empty_hash;
+    if (changed) {
+        ctx->conf_generation++;
+    }
+    reset_conf_derived(ctx, true, fsize == 0);
+    if (fsize == 0) {
+        ctx->conf_content_hash = empty_hash;
+        ctx->conf_hash_valid = true;
+        format_default_file_path(ctx->base_dir, L"aria2.session", ctx->save_session, MAX_PATH);
+        format_default_file_path(ctx->base_dir, L"aria2.session", ctx->input_file, MAX_PATH);
+    } else {
+        ctx->conf_hash_valid = false;
+    }
+    ctx->conf_mtime = mtime;
+    ctx->conf_size_low = size_lo;
+    ctx->conf_size_high = size_hi;
+}
+
 static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *known) {
     if (!ctx) return;
     if (ctx->conf_path[0] == L'\0') {
         if (ctx->conf_exists) {
             ctx->conf_generation++;
         }
-        reset_conf_derived(ctx, false);
+        ctx->conf_hash_valid = false;
+        reset_conf_derived(ctx, false, false);
         return;
     }
 
@@ -334,8 +367,11 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &local)) {
             DWORD err = GetLastError();
             if (!ctx->conf_exists || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-                ctx->conf_generation++;
-                reset_conf_derived(ctx, false);
+                if (ctx->conf_exists) {
+                    ctx->conf_generation++;
+                }
+                ctx->conf_hash_valid = false;
+                reset_conf_derived(ctx, false, false);
             }
             return;
         }
@@ -343,22 +379,19 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
     }
 
     if (fad->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        ctx->conf_generation++;
-        reset_conf_derived(ctx, false);
+        if (ctx->conf_exists) {
+            ctx->conf_generation++;
+        }
+        ctx->conf_hash_valid = false;
+        reset_conf_derived(ctx, false, false);
         return;
     }
 
     ULONGLONG stat_size = ((ULONGLONG)fad->nFileSizeHigh << 32) | (ULONGLONG)fad->nFileSizeLow;
 
-    /* An empty or oversized conf is accepted without parsing: the launch mode
-       only needs "a conf exists", and slurping >512 KB is not worth the memory.
-       The timestamps are recorded so the next refresh does not retry forever. */
     if (stat_size == 0 || stat_size > ARIA2_CONF_MAX_BYTES) {
-        ctx->conf_generation++;
-        reset_conf_derived(ctx, true);
-        ctx->conf_mtime = fad->ftLastWriteTime;
-        ctx->conf_size_low = fad->nFileSizeLow;
-        ctx->conf_size_high = fad->nFileSizeHigh;
+        apply_empty_or_oversized_conf(ctx, stat_size, fad->ftLastWriteTime,
+                                      fad->nFileSizeLow, fad->nFileSizeHigh);
         return;
     }
 
@@ -370,11 +403,6 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
         return;
     }
 
-    /*
-     * Query metadata from the open handle so the byte count we read and the
-     * timestamps we pin describe the exact same file instance even if
-     * aria2.conf was atomically replaced between stat and CreateFileW.
-     */
     BY_HANDLE_FILE_INFORMATION finfo;
     if (!GetFileInformationByHandle(hfile, &finfo)) {
         CloseHandle(hfile);
@@ -383,18 +411,18 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
     }
     if (finfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         CloseHandle(hfile);
-        ctx->conf_generation++;
-        reset_conf_derived(ctx, false);
+        if (ctx->conf_exists) {
+            ctx->conf_generation++;
+        }
+        ctx->conf_hash_valid = false;
+        reset_conf_derived(ctx, false, false);
         return;
     }
     ULONGLONG fsize = ((ULONGLONG)finfo.nFileSizeHigh << 32) | (ULONGLONG)finfo.nFileSizeLow;
     if (fsize == 0 || fsize > ARIA2_CONF_MAX_BYTES) {
         CloseHandle(hfile);
-        ctx->conf_generation++;
-        reset_conf_derived(ctx, true);
-        ctx->conf_mtime = finfo.ftLastWriteTime;
-        ctx->conf_size_low = finfo.nFileSizeLow;
-        ctx->conf_size_high = finfo.nFileSizeHigh;
+        apply_empty_or_oversized_conf(ctx, fsize, finfo.ftLastWriteTime,
+                                      finfo.nFileSizeLow, finfo.nFileSizeHigh);
         return;
     }
 
@@ -411,20 +439,22 @@ static void reload_conf_cache(Aria2Proc *ctx, const WIN32_FILE_ATTRIBUTE_DATA *k
     bool read_ok = win_read_file_exact(hfile, buf, (DWORD)fsize, &bytes_read);
     CloseHandle(hfile);
 
-    /*
-     * Only a complete read is authoritative. A short read means the file shrank
-     * or the volume hiccuped; parsing the prefix would cache a half config
-     * (possibly losing enable-rpc / rpc-secret) and then pin those timestamps,
-     * so the damage would never be corrected. Leave the cache and retry.
-     */
     if (!read_ok || bytes_read != (DWORD)fsize) {
         if (use_heap) free(buf);
         note_unreadable_conf(ctx);
         return;
     }
 
-    ctx->conf_generation++;
-    reset_conf_derived(ctx, true);
+    uint64_t content_hash = aria2_fnv1a_64(buf, bytes_read);
+    bool content_changed = !ctx->conf_exists || !ctx->conf_hash_valid ||
+                           ctx->conf_content_hash != content_hash;
+    if (content_changed) {
+        ctx->conf_generation++;
+    }
+    ctx->conf_content_hash = content_hash;
+    ctx->conf_hash_valid = true;
+
+    reset_conf_derived(ctx, true, true);
     {
         Aria2ConfSettings st;
         aria2_conf_parse_settings(buf, bytes_read, true, &st);
@@ -443,10 +473,10 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(ctx->conf_path, GetFileExInfoStandard, &fad)) {
         DWORD err = GetLastError();
-        /* Only a definitive "gone" resets the cache; transient failures keep it. */
         if (ctx->conf_exists && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
             ctx->conf_generation++;
-            reset_conf_derived(ctx, false);
+            ctx->conf_hash_valid = false;
+            reset_conf_derived(ctx, false, false);
         }
         return;
     }
@@ -454,7 +484,8 @@ void aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx) {
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         if (ctx->conf_exists) {
             ctx->conf_generation++;
-            reset_conf_derived(ctx, false);
+            ctx->conf_hash_valid = false;
+            reset_conf_derived(ctx, false, false);
         }
         return;
     }
@@ -492,11 +523,6 @@ static void ensure_session_files(const Aria2Proc *ctx) {
     }
 }
 
-/*
- * Keep aria2.log bounded across restarts: once it passes the limit it is renamed
- * to `aria2.log.1` (replacing the previous backup) right before aria2c starts.
- * A long-running session can still grow the log; the next start rotates it.
- */
 static void rotate_log_if_needed(const WCHAR *log_path) {
     if (!log_path || log_path[0] == L'\0') return;
 
@@ -512,17 +538,9 @@ static void rotate_log_if_needed(const WCHAR *log_path) {
     if (n < 0 || n >= MAX_PATH + 8) return;
     backup[MAX_PATH + 7] = L'\0';
 
-    /* MOVEFILE_REPLACE_EXISTING replaces the old backup in one step; deleting it
-       first would lose the previous log if the rename then failed. */
     MoveFileExW(log_path, backup, MOVEFILE_REPLACE_EXISTING);
 }
 
-/*
- * 作用域化的动态 ws2_32.dll 加载（防 DLL 劫持 + 零网络栈常驻内存）：
- * 仅在低频本机 RPC（停止/退出/热更新 Tracker）期间临时加载 ws2_32.dll 并调用
- * WSAStartup，调用结束后立即 WSACleanup + FreeLibrary 归还引用计数；
- * 彻底消除全局状态与线程竞争，且在 Tracker 更新或重启后不永久驻留 Winsock 内存。
- */
 typedef int    (WSAAPI *PFN_WSAStartup)(WORD, LPWSADATA);
 typedef int    (WSAAPI *PFN_WSACleanup)(void);
 typedef SOCKET (WSAAPI *PFN_socket)(int, int, int);
@@ -666,33 +684,29 @@ static bool connect_with_timeout(const Ws2Api *ws2, SOCKET sock, const struct so
     return connected;
 }
 
-static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, DWORD timeout_ms) {
+static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *json_body,
+                                    size_t body_len, DWORD timeout_ms) {
+    if (!ws2 || !ws2->hmod) return false;
     if (port <= 0 || port > 65535) port = ARIA2_CONF_DEFAULT_RPC_PORT;
-    Ws2Api ws2;
-    if (!ws2_acquire(&ws2)) {
-        return false;
-    }
 
     bool ok = false;
-    SOCKET sock = ws2.p_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET sock = ws2->p_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock != INVALID_SOCKET) {
         BOOL nodelay = TRUE;
-        ws2.p_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
+        ws2->p_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay));
 
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = local_htons((u_short)port);
-        /* 127.0.0.1 in network byte order (little-endian Windows targets). */
         addr.sin_addr.s_addr = 0x0100007FUL;
 
-        /* 统一截止时间：connect + send + recv 共享同一 timeout_ms 预算，绝不叠加超时。 */
         ULONGLONG start_tick = GetTickCount64();
-        if (connect_with_timeout(&ws2, sock, &addr, timeout_ms)) {
+        if (connect_with_timeout(ws2, sock, &addr, timeout_ms)) {
             ULONGLONG after_conn = GetTickCount64() - start_tick;
             if (after_conn < (ULONGLONG)timeout_ms) {
                 DWORD send_remain = (DWORD)((ULONGLONG)timeout_ms - after_conn);
-                ws2.p_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_remain, sizeof(send_remain));
+                ws2->p_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_remain, sizeof(send_remain));
             }
             char header[256];
             int hdr_len = _snprintf(
@@ -705,13 +719,14 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                 port, (unsigned long)body_len);
             if (after_conn < (ULONGLONG)timeout_ms &&
                 hdr_len > 0 && hdr_len < (int)sizeof(header) &&
-                send_http_post(&ws2, sock, header, (size_t)hdr_len, json_body, body_len)) {
+                send_http_post(ws2, sock, header, (size_t)hdr_len, json_body, body_len)) {
                 char resp[2048];
                 size_t total = 0;
-                bool headers_parsed = false;
-                bool have_cl = false;
-                size_t expected_total = 0;
+                Aria2RpcRecvState rstate;
+                aria2_rpc_recv_init(&rstate, sizeof(resp) - 1);
+                bool recv_err = false;
                 DWORD cur_rcvtimeo = 0;
+
                 while (total < sizeof(resp) - 1) {
                     ULONGLONG elapsed = GetTickCount64() - start_tick;
                     if (elapsed >= (ULONGLONG)timeout_ms) {
@@ -719,51 +734,54 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
                     }
                     DWORD remain_ms = (DWORD)((ULONGLONG)timeout_ms - elapsed);
                     if (remain_ms != cur_rcvtimeo) {
-                        ws2.p_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
-                                         (const char *)&remain_ms, sizeof(remain_ms));
+                        ws2->p_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                                          (const char *)&remain_ms, sizeof(remain_ms));
                         cur_rcvtimeo = remain_ms;
                     }
-                    int r = ws2.p_recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
+                    int r = ws2->p_recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
                     if (r <= 0) break;
                     total += (size_t)r;
                     resp[total] = '\0';
-                    if (!headers_parsed) {
-                        const char *sep = strstr(resp, "\r\n\r\n");
-                        if (sep) {
-                            headers_parsed = true;
-                            size_t cl = 0;
-                            size_t hbytes = (size_t)(sep - resp + 4);
-                            if (aria2_rpc_parse_content_length(resp, hbytes, &cl)) {
-                                have_cl = true;
-                                size_t max_body = sizeof(resp) - 1 - hbytes;
-                                expected_total = hbytes + (cl < max_body ? cl : max_body);
-                            }
-                        }
+
+                    Aria2RpcRecvStatus st = aria2_rpc_recv_feed(&rstate, resp, total);
+                    if (st == ARIA2_RPC_RECV_COMPLETE) {
+                        break;
                     }
-                    if (have_cl && total >= expected_total) {
+                    if (st == ARIA2_RPC_RECV_ERROR) {
+                        recv_err = true;
                         break;
                     }
                 }
-                if (total > 0) {
+                if (!recv_err && total > 0 &&
+                    (!rstate.have_cl || total >= rstate.expected_total)) {
                     resp[total] = '\0';
                     ok = aria2_rpc_verify_http_response(resp, total);
                 }
             }
         }
-        ws2.p_closesocket(sock);
+        ws2->p_closesocket(sock);
     }
+    return ok;
+}
 
+static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, DWORD timeout_ms) {
+    Ws2Api ws2;
+    if (!ws2_acquire(&ws2)) {
+        return false;
+    }
+    bool ok = send_local_rpc_with_ws2(&ws2, port, json_body, body_len, timeout_ms);
     ws2_release(&ws2);
     return ok;
 }
 
-static bool send_rpc_simple_method(const Aria2Proc *ctx, const char *method, DWORD timeout_ms) {
+static bool send_rpc_simple_method(const Ws2Api *ws2, const Aria2Proc *ctx,
+                                   const char *method, DWORD timeout_ms) {
     char body[768];
     size_t body_len = aria2_rpc_build_simple_request(method, ctx->running_rpc_secret, body, sizeof(body));
     if (body_len == (size_t)-1) {
         return false;
     }
-    return send_local_rpc_ex(ctx->running_rpc_port, body, body_len, timeout_ms);
+    return send_local_rpc_with_ws2(ws2, ctx->running_rpc_port, body, body_len, timeout_ms);
 }
 
 bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv) {
@@ -774,7 +792,6 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     if (secret_len > ARIA2_CONF_SECRET_MAX) {
         return false;
     }
-    /* 按转义后的精确字节数分配，避免对已净化的 Tracker 列表盲目双倍分配堆内存。 */
     size_t esc_secret_len = aria2_json_escaped_len(rpc_secret);
     size_t esc_trk_len = aria2_json_escaped_len(trackers_csv);
     if (esc_trk_len > SIZE_MAX - 256 - esc_secret_len) {
@@ -801,13 +818,35 @@ void aria2_proc_init(Aria2Proc *ctx) {
     resolve_base_paths(ctx);
     reload_conf_cache(ctx, NULL);
 
-    ctx->job_handle = CreateJobObjectW(NULL, NULL);
-    if (ctx->job_handle) {
+    HANDLE hjob = CreateJobObjectW(NULL, NULL);
+    if (hjob) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
         memset(&jeli, 0, sizeof(jeli));
         jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(ctx->job_handle, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        if (SetInformationJobObject(hjob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            ctx->job_handle = hjob;
+        } else {
+            /* 限额设置失败时绝不保留无 KILL_ON_JOB_CLOSE 的空壳 Job 句柄。 */
+            CloseHandle(hjob);
+        }
     }
+}
+
+static bool is_safe_cli_file_path(const WCHAR *path) {
+    if (!path || path[0] == L'\0') return false;
+    size_t len = wcslen(path);
+    return path[len - 1] != L'\\' && wcschr(path, L'"') == NULL;
+}
+
+static bool append_cmd_arg(WCHAR *buf, size_t cap, size_t *pos, const WCHAR *fmt, const WCHAR *arg) {
+    if (*pos >= cap) return false;
+    int n = arg ? _snwprintf(buf + *pos, cap - *pos, fmt, arg)
+                : _snwprintf(buf + *pos, cap - *pos, L"%ls", fmt);
+    if (n < 0 || (size_t)n >= cap - *pos) {
+        return false;
+    }
+    *pos += (size_t)n;
+    return true;
 }
 
 static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
@@ -818,21 +857,12 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
 
     release_process_handle(ctx);
 
-    /*
-     * The launch mode must follow what is on disk right now, not whatever the
-     * cache last saw: a conf written by another tool between two refreshes must
-     * be picked up, and a deleted conf must fall back to the no-config launch
-     * instead of making aria2c fail on a missing --conf-path. Both paths keep
-     * the existing cache on a transient stat failure instead of downgrading to
-     * the no-config launch.
-     */
     if (force_reload) {
         reload_conf_cache(ctx, NULL);
     } else {
         aria2_proc_refresh_conf_if_changed(ctx);
     }
 
-    /* 缺少 aria2c.exe 时尽早返回，避免无意义地轮转日志或创建空会话文件。 */
     if (!win_file_exists(ctx->aria2_exe)) {
         return false;
     }
@@ -843,32 +873,64 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
         ensure_parent_dir_exists(ctx->log_path);
         rotate_log_if_needed(ctx->log_path);
     }
+    ensure_session_files(ctx);
 
-    WCHAR cmdline[MAX_PATH * 3 + 128];
-    int ncmd;
-    if (has_conf) {
-        ensure_session_files(ctx);
-        if (ctx->conf_has_log || ctx->log_path[0] == L'\0') {
-            ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                              L"\"%ls\" --conf-path=\"%ls\"", ctx->aria2_exe, ctx->conf_path);
-        } else {
-            ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                              L"\"%ls\" --conf-path=\"%ls\" --log=\"%ls\" --log-level=notice",
-                              ctx->aria2_exe, ctx->conf_path, ctx->log_path);
-        }
-    } else if (ctx->log_path[0] != L'\0') {
-        ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                          L"\"%ls\" --enable-rpc --rpc-listen-all=false --log=\"%ls\" --log-level=notice",
-                          ctx->aria2_exe, ctx->log_path);
-    } else {
-        ncmd = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR),
-                          L"\"%ls\" --enable-rpc --rpc-listen-all=false",
-                          ctx->aria2_exe);
-    }
-    if (ncmd < 0 || (size_t)ncmd >= sizeof(cmdline) / sizeof(WCHAR)) {
+    WCHAR cmdline[MAX_PATH * 5 + 256];
+    size_t cmd_pos = 0;
+    const size_t cmd_cap = sizeof(cmdline) / sizeof(WCHAR);
+
+    if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L"\"%ls\"", ctx->aria2_exe)) {
         return false;
     }
-    cmdline[(sizeof(cmdline) / sizeof(WCHAR)) - 1] = L'\0';
+
+    if (has_conf) {
+        if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --conf-path=\"%ls\"", ctx->conf_path)) {
+            return false;
+        }
+        /*
+         * 仅当配置可读且用户未显式配置 log= 时才补默认日志路径；
+         * 且绝不在用户已配置 log-level= 时用命令行 --log-level=notice 覆盖其级别。
+         */
+        if (ctx->conf_readable && !ctx->conf_has_log_key && is_safe_cli_file_path(ctx->log_path)) {
+            if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --log=\"%ls\"", ctx->log_path)) {
+                return false;
+            }
+            if (!ctx->conf_has_log_level &&
+                !append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --log-level=notice", NULL)) {
+                return false;
+            }
+        }
+        /*
+         * 若配置文件省略了 save-session 键，自动补齐默认会话闭环，
+         * 使退出时 aria2.saveSession / aria2.shutdown 真正能落盘进度；
+         * 若用户显式写了 save-session=（空值），则完全尊重不注入。
+         */
+        if (ctx->conf_readable && !ctx->conf_has_save_session_key && is_safe_cli_file_path(ctx->save_session)) {
+            if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --save-session=\"%ls\"", ctx->save_session)) {
+                return false;
+            }
+            if (!ctx->conf_has_input_file_key && is_safe_cli_file_path(ctx->input_file) &&
+                !append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --input-file=\"%ls\"", ctx->input_file)) {
+                return false;
+            }
+        }
+    } else {
+        if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --enable-rpc --rpc-listen-all=false", NULL)) {
+            return false;
+        }
+        if (is_safe_cli_file_path(ctx->log_path) &&
+            !append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --log=\"%ls\" --log-level=notice", ctx->log_path)) {
+            return false;
+        }
+        if (is_safe_cli_file_path(ctx->save_session) &&
+            !append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --save-session=\"%ls\"", ctx->save_session)) {
+            return false;
+        }
+        if (is_safe_cli_file_path(ctx->input_file) &&
+            !append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --input-file=\"%ls\"", ctx->input_file)) {
+            return false;
+        }
+    }
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -883,8 +945,9 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
         return false;
     }
 
+    bool job_protected = false;
     if (ctx->job_handle) {
-        AssignProcessToJobObject(ctx->job_handle, pi.hProcess);
+        job_protected = (AssignProcessToJobObject(ctx->job_handle, pi.hProcess) != FALSE);
     }
 
     /* Prevent Win11 child inheritance of parent EcoQoS efficiency mode */
@@ -902,6 +965,8 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx, bool force_reload) {
     ctx->launch_conf_generation = ctx->conf_generation;
     ctx->running_rpc_enabled = ctx->rpc_enabled;
     ctx->running_rpc_secure = ctx->rpc_secure;
+    ctx->running_has_save_session = (ctx->save_session[0] != L'\0');
+    ctx->running_job_protected = job_protected;
     ctx->running_rpc_port = ctx->rpc_port;
     memcpy(ctx->running_rpc_secret, ctx->rpc_secret, sizeof(ctx->running_rpc_secret));
     ctx->running_rpc_secret[sizeof(ctx->running_rpc_secret) - 1] = '\0';
@@ -924,11 +989,23 @@ static void aria2_proc_stop(Aria2Proc *ctx) {
     if (ctx->process_handle) {
         if (WaitForSingleObject(ctx->process_handle, 0) == WAIT_TIMEOUT) {
             bool exited = false;
-            if (ctx->running_rpc_enabled && !ctx->running_rpc_secure &&
-                send_rpc_simple_method(ctx, "aria2.shutdown", ARIA2_RPC_TIMEOUT_MS)) {
-                exited = (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_OBJECT_0);
-                if (!exited && send_rpc_simple_method(ctx, "aria2.forceShutdown", ARIA2_RPC_TIMEOUT_MS)) {
-                    exited = (WaitForSingleObject(ctx->process_handle, ARIA2_FORCE_SHUTDOWN_WAIT_MS) == WAIT_OBJECT_0);
+            if (ctx->running_rpc_enabled && !ctx->running_rpc_secure) {
+                /*
+                 * 整个关机 RPC 序列共用一次 ws2_32.dll 加载与 WSAStartup，避免在
+                 * Windows 5 秒关机窗口内重复装卸 DLL；先调用 saveSession 刷盘再 shutdown。
+                 */
+                Ws2Api ws2;
+                if (ws2_acquire(&ws2)) {
+                    if (ctx->running_has_save_session) {
+                        (void)send_rpc_simple_method(&ws2, ctx, "aria2.saveSession", ARIA2_SAVE_SESSION_TIMEOUT_MS);
+                    }
+                    if (send_rpc_simple_method(&ws2, ctx, "aria2.shutdown", ARIA2_RPC_TIMEOUT_MS)) {
+                        exited = (WaitForSingleObject(ctx->process_handle, ARIA2_GRACEFUL_WAIT_MS) == WAIT_OBJECT_0);
+                        if (!exited && send_rpc_simple_method(&ws2, ctx, "aria2.forceShutdown", ARIA2_RPC_TIMEOUT_MS)) {
+                            exited = (WaitForSingleObject(ctx->process_handle, ARIA2_FORCE_SHUTDOWN_WAIT_MS) == WAIT_OBJECT_0);
+                        }
+                    }
+                    ws2_release(&ws2);
                 }
             }
             if (!exited) {
@@ -941,14 +1018,12 @@ static void aria2_proc_stop(Aria2Proc *ctx) {
     }
 }
 
-/* True when aria2.conf changed after the running process was launched. */
+/* True when aria2.conf content changed after the running process was launched. */
 bool aria2_proc_conf_stale(const Aria2Proc *ctx) {
     if (!ctx || !aria2_proc_is_running(ctx)) return false;
     return ctx->conf_generation != ctx->launch_conf_generation;
 }
 
-/* The tracker update rewrites bt-tracker and hot-applies it: that change is live,
-   so it must not keep nagging about a restart. */
 void aria2_proc_mark_conf_applied(Aria2Proc *ctx) {
     if (!ctx) return;
     ctx->launch_conf_generation = ctx->conf_generation;
@@ -977,7 +1052,6 @@ bool aria2_proc_retry_gave_up(const Aria2Proc *ctx) {
     return ctx && aria2_retry_gave_up(&ctx->retry);
 }
 
-/* Retry policy lives in retry.c so it can be tested without Win32. */
 DWORD aria2_proc_on_exited(Aria2Proc *ctx, bool *out_gave_up) {
     if (out_gave_up) *out_gave_up = false;
     if (!ctx) return 0;
@@ -1022,7 +1096,6 @@ void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap)
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
         wcsncpy(out_dir, ctx->download_dir, out_cap - 1);
     } else {
-        /* Missing or pointing at a plain file: fall back to the program folder. */
         wcsncpy(out_dir, ctx->base_dir, out_cap - 1);
     }
     out_dir[out_cap - 1] = L'\0';
@@ -1030,7 +1103,7 @@ void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap)
 
 const WCHAR *aria2_proc_active_log_path(const Aria2Proc *ctx) {
     if (!ctx) return L"";
-    if (aria2_proc_is_running(ctx) && ctx->running_log_path[0] != L'\0') {
+    if (aria2_proc_is_running(ctx)) {
         return ctx->running_log_path;
     }
     return ctx->log_path;

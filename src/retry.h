@@ -17,10 +17,12 @@ extern "C" {
  * CPU 和磁盘日志。因此重启策略由三条规则组成：
  *   1. 健康重置：只要进程连续存活 >= ARIA2_RETRY_STABLE_MS（60 秒），就视为上次
  *      运行正常，清零失败计数并恢复初始延迟；
- *   2. 指数退避：短命闪退时，每次等待时间翻倍（1s -> 2s -> 4s -> 8s -> 16s），
- *      上限为 ARIA2_RETRY_MAX_DELAY_MS（30 秒）；
- *   3. 熔断停机：连续失败达到 ARIA2_RETRY_MAX_FAILURES（5 次）后自动停手，避免
- *      无意义空转，直到用户修复 aria2.conf 或手动点击启动/重启。
+ *   2. 指数退避：前 4 次短命闪退依次等待 1s -> 2s -> 4s -> 8s 后自动重试（上限受
+ *      ARIA2_RETRY_MAX_DELAY_MS 保护）；
+ *   3. 单一事实源熔断：第 5 次（ARIA2_RETRY_MAX_FAILURES）连续失败时立即熔断、
+ *      返回 0 且 *out_gave_up=true，同时 aria2_retry_gave_up() 变为 true——
+ *      保证托盘文案、气泡提示与定时器调度三者严格一致，不再出现提前显示暂停或
+ *      熔断后仍隐式发起第 6 次启动的矛盾。
  */
 
 #define ARIA2_RETRY_STABLE_MS       (60U * 1000U)
@@ -40,11 +42,8 @@ void aria2_retry_reset(Aria2Retry *r);
 
 /*
  * 记录一次启动/运行失败（CreateProcess 失败或进程启动后过早退出）。
- * 返回下一次重试前的等待毫秒数；若重试预算已耗尽，返回 0 并将 *out_gave_up 置 true。
- *
- * 设计要点：第 5 次失败仍会返回最后一次退避延迟（给它最后一次机会），
- * 只有当这次尝试也失败后，*下一次*调用才会返回 0 并触发「已暂停自动重启」提示，
- * 确保提示只在真正停止重试的那一刻弹出一次。
+ * 前 ARIA2_RETRY_MAX_FAILURES - 1 次失败返回本次退避延时且 *out_gave_up=false；
+ * 第 ARIA2_RETRY_MAX_FAILURES 次及后续失败直接返回 0 且 *out_gave_up=true。
  */
 uint32_t aria2_retry_on_failure(Aria2Retry *r, bool *out_gave_up);
 
@@ -55,7 +54,7 @@ uint32_t aria2_retry_on_failure(Aria2Retry *r, bool *out_gave_up);
  */
 uint32_t aria2_retry_on_exit(Aria2Retry *r, uint64_t uptime_ms, bool *out_gave_up);
 
-/* 是否已经触发熔断（达到最大连续失败次数）。 */
+/* 是否已经触发熔断（与 on_failure 返回 0 严格同步）。 */
 bool aria2_retry_gave_up(const Aria2Retry *r);
 
 /* 是否正处于失败退避或已熔断状态（failures > 0）。 */

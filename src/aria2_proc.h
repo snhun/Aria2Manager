@@ -6,12 +6,12 @@
  *
  * 第一性原理设计：
  *   - 进程隔离与防残留：把 aria2c.exe 放入 Win32 Job Object（设置 KILL_ON_JOB_CLOSE），
- *     即使管理器本身被任务管理器强杀，操作系统内核也会自动回收 aria2c，绝不留僵尸进程。
+ *     检查创建、限额设置与进程分配返回值；若系统限制导致隔离失效，持久暴露降级状态。
  *   - 零线程池监管：直接把 process_handle 交给主循环的 MsgWaitForMultipleObjectsEx 等待，
  *     避免 RegisterWaitForSingleObject 提前拉起 Windows 线程池并常驻额外线程与内存。
- *   - 退出保数据：正常退出或 Windows 关机时，先在 ~2 秒预算内发本机 JSON-RPC
- *     aria2.shutdown -> aria2.forceShutdown 让 aria2 把内存进度刷入 aria2.session，
- *     超时后再兜底强杀，确保总耗时稳稳落在 Windows 5 秒 HungAppTimeout 之内。
+ *   - 退出保数据：配置未显式禁用 save-session 时自动补齐 aria2.session 闭环；正常退出
+ *     或 Windows 关机时，先发 aria2.saveSession 确认落盘，再发 aria2.shutdown ->
+ *     aria2.forceShutdown，超时后兜底强杀，整体控制在 Windows 5 秒关机时限内。
  *   - 运行期快照分离：aria2c 只在启动瞬间读取 aria2.conf；热重载后新配置和当前运行
  *     进程的配置可能不同，因此必须保留 running_* 快照供 RPC 通信和日志追踪使用。
  */
@@ -21,6 +21,7 @@
 #endif
 #include <windows.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "conf_text.h"
 #include "retry.h"
@@ -33,25 +34,36 @@ typedef struct Aria2Proc {
     bool            manual_stopped; /* 用户主动点击「停止 Aria2」，暂停自动拉起 */
 
     /*
-     * 当前正在运行的 aria2c 启动时捕获的 RPC/日志快照。
+     * 当前正在运行的 aria2c 启动时捕获的 RPC/日志/隔离快照。
      * 用户后续修改 aria2.conf 不会改变运行中进程的端口或密钥，
      * 因此优雅退出、热更新 Tracker 与日志路径必须以这组快照为准。
      */
     bool            running_rpc_enabled;
     bool            running_rpc_secure;
+    bool            running_has_save_session;
+    bool            running_job_protected;
     int             running_rpc_port;
     char            running_rpc_secret[ARIA2_CONF_SECRET_MAX];
     WCHAR           running_log_path[MAX_PATH];
 
-    /* 每次 aria2.conf 重载递增；与启动时版本号对比，判断进程是否落后于磁盘配置。 */
+    /* 仅当配置存在性或文件内容哈希真正变化时递增，避免无实质改动的 touch 误报需重启。 */
     unsigned int    conf_generation;
     unsigned int    launch_conf_generation;
+    uint64_t        conf_content_hash;
+    bool            conf_hash_valid;
 
     /* 单趟解析的 aria2.conf 缓存（按 mtime + size 增量校验，未变则零 I/O） */
     bool            conf_exists;
+    bool            conf_readable;
+    bool            conf_has_log_key;
     bool            conf_has_log;
+    bool            conf_has_log_level;
+    bool            conf_has_input_file_key;
+    bool            conf_has_save_session_key;
+    bool            conf_has_invalid_option;
     bool            rpc_enabled;
     bool            rpc_secure;
+    bool            rpc_allow_origin_all;
     FILETIME        conf_mtime;
     DWORD           conf_size_low;
     DWORD           conf_size_high;
@@ -68,7 +80,7 @@ typedef struct Aria2Proc {
 } Aria2Proc;
 
 void   aria2_set_process_ecoqos(HANDLE hproc, bool enable);
-/* 初始化路径、配置缓存与 Job Object；任何子步骤失败均自动降级而不中断启动。 */
+/* 初始化路径、配置缓存与 Job Object；任何子步骤失败均记录降级状态而不中断启动。 */
 void   aria2_proc_init(Aria2Proc *ctx);
 void   aria2_proc_refresh_conf_if_changed(Aria2Proc *ctx);
 bool   aria2_proc_start(Aria2Proc *ctx);

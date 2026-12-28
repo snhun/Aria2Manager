@@ -43,6 +43,9 @@ static TrayVisualState compute_visual_state(const Aria2Proc *proc) {
     if (proc->running_rpc_secure) {
         return TRAY_STATE_RUNNING_RPC_SECURE;
     }
+    if (!proc->running_job_protected) {
+        return TRAY_STATE_RUNNING_NO_JOB;
+    }
     if (aria2_proc_conf_stale(proc)) {
         return TRAY_STATE_RUNNING_STALE;
     }
@@ -53,6 +56,7 @@ static bool state_is_running(TrayVisualState st) {
     return st == TRAY_STATE_RUNNING ||
            st == TRAY_STATE_RUNNING_NO_RPC ||
            st == TRAY_STATE_RUNNING_RPC_SECURE ||
+           st == TRAY_STATE_RUNNING_NO_JOB ||
            st == TRAY_STATE_RUNNING_STALE;
 }
 
@@ -73,6 +77,9 @@ static const WCHAR *select_tray_tip(TrayVisualState st) {
     case TRAY_STATE_RUNNING_RPC_SECURE:
         return i18n_tr(L"Aria2 管理器 - 运行中（rpc-secure 启用）",
                        L"Aria2 Manager - Running (rpc-secure on)");
+    case TRAY_STATE_RUNNING_NO_JOB:
+        return i18n_tr(L"Aria2 管理器 - 运行中（无 Job 隔离）",
+                       L"Aria2 Manager - Running (no Job isolation)");
     case TRAY_STATE_RUNNING_STALE:
         return i18n_tr(L"Aria2 管理器 - 运行中（配置已变更，需重启）",
                        L"Aria2 Manager - Running (config changed)");
@@ -142,6 +149,9 @@ static const WCHAR *select_menu_status(TrayVisualState st) {
     case TRAY_STATE_RUNNING_RPC_SECURE:
         return i18n_tr(L"状态：Aria2 运行中（rpc-secure 启用，无法管理）",
                        L"Status: Aria2 Running (rpc-secure on, not manageable)");
+    case TRAY_STATE_RUNNING_NO_JOB:
+        return i18n_tr(L"状态：Aria2 运行中（无 Job 隔离，强杀可能残留）",
+                       L"Status: Aria2 Running (no Job isolation)");
     case TRAY_STATE_RUNNING_STALE:
         return i18n_tr(L"状态：Aria2 运行中（配置已变更）", L"Status: Aria2 Running (config changed)");
     case TRAY_STATE_MISSING_EXE:
@@ -189,14 +199,12 @@ void tray_show_balloon(TrayState *tray, const WCHAR *title, const WCHAR *msg, bo
 
 void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool tracker_busy) {
     if (!tray || !tray->hwnd || !proc) return;
-    /* 防止嵌套模态循环期间二次右键叠出第二份菜单。 */
     if (tray->menu_open) return;
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     tray->menu_open = true;
 
-    /* 单一事实来源：一次计算同时驱动托盘图标与菜单状态栏，消除重复磁盘 stat 与状态分歧。 */
     TrayVisualState st = compute_visual_state(proc);
     bool running = state_is_running(st);
     tray_apply_visual_state(tray, st);
@@ -230,15 +238,19 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     AppendMenuW(menu, MF_STRING, IDM_OPEN_APP_DIR,
                 i18n_tr(L"打开程序目录", L"Open Program Folder"));
 
+    const WCHAR *active_log = aria2_proc_active_log_path(proc);
+    bool log_enabled = (active_log && active_log[0] != L'\0');
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_TOGGLE_LOG_VIEWER,
                 log_open
                     ? i18n_tr(L"关闭日志窗口", L"Close Log Window")
-                    : i18n_tr(L"查看运行日志 (aria2.log)", L"View Log (aria2.log)"));
-    bool log_exists = win_file_exists(aria2_proc_active_log_path(proc));
+                    : (log_enabled
+                           ? i18n_tr(L"查看运行日志", L"View Log")
+                           : i18n_tr(L"查看运行日志（已关闭）", L"View Log (disabled)")));
+    bool log_exists = log_enabled && win_file_exists(active_log);
     AppendMenuW(menu, MF_STRING | (log_exists ? 0 : (MF_DISABLED | MF_GRAYED)),
                 IDM_CLEAR_LOG,
-                i18n_tr(L"清空日志 (aria2.log)", L"Clear Log (aria2.log)"));
+                i18n_tr(L"清空日志", L"Clear Log"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (autostart ? MF_CHECKED : MF_UNCHECKED),
@@ -252,10 +264,6 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     GetCursorPos(&pt);
     SetForegroundWindow(tray->hwnd);
 
-    /*
-     * TPM_RETURNCMD 让菜单选择先同步返回，再通过 PostMessage 交给主消息循环处理，
-     * 避免选「退出」时在 TrackPopupMenuEx 栈帧尚未返回前就 DestroyWindow。
-     */
     UINT cmd = TrackPopupMenuEx(menu,
                                 TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
                                 pt.x, pt.y, tray->hwnd, NULL);
@@ -263,7 +271,6 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
     DestroyMenu(menu);
 
     if (IsWindow(tray->hwnd)) {
-        /* Windows 托盘规范要求发送 WM_NULL，否则点击菜单外区域可能无法正确收起菜单。 */
         PostMessageW(tray->hwnd, WM_NULL, 0, 0);
         if (cmd != 0) {
             PostMessageW(tray->hwnd, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);

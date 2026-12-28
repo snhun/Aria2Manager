@@ -20,7 +20,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   unit-test:
@@ -81,6 +81,8 @@ jobs:
     # 依赖，这条闸门失败了发布作业照样会跑，等于没有。
     needs: [unit-test, cross-compile, static-analysis]
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
 

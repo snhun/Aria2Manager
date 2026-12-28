@@ -60,7 +60,7 @@ if(WIN32)
 
     if(MSVC)
         target_compile_options(Aria2Manager PRIVATE
-            /utf-8 /W4 /O1 /GL /Gy /Gw /GF /Zc:inline
+            /utf-8 /W4 /WX /O1 /GL /Gy /Gw /GF /Zc:inline
         )
         target_link_options(Aria2Manager PRIVATE
             /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:NO
@@ -90,7 +90,7 @@ if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
         add_executable(test_${name} tests/test_${name}.c ${ARGN})
         target_compile_definitions(test_${name} PRIVATE _CRT_SECURE_NO_WARNINGS)
         if(MSVC)
-            target_compile_options(test_${name} PRIVATE /utf-8 /W4)
+            target_compile_options(test_${name} PRIVATE /utf-8 /W4 /WX)
         else()
             target_compile_options(test_${name} PRIVATE -Wall -Wextra)
         endif()

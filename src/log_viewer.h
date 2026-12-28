@@ -47,6 +47,7 @@ typedef struct LogViewer {
     bool            utf8_tail_pending;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */
     unsigned int    line_num;
+    unsigned int    line_count;  /* 控件内当前保留的逻辑行数（顶部裁剪后同步扣减） */
     bool            at_line_start;
     bool            has_real_content;
     bool            was_minimized;

@@ -17,13 +17,18 @@ static void test_initial_state(void) {
 static void test_exponential_backoff(void) {
     Aria2Retry r;
     aria2_retry_init(&r);
+    bool gave_up = true;
 
-    assert(aria2_retry_on_failure(&r, NULL) == 1000);
+    assert(aria2_retry_on_failure(&r, &gave_up) == 1000 && !gave_up);
     assert(aria2_retry_has_failures(&r));
-    assert(aria2_retry_on_failure(&r, NULL) == 2000);
-    assert(aria2_retry_on_failure(&r, NULL) == 4000);
-    assert(aria2_retry_on_failure(&r, NULL) == 8000);
-    assert(aria2_retry_on_failure(&r, NULL) == 16000);
+    assert(!aria2_retry_gave_up(&r));
+    assert(aria2_retry_on_failure(&r, &gave_up) == 2000 && !gave_up);
+    assert(aria2_retry_on_failure(&r, &gave_up) == 4000 && !gave_up);
+    assert(aria2_retry_on_failure(&r, &gave_up) == 8000 && !gave_up);
+    assert(!aria2_retry_gave_up(&r));
+
+    /* 5th consecutive failure immediately trips the circuit breaker (returns 0). */
+    assert(aria2_retry_on_failure(&r, &gave_up) == 0 && gave_up);
     assert(r.failures == ARIA2_RETRY_MAX_FAILURES);
     assert(aria2_retry_gave_up(&r));
 }
@@ -32,17 +37,19 @@ static void test_give_up_is_reported_once(void) {
     Aria2Retry r;
     aria2_retry_init(&r);
 
-    for (uint32_t i = 0; i < ARIA2_RETRY_MAX_FAILURES; ++i) {
+    for (uint32_t i = 0; i + 1 < ARIA2_RETRY_MAX_FAILURES; ++i) {
         bool gave_up = true;
         assert(aria2_retry_on_failure(&r, &gave_up) != 0);
         assert(!gave_up);
+        assert(!aria2_retry_gave_up(&r));
     }
-    assert(aria2_retry_gave_up(&r));
 
+    /* Final failure trips immediately and stays latched on subsequent calls. */
     for (int i = 0; i < 3; ++i) {
         bool gave_up = false;
         assert(aria2_retry_on_failure(&r, &gave_up) == 0);
         assert(gave_up);
+        assert(aria2_retry_gave_up(&r));
     }
 }
 

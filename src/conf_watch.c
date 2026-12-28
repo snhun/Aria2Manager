@@ -86,11 +86,18 @@ bool conf_watch_start(const WCHAR *dir, const WCHAR *conf_path) {
 }
 
 HANDLE conf_watch_wait_handle(void) {
-    return (s_change && !s_paused) ? s_change : NULL;
+    /*
+     * Both the initial 250 ms debounce and any bounded stat-retry wait keep the
+     * directory handle out of MsgWaitForMultipleObjectsEx so unrelated writes
+     * (aria2.log / aria2.session) cannot fire conf_watch_on_signaled() and reset
+     * s_retry_left back to full, which would turn 4 bounded retries into endless
+     * 4 Hz polling.
+     */
+    return (s_change && !s_paused && s_retry_left == 0) ? s_change : NULL;
 }
 
 void conf_watch_on_signaled(HWND hwnd) {
-    if (!s_change || s_paused) return;
+    if (!s_change || s_paused || s_retry_left > 0) return;
     if (!hwnd || !SetTimer(hwnd, IDT_CONF_DEBOUNCE, CONF_WATCH_DEBOUNCE_MS, NULL)) {
         /* 无法挂载去抖定时器时立即重装监听，避免 s_paused 永久卡死 */
         if (!FindNextChangeNotification(s_change)) {
@@ -118,8 +125,7 @@ bool conf_watch_on_debounce_timer(HWND hwnd) {
         /*
          * Re-arm BEFORE reading metadata: if aria2.conf is edited while or
          * right after we stat it, the handle becomes signalled again and the
-         * next wait catches it. Calling FindNextChangeNotification after the
-         * stat would reset a change that landed in the gap and lose it.
+         * next wait catches it.
          */
         if (!FindNextChangeNotification(s_change)) {
             conf_watch_stop();

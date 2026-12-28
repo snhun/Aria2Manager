@@ -200,19 +200,6 @@ static void theme_apply(LogViewer *lv, bool force) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Small formatters (no CRT per line)                                         */
-/* ------------------------------------------------------------------------- */
-
-static uint64_t fnv1a_64(const char *data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (unsigned char)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-/* ------------------------------------------------------------------------- */
 /* Log tail engine                                                            */
 /* ------------------------------------------------------------------------- */
 
@@ -220,6 +207,7 @@ static void sync_menu_state(LogViewer *lv, bool file_exists);
 
 static void reset_placeholder(LogViewer *lv, const WCHAR *placeholder) {
     lv->line_num = 1;
+    lv->line_count = 0;
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->follow = true;
@@ -263,6 +251,7 @@ static void store_file_id(LogViewer *lv, const BY_HANDLE_FILE_INFORMATION *finfo
 static void reset_viewer_state(LogViewer *lv) {
     reset_read_cache(lv);
     lv->line_num = 1;
+    lv->line_count = 0;
     lv->at_line_start = true;
     lv->has_real_content = false;
     lv->was_minimized = false;
@@ -334,8 +323,10 @@ static void invalidate_status(LogViewer *lv) {
  * the old text goes in one step, so this runs rarely (once per ~48 K new
  * characters) and the one-off copy of the control text is cheap.
  */
-static int trim_oldest_lines(HWND edit, int cur_len, int incoming, int *out_vis_lines) {
+static int trim_oldest_lines(HWND edit, int cur_len, int incoming,
+                             int *out_vis_lines, unsigned int *out_logical_lines) {
     *out_vis_lines = 0;
+    *out_logical_lines = 0;
     long long excess = (long long)cur_len + (long long)incoming - LOG_TRIM_THRESHOLD;
     if (cur_len <= 0 || excess <= 0) return 0;
 
@@ -354,6 +345,13 @@ static int trim_oldest_lines(HWND edit, int cur_len, int incoming, int *out_vis_
             break;
         }
     }
+    unsigned int logical = 0;
+    for (int i = 0; i < cut; ++i) {
+        if (text[i] == L'\n') logical++;
+    }
+    if (cut == got && got > 0 && text[got - 1] != L'\n') {
+        logical++;
+    }
     free(text);
     if (cut <= 0) return 0;
 
@@ -363,6 +361,7 @@ static int trim_oldest_lines(HWND edit, int cur_len, int incoming, int *out_vis_
     int new_len = GetWindowTextLengthW(edit);
     if (new_len >= cur_len) return 0;   /* the control refused the edit */
     *out_vis_lines = vis_lines;
+    *out_logical_lines = logical;
     return cur_len - new_len;
 }
 
@@ -438,10 +437,17 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             int trim_need = (est_incoming > LOG_TRIM_THRESHOLD)
                                 ? LOG_TRIM_THRESHOLD
                                 : (int)est_incoming;
-            trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, trim_need, &trimmed_lines);
+            unsigned int trimmed_logical = 0;
+            trimmed_chars = trim_oldest_lines(lv->edit_hwnd, cur_len, trim_need,
+                                              &trimmed_lines, &trimmed_logical);
             cur_len -= trimmed_chars;
             if (cur_len == 0) {
                 lv->at_line_start = true;
+                lv->line_count = 0;
+            } else {
+                lv->line_count = (lv->line_count > trimmed_logical)
+                                     ? (lv->line_count - trimmed_logical)
+                                     : 0U;
             }
         }
     }
@@ -468,6 +474,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
             /* The prefix is a display counter, not a file offset: dropped lines
                were never shown, so the first visible one is line 1 again. */
             lv->line_num = 1;
+            lv->line_count = 0;
             lv->at_line_start = true;
         }
 
@@ -501,6 +508,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                 if (lv->at_line_start) {
                     if (o + LOG_LINE_OVERHEAD_W + 1 >= norm_cap) break;
                     o += log_format_line_prefix(norm + o, lv->line_num++);
+                    lv->line_count++;
                     lv->at_line_start = false;
                 }
                 if (o + 1 >= norm_cap) break;
@@ -598,7 +606,7 @@ static bool verify_tail_unchanged(HANDLE hfile, LONGLONG fsize, const LogViewer 
     char sample[LOG_TAIL_HASH_BYTES];
     DWORD rb = 0;
     if (!ReadFile(hfile, sample, sample_len, &rb, NULL) || rb != sample_len) return false;
-    return fnv1a_64(sample, rb) == lv->tail_hash;
+    return aria2_fnv1a_64(sample, rb) == lv->tail_hash;
 }
 
 static void clear_missing_log_view(LogViewer *lv) {
@@ -613,6 +621,17 @@ static void clear_missing_log_view(LogViewer *lv) {
 
 static void refresh_log_content(LogViewer *lv, bool initial_load) {
     if (!lv || !lv->edit_hwnd) return;
+
+    if (lv->log_path[0] == L'\0') {
+        sync_menu_state(lv, false);
+        if (initial_load || lv->has_real_content || lv->have_file_id) {
+            reset_read_cache(lv);
+            reset_placeholder(lv, i18n_tr(L"（已在 aria2.conf 中关闭文件日志）",
+                                          L"(File logging is disabled in aria2.conf)"));
+            invalidate_status(lv);
+        }
+        return;
+    }
 
     bool mtime_changed_same_size = false;
     if (!initial_load) {
@@ -786,7 +805,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
                 lv->last_mtime = cur_mtime;
                 if (valid_bytes > 0) {
                     DWORD tail_len = (valid_bytes >= LOG_TAIL_HASH_BYTES) ? LOG_TAIL_HASH_BYTES : (DWORD)valid_bytes;
-                    lv->tail_hash = fnv1a_64(buf + (valid_bytes - tail_len), tail_len);
+                    lv->tail_hash = aria2_fnv1a_64(buf + (valid_bytes - tail_len), tail_len);
                     lv->tail_hash_len = tail_len;
                 } else if (full_reload) {
                     lv->tail_hash = 0;
@@ -814,7 +833,7 @@ static void paint_status_text(LogViewer *lv, HDC hdc, const RECT *bar) {
     WCHAR size_txt[32];
     log_format_bytes(size_txt, 32, lv->file_bytes);
 
-    unsigned int lines = lv->has_real_content ? (lv->line_num - 1U) : 0U;
+    unsigned int lines = lv->has_real_content ? lv->line_count : 0U;
     const WCHAR *follow = lv->follow ? i18n_tr(L"跟随中", L"following")
                                      : i18n_tr(L"已暂停", L"paused");
     _snwprintf(right, 128, L"%ls · %u %ls · %ls",
@@ -1026,7 +1045,9 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         layout_children(lv);
 
         refresh_log_content(lv, true);
-        SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
+        if (lv->log_path[0] != L'\0') {
+            SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
+        }
         return 0;
     }
 
@@ -1100,7 +1121,9 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
                     if (full) {
                         invalidate_status(lv);
                     }
-                    SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
+                    if (lv->log_path[0] != L'\0') {
+                        SetTimer(hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
+                    }
                 }
             }
         }
@@ -1161,7 +1184,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             break;
         case LOG_BTN_OPEN_ID: {
             if (win_file_exists(lv->log_path)) {
-                shell_open_path(lv->log_path);
+                shell_open_text_file(lv->log_path);
             }
             break;
         }
@@ -1264,13 +1287,14 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 /* ------------------------------------------------------------------------- */
 
 static void format_log_window_title(const WCHAR *log_path, WCHAR *out, size_t cap) {
-    const WCHAR *base = L"aria2.log";
     if (log_path && log_path[0] != L'\0') {
         const WCHAR *slash = wcsrchr(log_path, L'\\');
-        base = (slash && slash[1] != L'\0') ? (slash + 1) : log_path;
+        const WCHAR *base = (slash && slash[1] != L'\0') ? (slash + 1) : log_path;
+        _snwprintf(out, cap, L"%ls · %ls",
+                   i18n_tr(L"Aria2 运行日志", L"Aria2 Log"), base);
+    } else {
+        _snwprintf(out, cap, L"%ls", i18n_tr(L"Aria2 运行日志", L"Aria2 Log"));
     }
-    _snwprintf(out, cap, L"%ls · %ls",
-               i18n_tr(L"Aria2 运行日志", L"Aria2 Log"), base);
     out[cap - 1] = L'\0';
 }
 
@@ -1382,6 +1406,11 @@ void log_viewer_set_path(LogViewer *lv, const WCHAR *log_path) {
     bool minimized = (IsIconic(lv->hwnd) != FALSE);
     reset_viewer_state(lv);
     lv->was_minimized = minimized;
+    if (lv->log_path[0] == L'\0') {
+        KillTimer(lv->hwnd, LOG_REFRESH_TIMER_ID);
+    } else if (!minimized) {
+        SetTimer(lv->hwnd, LOG_REFRESH_TIMER_ID, LOG_REFRESH_INTERVAL_MS, NULL);
+    }
     if (!minimized) {
         refresh_log_content(lv, true);
         invalidate_status(lv);

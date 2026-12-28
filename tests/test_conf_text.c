@@ -8,60 +8,12 @@
 #include <string.h>
 
 
-static void test_conf_splitter(void) {
-    char key[64];
-    char val[256];
-
-    assert(aria2_conf_split_line("  bt-tracker = udp://a:80/announce \r\n", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(key, "bt-tracker") == 0);
-    assert(strcmp(val, "udp://a:80/announce") == 0);
-
-    assert(aria2_conf_split_line("log=\"C:\\My Logs\\aria2.log\"", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(key, "log") == 0);
-    assert(strcmp(val, "C:\\My Logs\\aria2.log") == 0);
-
-    /* Empty values are legal; blank, comment and key-less lines are not. */
-    assert(aria2_conf_split_line("bt-tracker=", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(key, "bt-tracker") == 0);
-    assert(val[0] == '\0');
-
-    /* A UTF-8 BOM at the start of a line is skipped, values keep their case. */
-    assert(aria2_conf_split_line("\xEF\xBB\xBF" "rpc-listen-port=6801\r\n", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(key, "rpc-listen-port") == 0);
-    assert(strcmp(val, "6801") == 0);
-
-    assert(!aria2_conf_split_line("   \t\r\n", key, sizeof(key), val, sizeof(val)));
-    assert(!aria2_conf_split_line("   # dir=C:/x", key, sizeof(key), val, sizeof(val)));
-    assert(!aria2_conf_split_line("no-equals-sign", key, sizeof(key), val, sizeof(val)));
-    assert(!aria2_conf_split_line("=value-without-key", key, sizeof(key), val, sizeof(val)));
-
-    /* Values that do not fit are refused, keys that do not fit likewise. */
-    char tiny_key[4];
-    assert(!aria2_conf_split_line("enable-rpc=true", tiny_key, sizeof(tiny_key), val, sizeof(val)));
-    char tiny_val[4];
-    assert(!aria2_conf_split_line("dir=C:/Downloads", key, sizeof(key), tiny_val, sizeof(tiny_val)));
-
-    /* A single pair of wrapping quotes is stripped, inner quotes are kept. */
-    assert(aria2_conf_split_line("dir=\"C:/a b\"", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(val, "C:/a b") == 0);
-    assert(aria2_conf_split_line("dir=\"\"quoted\"\"", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(val, "\"quoted\"") == 0);
-}
-
-static void test_conf_key_equals(void) {
-    assert(aria2_conf_key_equals("dir", "dir"));
-    assert(aria2_conf_key_equals("DIR", "dir"));
-    assert(aria2_conf_key_equals("Rpc-Listen-Port", "rpc-listen-port"));
-
-    /* Length must match exactly: no prefix or suffix matches. */
-    assert(!aria2_conf_key_equals("directory", "dir"));
-    assert(!aria2_conf_key_equals("dir-extra", "dir"));
-    assert(!aria2_conf_key_equals("di", "dir"));
-    assert(!aria2_conf_key_equals("", "dir"));
-    assert(!aria2_conf_key_equals("dir", ""));
-    assert(aria2_conf_key_equals("", ""));
-    assert(!aria2_conf_key_equals(NULL, "dir"));
-    assert(!aria2_conf_key_equals("dir", NULL));
+static void test_fnv1a_64(void) {
+    /* Standard FNV-1a 64-bit test vectors. */
+    assert(aria2_fnv1a_64("", 0) == 14695981039346656037ULL);
+    assert(aria2_fnv1a_64(NULL, 0) == 14695981039346656037ULL);
+    assert(aria2_fnv1a_64("foobar", 6) == 0x85944171f73967e8ULL);
+    assert(aria2_fnv1a_64("a", 1) != aria2_fnv1a_64("b", 1));
 }
 
 static void test_tracker_sanitizer_and_conf_updater(void) {
@@ -181,6 +133,11 @@ static void test_tracker_edge_cases(void) {
     /* Trailing comma does not produce an empty entry. */
     assert(aria2_sanitize_trackers("udp://a.example:80/announce,", 28, out, sizeof(out)) == 1);
     assert(strcmp(out, "udp://a.example:80/announce") == 0);
+
+    /* Uppercase schemes are accepted cleanly via locale-independent ASCII folding. */
+    const char *upper = "UDP://a.example:80/announce\nHTTPS://b.example/announce\n";
+    assert(aria2_sanitize_trackers(upper, strlen(upper), out, sizeof(out)) == 2);
+    assert(strcmp(out, "UDP://a.example:80/announce,HTTPS://b.example/announce") == 0);
 }
 
 static void test_conf_updater_edge_cases(void) {
@@ -234,8 +191,7 @@ static void test_json_escape(void) {
 
 static void test_bom_short_buffers(void) {
     char out[512];
-    char key[64];
-    char val[256];
+    Aria2ConfSettings st;
 
     /*
      * Every BOM-aware entry point must tolerate inputs shorter than a BOM
@@ -260,12 +216,16 @@ static void test_bom_short_buffers(void) {
                                            out, sizeof(out)) != (size_t)-1);
     assert(strcmp(out, "\xEF\xBB\xBF" "dir=D:/x\r\nbt-tracker=udp://a:80\r\n") == 0);
 
-    /* The per-line splitter follows the same rule. */
-    assert(!aria2_conf_split_line("", key, sizeof(key), val, sizeof(val)));
-    assert(!aria2_conf_split_line("\xEF", key, sizeof(key), val, sizeof(val)));
-    assert(!aria2_conf_split_line("\xEF\xBB", key, sizeof(key), val, sizeof(val)));
-    assert(aria2_conf_split_line("\xEF\xBB\xBF" "dir=D:/x", key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(key, "dir") == 0 && strcmp(val, "D:/x") == 0);
+    /* aria2_conf_parse_settings handles short buffers and BOMs safely. */
+    aria2_conf_parse_settings("", 0, true, &st);
+    assert(st.download_dir[0] == '\0');
+    aria2_conf_parse_settings("\xEF", 1, true, &st);
+    assert(st.download_dir[0] == '\0');
+    aria2_conf_parse_settings("\xEF\xBB", 2, true, &st);
+    assert(st.download_dir[0] == '\0');
+    const char *bom_dir = "\xEF\xBB\xBF" "dir=D:/x";
+    aria2_conf_parse_settings(bom_dir, strlen(bom_dir), true, &st);
+    assert(strcmp(st.download_dir, "D:/x") == 0);
 
     /* And the tracker sanitiser, which is the only length-based caller. */
     assert(aria2_sanitize_trackers("\xEF", 1, out, sizeof(out)) == 0);
@@ -326,32 +286,74 @@ static void test_tracker_dedup_across_growth(void) {
     free(out);
 }
 
-static void test_long_values(void) {
-    /*
-     * The parser used to hand the splitter a fixed 1024 byte value buffer. The
-     * splitter refuses values that do not fit (it never truncates), so every
-     * line longer than that was silently ignored - a realistic `bt-tracker=`
-     * list is already several KB. The buffer is now sized per line; this pins
-     * the contract the parser relies on.
-     */
-    static char line[8192];
-    static char val[8192];
-    char key[64];
+static void test_aria2_upstream_semantics(void) {
+    Aria2ConfSettings st;
 
-    size_t p = 0;
-    p += (size_t)snprintf(line + p, sizeof(line) - p, "bt-tracker=");
+    /* 1. Outer quotes are NOT stripped (matches aria2 OptionParser). */
+    const char *q_secret = "rpc-secret=\"abc\"\r\nlog=\"aria2.log\"\r\n";
+    aria2_conf_parse_settings(q_secret, strlen(q_secret), true, &st);
+    assert(strcmp(st.rpc_secret, "\"abc\"") == 0);
+    assert(strcmp(st.log_path, "\"aria2.log\"") == 0);
+    assert(st.has_log_key);
+    assert(st.has_log);
+
+    /* 2. Empty OPT_ARG boolean means true (enable-rpc= / rpc-secure= / rpc-allow-origin-all=). */
+    const char *empty_bools = "enable-rpc=\nrpc-secure=\nrpc-allow-origin-all=\n";
+    aria2_conf_parse_settings(empty_bools, strlen(empty_bools), true, &st);
+    assert(st.rpc_enabled);
+    assert(st.rpc_secure);
+    assert(st.rpc_allow_origin_all);
+    assert(!st.has_invalid_option);
+
+    /* 3. Non-lowercase or numeric booleans (TRUE / 1) are rejected by aria2 -> has_invalid_option. */
+    const char *bad_bool1 = "enable-rpc=TRUE\n";
+    aria2_conf_parse_settings(bad_bool1, strlen(bad_bool1), true, &st);
+    assert(!st.rpc_enabled);
+    assert(st.has_invalid_option);
+
+    const char *bad_bool2 = "enable-rpc=1\n";
+    aria2_conf_parse_settings(bad_bool2, strlen(bad_bool2), true, &st);
+    assert(!st.rpc_enabled);
+    assert(st.has_invalid_option);
+
+    /* 4. Keys are strictly case-sensitive (Enable-RPC is unknown to aria2). */
+    const char *upper_key = "Enable-RPC=true\nRPC-Listen-Port=6801\n";
+    aria2_conf_parse_settings(upper_key, strlen(upper_key), true, &st);
+    assert(!st.rpc_enabled);
+    assert(st.rpc_port == ARIA2_CONF_DEFAULT_RPC_PORT);
+
+    /* 5. Explicit log=, log=-, log-level=, save-session=, input-file= presence flags. */
+    const char *presence = "log=\nlog-level=warn\nsave-session=\ninput-file=\n";
+    aria2_conf_parse_settings(presence, strlen(presence), true, &st);
+    assert(st.has_log_key);
+    assert(!st.has_log);
+    assert(st.has_log_level);
+    assert(st.has_save_session_key);
+    assert(st.save_session[0] == '\0');
+    assert(st.has_input_file_key);
+    assert(st.input_file[0] == '\0');
+
+    /* 6. Long bt-tracker= line (> 4 KB) does not disrupt parsing of subsequent keys. */
+    static char big_conf[8192];
+    size_t p = (size_t)snprintf(big_conf, sizeof(big_conf), "bt-tracker=");
     for (int i = 0; i < 134; ++i) {
-        p += (size_t)snprintf(line + p, sizeof(line) - p, "%sudp://t%d.example.org:6969/announce",
+        p += (size_t)snprintf(big_conf + p, sizeof(big_conf) - p, "%sudp://t%d.example.org:6969/announce",
                               i ? "," : "", i);
     }
-    assert(p > 4096);
-    assert(aria2_conf_split_line(line, key, sizeof(key), val, sizeof(val)));
-    assert(strcmp(key, "bt-tracker") == 0);
-    assert(strlen(val) == p - strlen("bt-tracker="));
+    p += (size_t)snprintf(big_conf + p, sizeof(big_conf) - p, "\nenable-rpc=true\nrpc-listen-port=6805\n");
+    aria2_conf_parse_settings(big_conf, p, true, &st);
+    assert(st.rpc_enabled);
+    assert(st.rpc_port == 6805);
 
-    /* A buffer that is genuinely too small must still be refused, not clipped. */
-    char tiny[64];
-    assert(!aria2_conf_split_line(line, key, sizeof(key), tiny, sizeof(tiny)));
+    /* 7. Oversized invalid boolean/port (> ARIA2_CONF_PATH_MAX) flags has_invalid_option. */
+    static char huge_bool[ARIA2_CONF_PATH_MAX + 64];
+    size_t hb = (size_t)snprintf(huge_bool, sizeof(huge_bool), "enable-rpc=");
+    memset(huge_bool + hb, 'x', ARIA2_CONF_PATH_MAX + 16);
+    hb += ARIA2_CONF_PATH_MAX + 16;
+    huge_bool[hb++] = '\n';
+    huge_bool[hb] = '\0';
+    aria2_conf_parse_settings(huge_bool, hb, true, &st);
+    assert(st.has_invalid_option);
 }
 
 static void test_parse_settings(void) {
@@ -515,8 +517,7 @@ static void test_parse_settings(void) {
 
 int main(void) {
     test_path_normalization();
-    test_conf_splitter();
-    test_conf_key_equals();
+    test_fnv1a_64();
     test_tracker_sanitizer_and_conf_updater();
     test_tracker_edge_cases();
     test_conf_updater_edge_cases();
@@ -535,7 +536,7 @@ int main(void) {
     }
     test_bom_short_buffers();
     test_tracker_dedup_across_growth();
-    test_long_values();
+    test_aria2_upstream_semantics();
     test_parse_settings();
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;

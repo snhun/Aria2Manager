@@ -5,41 +5,37 @@
 #include <stdio.h>
 #include <string.h>
 
-void shell_open_path(const WCHAR *path) {
-    if (!path || !*path) return;
-
-    WCHAR win_dir[MAX_PATH];
-    UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return;
-
-    WCHAR explorer_exe[MAX_PATH + 16];
-    const WCHAR *sep = win_path_sep(win_dir);
-    int n1 = _snwprintf(explorer_exe, sizeof(explorer_exe) / sizeof(WCHAR), L"%ls%lsexplorer.exe", win_dir, sep);
-    if (n1 < 0 || (size_t)n1 >= sizeof(explorer_exe) / sizeof(WCHAR)) return;
+static void launch_detached_with_arg(const WCHAR *exe_path, const WCHAR *work_dir,
+                                     const WCHAR *target_path, bool strip_trailing_slash) {
+    if (!exe_path || !*exe_path || !target_path || !*target_path) return;
 
     WCHAR clean_path[1024];
-    size_t plen = wcslen(path);
+    size_t plen = wcslen(target_path);
     if (plen >= sizeof(clean_path) / sizeof(WCHAR)) return;
-    if (wcschr(path, L'"') != NULL) return; /* disallow quote injection into explorer.exe */
-    memcpy(clean_path, path, (plen + 1) * sizeof(WCHAR));
+    if (wcschr(target_path, L'"') != NULL) return; /* disallow quote injection */
+    memcpy(clean_path, target_path, (plen + 1) * sizeof(WCHAR));
 
-    while (plen > 1 && clean_path[plen - 1] == L'\\') {
-        if (plen == 3 && clean_path[1] == L':') {
-            break;
+    if (strip_trailing_slash) {
+        while (plen > 1 && clean_path[plen - 1] == L'\\') {
+            if (plen == 3 && clean_path[1] == L':') {
+                break;
+            }
+            clean_path[--plen] = L'\0';
         }
-        clean_path[--plen] = L'\0';
     }
 
     /* Paths ending in '\' (e.g. drive roots like "D:\") must not be wrapped in
-       quotes because \" escapes the closing quote in Windows argument parsing. */
-    bool ends_with_slash = (clean_path[plen - 1] == L'\\');
+       quotes because \" escapes the closing quote in Windows argument parsing.
+       A text file path (strip_trailing_slash == false) can never end in '\'. */
+    bool ends_with_slash = (plen > 0 && clean_path[plen - 1] == L'\\');
+    if (ends_with_slash && !strip_trailing_slash) return;
 
     WCHAR cmdline[MAX_PATH + 1024 + 32];
     int n2;
     if (ends_with_slash) {
-        n2 = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" %ls", explorer_exe, clean_path);
+        n2 = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" %ls", exe_path, clean_path);
     } else {
-        n2 = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" \"%ls\"", explorer_exe, clean_path);
+        n2 = _snwprintf(cmdline, sizeof(cmdline) / sizeof(WCHAR), L"\"%ls\" \"%ls\"", exe_path, clean_path);
     }
     if (n2 < 0 || (size_t)n2 >= sizeof(cmdline) / sizeof(WCHAR)) return;
 
@@ -49,11 +45,41 @@ void shell_open_path(const WCHAR *path) {
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
 
-    /* Use win_dir as CWD so explorer.exe does not inherit and hold a lock on
-       the portable app directory (e.g. when running from a removable drive). */
-    if (CreateProcessW(explorer_exe, cmdline, NULL, NULL, FALSE,
-                       NORMAL_PRIORITY_CLASS, NULL, win_dir, &si, &pi)) {
+    /* Use a system directory as CWD so the launched process never inherits and
+       holds a lock on the portable app directory (e.g. on a removable drive). */
+    if (CreateProcessW(exe_path, cmdline, NULL, NULL, FALSE,
+                       NORMAL_PRIORITY_CLASS, NULL, work_dir, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
+}
+
+void shell_open_path(const WCHAR *path) {
+    if (!path || !*path) return;
+
+    WCHAR win_dir[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    WCHAR explorer_exe[MAX_PATH + 16];
+    int n1 = _snwprintf(explorer_exe, sizeof(explorer_exe) / sizeof(WCHAR),
+                        L"%ls%lsexplorer.exe", win_dir, win_path_sep(win_dir));
+    if (n1 < 0 || (size_t)n1 >= sizeof(explorer_exe) / sizeof(WCHAR)) return;
+
+    launch_detached_with_arg(explorer_exe, win_dir, path, true);
+}
+
+void shell_open_text_file(const WCHAR *path) {
+    if (!path || !*path) return;
+
+    WCHAR sys_dir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    WCHAR notepad_exe[MAX_PATH + 16];
+    int n1 = _snwprintf(notepad_exe, sizeof(notepad_exe) / sizeof(WCHAR),
+                        L"%ls%lsnotepad.exe", sys_dir, win_path_sep(sys_dir));
+    if (n1 < 0 || (size_t)n1 >= sizeof(notepad_exe) / sizeof(WCHAR)) return;
+
+    launch_detached_with_arg(notepad_exe, sys_dir, path, false);
 }

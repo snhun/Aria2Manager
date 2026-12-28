@@ -47,7 +47,9 @@ max-overall-upload-limit=0
 #   2) 托盘「更新 BT Tracker」依赖 RPC 把新列表热加载到运行中的 aria2c，无需重启下载。
 #   3) AriaNg / Aria2 Explorer 等浏览器前端也通过这个端口管理任务。
 enable-rpc=true
-rpc-allow-origin-all=true
+# 默认关闭跨域访问（CORS），防止任意网页在未设 rpc-secret 时操控本机 aria2c。
+# 若需配合 AriaNg 等网页前端使用，请先在下方设置强密钥 rpc-secret，再改为 true。
+rpc-allow-origin-all=false
 # 仅监听 127.0.0.1 本机回环，防止局域网/公网他人控制你的下载器
 rpc-listen-all=false
 rpc-listen-port=6800
