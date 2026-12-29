@@ -48,6 +48,17 @@ void conf_watch_on_signaled(HWND hwnd);
 bool conf_watch_on_debounce_timer(HWND hwnd);
 
 /*
+ * 安排一次短延时（50ms）全量复核：供调用方在首次观测到配置缺失（等待第 2 次确认）
+ * 或文件被独占锁暂不可读时触发单次补偿重检。
+ * - 若已最终停止（conf_watch_stop）或无有效窗口句柄，为空操作；
+ * - 若已有防抖（WATCH_TIMER_DEBOUNCE）或补偿重试（WATCH_TIMER_ERROR_RETRY）挂起，
+ *   保持原定时器不动；
+ * - 否则挂起 WATCH_TIMER_ERROR_RETRY（期间 conf_watch_wait_handle() 返回 NULL），
+ *   到期由 conf_watch_on_debounce_timer() 返回 true 并恢复事件监听（或退回降级轮询）。
+ */
+void conf_watch_schedule_recheck(HWND hwnd);
+
+/*
  * 最终停止：取消挂起 I/O（最多有界等待 1 秒；超时则隔离放弃旧会话内存与句柄，绝不产生
  * UAF）、KillTimer、释放状态并置位 s_final_stopped。此后 on_idle_timer / on_signaled /
  * handle_broken 均不会再重启监听，直到下次显式调用 conf_watch_start。

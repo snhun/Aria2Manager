@@ -21,6 +21,7 @@
 #define IDLE_MEM_TRIM_DELAY_MS      5000UL
 #define TRAY_RETRY_INTERVAL_MS      1500UL
 #define TRAY_RETRY_MAX_ATTEMPTS     20U
+#define CONF_UNREADABLE_MAX_RETRIES 3U
 #define ALREADY_RUNNING_THROTTLE_MS 3000ULL
 
 static const WCHAR kWindowClass[]      = L"Aria2ManagerHiddenWnd";
@@ -33,6 +34,9 @@ typedef struct AppContext {
     TrayState    tray;
     LogViewer    log_viewer;
     unsigned int tray_retry_count;
+    unsigned int last_handled_conf_gen;
+    unsigned int conf_unreadable_retries;
+    bool         last_handled_oversized;
     bool         cleaned_up;
     bool         shutdown_reason_set;
     bool         startup_notice_shown;
@@ -124,6 +128,8 @@ static void after_start_attempt(HWND hwnd, bool started, bool user_initiated) {
     }
     tray_update_status(&g_app.tray, &g_app.proc);
     log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
+    g_app.last_handled_conf_gen = g_app.proc.conf_generation;
+    g_app.last_handled_oversized = g_app.proc.conf_oversized;
 }
 
 static void handle_aria2_exited(HWND hwnd) {
@@ -148,9 +154,33 @@ static void handle_aria2_exited(HWND hwnd) {
 static void refresh_conf_and_apply(HWND hwnd) {
     if (g_app.cleaned_up) return;
     /* 目录监听已确认 aria2.conf 发生写入，绕过 mtime+size 捷径直接按内容哈希核对。 */
-    unsigned int prev_gen = g_app.proc.conf_generation;
-    bool prev_oversized = g_app.proc.conf_oversized;
+    unsigned int prev_gen = g_app.last_handled_conf_gen;
+    bool prev_oversized = g_app.last_handled_oversized;
     aria2_proc_refresh_conf_force(&g_app.proc);
+
+    if (g_app.proc.conf_missing_streak > 0) {
+        /* 首次观测缺失等待第 2 次确认：安排短延时复核，暂不落账 last_handled_*。 */
+        conf_watch_schedule_recheck(hwnd);
+        tray_update_status(&g_app.tray, &g_app.proc);
+        log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
+        return;
+    }
+
+    if (g_app.proc.conf_exists && !g_app.proc.conf_readable && !g_app.proc.conf_oversized) {
+        /* 锁文件或暂不可读：最多 3 次短延时复核，避免持久 ACL 拒绝下无限轮询；暂不落账 last_handled_*。 */
+        if (g_app.conf_unreadable_retries < CONF_UNREADABLE_MAX_RETRIES) {
+            g_app.conf_unreadable_retries++;
+            conf_watch_schedule_recheck(hwnd);
+        }
+        tray_update_status(&g_app.tray, &g_app.proc);
+        log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
+        return;
+    }
+    g_app.conf_unreadable_retries = 0;
+
+    g_app.last_handled_conf_gen = g_app.proc.conf_generation;
+    g_app.last_handled_oversized = g_app.proc.conf_oversized;
+
     /*
      * Only a real content/existence change (conf_generation bump) may re-arm
      * the retry backoff. A plain touch or a degraded-mode poll must never
@@ -279,8 +309,10 @@ static void cleanup_once(void) {
 
     tracker_updater_cancel();          /* short join (<= 300 ms) of any still-running worker */
     log_viewer_close(&g_app.log_viewer);
-    /* 仅在正常退出清理完成后才抑制下次启动的崩溃提醒；进程再次崩溃退出则仍会提醒。 */
-    crash_handler_mark_notified();
+    /* 仅在本次运行已展示启动提示且正常退出清理完成后，才抑制下次启动的崩溃提醒；进程再次崩溃退出则仍会提醒。 */
+    if (g_app.startup_notice_shown) {
+        crash_handler_mark_notified();
+    }
     tray_cleanup(&g_app.tray);
 }
 
@@ -355,6 +387,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         unsigned long count = (unsigned long)(size_t)lparam;
         if (wparam == TRACKER_UPDATE_WRITTEN) {
             aria2_proc_refresh_conf_force(&g_app.proc);
+            bool written_matches = tracker_updater_matches_written_meta(
+                &g_app.proc.conf_mtime, g_app.proc.conf_size_low, g_app.proc.conf_size_high);
+            if (written_matches) {
+                /* 仅由我们写入 Tracker 引起的改动不视为用户修复配置，避免误触发已熔断重启。 */
+                g_app.last_handled_conf_gen = g_app.proc.conf_generation;
+                g_app.last_handled_oversized = g_app.proc.conf_oversized;
+            }
             bool conf_clean = false;
             char *clean_csv = tracker_updater_take_pending_trackers(&conf_clean);
             bool running = aria2_proc_is_running(&g_app.proc);
@@ -384,10 +423,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                            count);
             }
             msg_buf[(sizeof(msg_buf) / sizeof(WCHAR)) - 1] = L'\0';
-            if (applied && conf_clean &&
-                tracker_updater_matches_written_meta(&g_app.proc.conf_mtime,
-                                                     g_app.proc.conf_size_low,
-                                                     g_app.proc.conf_size_high)) {
+            if (applied && conf_clean && written_matches) {
                 /* Only clear stale flag if the file on disk still matches what we wrote. */
                 aria2_proc_mark_conf_applied(&g_app.proc);
             }
