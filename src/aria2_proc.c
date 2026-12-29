@@ -238,7 +238,7 @@ static void format_default_file_path(const WCHAR *base_dir, const WCHAR *filenam
 /*
  * Reset every conf-derived field. `has_conf` keeps the launch mode stable: the
  * cache keeps `conf_exists=true` (never silently downgrading to the no-conf
- * launch path) so start_ex can refuse to launch until the conf is readable again.
+ * launch path) so aria2_proc_start can refuse to launch until the conf is readable again.
  */
 static void reset_conf_derived(Aria2Proc *ctx, bool has_conf, bool readable) {
     ctx->conf_exists = has_conf;
@@ -759,8 +759,7 @@ static bool connect_with_timeout(const Ws2Api *ws2, SOCKET sock, const struct so
 }
 
 static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *json_body,
-                                    size_t body_len, DWORD timeout_ms, bool *out_sent) {
-    if (out_sent) *out_sent = false;
+                                    size_t body_len, DWORD timeout_ms) {
     if (!ws2 || !ws2->hmod) return false;
     if (port <= 0 || port > 65535) port = ARIA2_CONF_DEFAULT_RPC_PORT;
 
@@ -792,7 +791,6 @@ static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *jso
                 hdr_len > 0 && hdr_len < (int)sizeof(header) &&
                 send_http_post(ws2, sock, header, (size_t)hdr_len, json_body, body_len,
                                start_tick, timeout_ms)) {
-                if (out_sent) *out_sent = true;
                 char resp[2048];
                 size_t total = 0;
                 Aria2RpcRecvState rstate;
@@ -847,20 +845,19 @@ static bool send_local_rpc_ex(int port, const char *json_body, size_t body_len, 
     if (!ws2_acquire(&ws2)) {
         return false;
     }
-    bool ok = send_local_rpc_with_ws2(&ws2, port, json_body, body_len, timeout_ms, NULL);
+    bool ok = send_local_rpc_with_ws2(&ws2, port, json_body, body_len, timeout_ms);
     ws2_release(&ws2);
     return ok;
 }
 
 static bool send_rpc_simple_method(const Ws2Api *ws2, const Aria2Proc *ctx,
-                                   const char *method, DWORD timeout_ms, bool *out_sent) {
-    if (out_sent) *out_sent = false;
+                                   const char *method, DWORD timeout_ms) {
     char body[ARIA2_CONF_SECRET_MAX * 6 + 256];
     size_t body_len = aria2_rpc_build_simple_request(method, ctx->running_rpc_secret, body, sizeof(body));
     if (body_len == (size_t)-1) {
         return false;
     }
-    return send_local_rpc_with_ws2(ws2, ctx->running_rpc_port, body, body_len, timeout_ms, out_sent);
+    return send_local_rpc_with_ws2(ws2, ctx->running_rpc_port, body, body_len, timeout_ms);
 }
 
 bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, const char *trackers_csv) {
@@ -967,7 +964,7 @@ static void generate_autogen_secret(char out_hex[33]) {
     out_hex[32] = '\0';
 }
 
-static bool aria2_proc_start_ex(Aria2Proc *ctx) {
+bool aria2_proc_start(Aria2Proc *ctx) {
     if (!ctx || ctx->aria2_exe[0] == L'\0') return false;
     if (aria2_proc_is_running(ctx)) {
         /* 旧进程仍在运行则绝不拉起第二个 aria2c 并发写 session。 */
@@ -1139,10 +1136,6 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx) {
     return true;
 }
 
-bool aria2_proc_start(Aria2Proc *ctx) {
-    return aria2_proc_start_ex(ctx);
-}
-
 static bool aria2_proc_stop(Aria2Proc *ctx, bool is_shutdown) {
     if (!ctx) return true;
     if (!ctx->process_handle) return true;
@@ -1166,7 +1159,7 @@ static bool aria2_proc_stop(Aria2Proc *ctx, bool is_shutdown) {
                     DWORD save_timeout = remain < ARIA2_SAVE_SESSION_TIMEOUT_MS
                                              ? remain : ARIA2_SAVE_SESSION_TIMEOUT_MS;
                     (void)send_rpc_simple_method(&ws2, ctx, "aria2.saveSession",
-                                                 save_timeout, NULL);
+                                                 save_timeout);
                 }
                 exited = (WaitForSingleObject(ctx->process_handle, 0) == WAIT_OBJECT_0);
                 now = GetTickCount64();
@@ -1175,7 +1168,7 @@ static bool aria2_proc_stop(Aria2Proc *ctx, bool is_shutdown) {
                     DWORD shut_timeout = remain < ARIA2_SHUTDOWN_RPC_TIMEOUT_MS
                                              ? remain : ARIA2_SHUTDOWN_RPC_TIMEOUT_MS;
                     (void)send_rpc_simple_method(&ws2, ctx, "aria2.shutdown",
-                                                 shut_timeout, NULL);
+                                                 shut_timeout);
                     now = GetTickCount64();
                     remain = (now < deadline) ? (DWORD)(deadline - now) : 0;
                     DWORD post_wait = remain < ARIA2_SHUTDOWN_POST_WAIT_MS
@@ -1228,7 +1221,7 @@ bool aria2_proc_restart(Aria2Proc *ctx) {
     }
     ctx->manual_stopped = false;
     aria2_retry_reset(&ctx->retry);
-    return aria2_proc_start_ex(ctx);
+    return aria2_proc_start(ctx);
 }
 
 bool aria2_proc_stop_manual(Aria2Proc *ctx) {

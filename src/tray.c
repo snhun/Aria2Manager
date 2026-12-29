@@ -33,6 +33,9 @@ static TrayVisualState compute_visual_state(const Aria2Proc *proc) {
         if (proc && !win_file_exists(proc->aria2_exe)) {
             return TRAY_STATE_MISSING_EXE;
         }
+        if (proc && proc->conf_exists && proc->conf_oversized) {
+            return TRAY_STATE_CONF_OVERSIZED;
+        }
         if (proc && aria2_proc_retry_gave_up(proc)) {
             return TRAY_STATE_GAVE_UP;
         }
@@ -43,6 +46,9 @@ static TrayVisualState compute_visual_state(const Aria2Proc *proc) {
     }
     if (proc->running_rpc_secure) {
         return TRAY_STATE_RUNNING_RPC_SECURE;
+    }
+    if (proc->running_rpc_secret_overflow) {
+        return TRAY_STATE_RUNNING_SECRET_OVERFLOW;
     }
     if (!proc->running_job_protected) {
         return TRAY_STATE_RUNNING_NO_JOB;
@@ -57,6 +63,7 @@ static bool state_is_running(TrayVisualState st) {
     return st == TRAY_STATE_RUNNING ||
            st == TRAY_STATE_RUNNING_NO_RPC ||
            st == TRAY_STATE_RUNNING_RPC_SECURE ||
+           st == TRAY_STATE_RUNNING_SECRET_OVERFLOW ||
            st == TRAY_STATE_RUNNING_NO_JOB ||
            st == TRAY_STATE_RUNNING_STALE;
 }
@@ -78,6 +85,9 @@ static const WCHAR *select_tray_tip(TrayVisualState st) {
     case TRAY_STATE_RUNNING_RPC_SECURE:
         return i18n_tr(L"Aria2 管理器 - 运行中（rpc-secure 启用）",
                        L"Aria2 Manager - Running (rpc-secure on)");
+    case TRAY_STATE_RUNNING_SECRET_OVERFLOW:
+        return i18n_tr(L"Aria2 管理器 - 运行中（rpc-secret 超长）",
+                       L"Aria2 Manager - Running (rpc-secret too long)");
     case TRAY_STATE_RUNNING_NO_JOB:
         return i18n_tr(L"Aria2 管理器 - 运行中（无 Job 隔离）",
                        L"Aria2 Manager - Running (no Job isolation)");
@@ -86,6 +96,9 @@ static const WCHAR *select_tray_tip(TrayVisualState st) {
                        L"Aria2 Manager - Running (config changed)");
     case TRAY_STATE_MISSING_EXE:
         return i18n_tr(L"Aria2 管理器 - 未找到 aria2c.exe", L"Aria2 Manager - aria2c.exe Not Found");
+    case TRAY_STATE_CONF_OVERSIZED:
+        return i18n_tr(L"Aria2 管理器 - 配置超过 512KB 已拒启",
+                       L"Aria2 Manager - Config >512KB (refused)");
     case TRAY_STATE_GAVE_UP:
         return i18n_tr(L"Aria2 管理器 - 已暂停自动重启", L"Aria2 Manager - Auto-restart paused");
     case TRAY_STATE_MANUAL_STOPPED:
@@ -182,6 +195,9 @@ static const WCHAR *select_menu_status(TrayVisualState st) {
     case TRAY_STATE_RUNNING_RPC_SECURE:
         return i18n_tr(L"状态：Aria2 运行中（rpc-secure 启用，无法管理）",
                        L"Status: Aria2 Running (rpc-secure on, not manageable)");
+    case TRAY_STATE_RUNNING_SECRET_OVERFLOW:
+        return i18n_tr(L"状态：Aria2 运行中（rpc-secret 超 255B，跳过 RPC）",
+                       L"Status: Aria2 Running (rpc-secret >255B, RPC skipped)");
     case TRAY_STATE_RUNNING_NO_JOB:
         return i18n_tr(L"状态：Aria2 运行中（无 Job 隔离，强杀可能残留）",
                        L"Status: Aria2 Running (no Job isolation)");
@@ -189,6 +205,9 @@ static const WCHAR *select_menu_status(TrayVisualState st) {
         return i18n_tr(L"状态：Aria2 运行中（配置已变更）", L"Status: Aria2 Running (config changed)");
     case TRAY_STATE_MISSING_EXE:
         return i18n_tr(L"状态：未找到同目录 aria2c.exe", L"Status: aria2c.exe Not Found");
+    case TRAY_STATE_CONF_OVERSIZED:
+        return i18n_tr(L"状态：aria2.conf 超 512KB，已拒绝启动",
+                       L"Status: aria2.conf >512KB (start refused)");
     case TRAY_STATE_MANUAL_STOPPED:
         return i18n_tr(L"状态：Aria2 已手动停止", L"Status: Aria2 Stopped (manual)");
     case TRAY_STATE_GAVE_UP:
@@ -282,7 +301,9 @@ void tray_show_menu(TrayState *tray, const Aria2Proc *proc, bool log_open, bool 
                     : (log_enabled
                            ? i18n_tr(L"查看运行日志", L"View Log")
                            : i18n_tr(L"查看运行日志（已关闭）", L"View Log (disabled)")));
-    bool log_exists = log_enabled && win_file_exists(active_log);
+    /* 避免对 UNC 日志路径在 UI 线程同步 SMB 探测（断网可能阻塞）；点击「清空日志」时再按需执行。 */
+    bool log_is_unc = log_enabled && active_log[0] == L'\\' && active_log[1] == L'\\';
+    bool log_exists = log_enabled && (log_is_unc || win_file_exists(active_log));
     AppendMenuW(menu, MF_STRING | (log_exists ? 0 : (MF_DISABLED | MF_GRAYED)),
                 IDM_CLEAR_LOG,
                 i18n_tr(L"清空日志", L"Clear Log"));
