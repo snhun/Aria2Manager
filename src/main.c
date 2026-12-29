@@ -167,14 +167,16 @@ static void refresh_conf_and_apply(HWND hwnd) {
     }
 
     if (g_app.proc.conf_exists && !g_app.proc.conf_readable && !g_app.proc.conf_oversized) {
-        /* 锁文件或暂不可读：最多 3 次短延时复核，避免持久 ACL 拒绝下无限轮询。 */
+        /* 锁文件或暂不可读：最多 3 次短延时复核，避免持久 ACL 拒绝下无限轮询；暂不落账 last_handled_*。 */
         if (g_app.conf_unreadable_retries < CONF_UNREADABLE_MAX_RETRIES) {
             g_app.conf_unreadable_retries++;
             conf_watch_schedule_recheck(hwnd);
         }
-    } else {
-        g_app.conf_unreadable_retries = 0;
+        tray_update_status(&g_app.tray, &g_app.proc);
+        log_viewer_set_path(&g_app.log_viewer, aria2_proc_active_log_path(&g_app.proc));
+        return;
     }
+    g_app.conf_unreadable_retries = 0;
 
     g_app.last_handled_conf_gen = g_app.proc.conf_generation;
     g_app.last_handled_oversized = g_app.proc.conf_oversized;

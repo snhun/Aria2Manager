@@ -217,14 +217,19 @@ static void test_w1_io_incomplete_keeps_pending(void) {
 static void test_w1b_schedule_recheck(void) {
     HWND fake_hwnd = (HWND)(uintptr_t)0x1234;
 
-    /* 1. 健康监听态 -> 切至 ERROR_RETRY、等待句柄返回 NULL，到期返回 true 并恢复监听。 */
+    /* 1. 无有效窗口为空操作；健康监听态 -> 切至 ERROR_RETRY（重复调用不重置），到期返回 true 并恢复监听。 */
     reset_watch_mock();
     assert(conf_watch_start(L"C:\\app", L"C:\\app\\aria2.conf"));
     assert(conf_watch_wait_handle() != NULL);
+    conf_watch_schedule_recheck(NULL);
+    assert(s_timer_mode == WATCH_TIMER_NONE && g_set_timer_calls == 0);
     conf_watch_schedule_recheck(fake_hwnd);
     assert(s_timer_mode == WATCH_TIMER_ERROR_RETRY);
     assert(g_last_timer_ms == CONF_WATCH_ERROR_RETRY_MS);
     assert(conf_watch_wait_handle() == NULL);
+    int retry_timers = g_set_timer_calls;
+    conf_watch_schedule_recheck(fake_hwnd);
+    assert(s_timer_mode == WATCH_TIMER_ERROR_RETRY && g_set_timer_calls == retry_timers);
     assert(conf_watch_on_debounce_timer(fake_hwnd) == true);
     assert(s_timer_mode == WATCH_TIMER_NONE);
     assert(!s_degraded);
