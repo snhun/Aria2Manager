@@ -285,6 +285,10 @@ static void reset_read_cache(LogViewer *lv) {
     lv->last_file_idx_hi = 0;
     lv->last_file_idx_lo = 0;
     lv->have_file_id = false;
+    lv->has_deferred_tail = false;
+    lv->deferred_tail_size = 0;
+    lv->deferred_tail_mtime.dwLowDateTime = 0;
+    lv->deferred_tail_mtime.dwHighDateTime = 0;
     lv->tail_hash = 0;
     lv->tail_hash_len = 0;
     lv->file_bytes = 0;
@@ -395,12 +399,19 @@ static int trim_oldest_lines(HWND edit, int cur_len, int incoming,
             break;
         }
     }
+    /* Count non-empty logical lines in [0, cut) using the same rule as
+       convert_and_render_log, which only increments line_count on the first
+       non-CR/LF character of a line. */
     unsigned int logical = 0;
+    bool at_start = true;
     for (int i = 0; i < cut; ++i) {
-        if (text[i] == L'\n') logical++;
-    }
-    if (cut == got && got > 0 && text[got - 1] != L'\n') {
-        logical++;
+        WCHAR ch = text[i];
+        if (ch == L'\n') {
+            at_start = true;
+        } else if (ch != L'\r' && at_start) {
+            logical++;
+            at_start = false;
+        }
     }
     free(text);
     if (cut <= 0) return 0;
@@ -620,7 +631,9 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
                 DWORD saved_sel_s = 0, saved_sel_e = 0;
                 int saved_first_vis = 0;
                 if (tail_skip) {
-                    want_follow = lv->follow;
+                    want_follow = lv->has_real_content
+                                      ? edit_is_following(lv->edit_hwnd)
+                                      : lv->follow;
                     if (!want_follow) {
                         SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&saved_sel_s, (LPARAM)&saved_sel_e);
                         saved_first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
@@ -821,6 +834,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (fsize.QuadPart == 0 || verify_tail_unchanged(hfile, fsize.QuadPart, lv)) {
             store_file_id(lv, &finfo);
             lv->last_mtime = cur_mtime;
+            lv->has_deferred_tail = false;
             CloseHandle(hfile);
             return;
         }
@@ -838,6 +852,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
     } else if (fsize.QuadPart == lv->last_offset.QuadPart) {
         store_file_id(lv, &finfo);
         lv->last_mtime = cur_mtime;
+        lv->has_deferred_tail = false;
         CloseHandle(hfile);
         return;
     } else {
@@ -868,6 +883,7 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         store_file_id(lv, &finfo);
         lv->last_offset = fsize;
         lv->last_mtime = cur_mtime;
+        lv->has_deferred_tail = false;
         lv->tail_hash = 0;
         lv->tail_hash_len = 0;
         CloseHandle(hfile);
@@ -885,9 +901,27 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (buf) {
             DWORD bytes_read = 0;
             if (win_read_file_exact(hfile, buf, (DWORD)to_read, &bytes_read) && bytes_read > 0) {
-                /* 不完整 UTF-8 尾字节停留在 last_offset，等待后续字节补齐，不强行渲染 U+FFFD。 */
+                /* 不完整 UTF-8 尾字节停留在 last_offset，等待后续字节补齐，不强行渲染 U+FFFD；
+                   若文件尺寸与 mtime 静置一个完整周期仍未变化，则判定为永久非法/截断尾字节并放行，
+                   避免 1 Hz 永久重复读取空转且尾部内容永不显示。 */
                 size_t trim_keep = log_trim_incomplete_utf8_tail(buf, bytes_read);
                 size_t valid_bytes = (trim_keep <= (size_t)bytes_read) ? trim_keep : (size_t)bytes_read;
+                if (valid_bytes < (size_t)bytes_read) {
+                    bool same_deferred = lv->has_deferred_tail &&
+                                         lv->deferred_tail_size == fsize.QuadPart &&
+                                         lv->deferred_tail_mtime.dwLowDateTime == cur_mtime.dwLowDateTime &&
+                                         lv->deferred_tail_mtime.dwHighDateTime == cur_mtime.dwHighDateTime;
+                    if (!true_reset && !tail_skip && same_deferred) {
+                        valid_bytes = (size_t)bytes_read;
+                        lv->has_deferred_tail = false;
+                    } else {
+                        lv->has_deferred_tail = true;
+                        lv->deferred_tail_size = fsize.QuadPart;
+                        lv->deferred_tail_mtime = cur_mtime;
+                    }
+                } else {
+                    lv->has_deferred_tail = false;
+                }
                 buf[valid_bytes] = '\0';
                 const char *text = buf;
                 size_t text_len = valid_bytes;
@@ -1335,6 +1369,11 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             if (lv->edit_hwnd && lv->has_real_content) {
                 SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
                 SetFocus(lv->edit_hwnd);
+                bool following = edit_is_following(lv->edit_hwnd);
+                if (following != lv->follow) {
+                    lv->follow = following;
+                    invalidate_status(lv);
+                }
             }
             break;
         case LOG_BTN_COPY_ID: {
@@ -1600,6 +1639,11 @@ bool log_viewer_handle_message(LogViewer *lv, const MSG *msg) {
         (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
         if (lv->edit_hwnd && lv->has_real_content) {
             SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
+            bool following = edit_is_following(lv->edit_hwnd);
+            if (following != lv->follow) {
+                lv->follow = following;
+                invalidate_status(lv);
+            }
             return true;
         }
     } else if (msg->wParam == VK_ESCAPE) {

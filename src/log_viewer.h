@@ -43,6 +43,9 @@ typedef struct LogViewer {
     DWORD           last_file_idx_hi;
     DWORD           last_file_idx_lo;
     bool            have_file_id;
+    bool            has_deferred_tail;
+    LONGLONG        deferred_tail_size;
+    FILETIME        deferred_tail_mtime;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */
