@@ -201,10 +201,6 @@ static void refresh_conf_and_apply(HWND hwnd) {
     }
 }
 
-static void handle_conf_changed(HWND hwnd) {
-    refresh_conf_and_apply(hwnd);
-}
-
 /*
  * Surface one-shot start-up diagnostics (previous crash dump or degraded RPC
  * mode) once the tray icon actually exists. At Windows logon Explorer may not
@@ -291,11 +287,12 @@ static void set_efficiency_mode(bool enable) {
 /*
  * Shutdown order matters. Windows only allows a few seconds between
  * WM_ENDSESSION and the kill (HungAppTimeout, 5 s by default).
- * aria2_proc_cleanup bounds process stop under one monotonic budget
- * (<= 2600 ms on shutdown, <= 1450 ms on manual exit). Signal the tracker
- * worker first (non-blocking), cancel the directory watch with a bounded
- * wait, flush aria2.session, then join the worker (<= 300 ms wait) and tear
- * down local handles, leaving ample margin inside the 5 s window.
+ * aria2_proc_cleanup bounds process stop under one monotonic 2600 ms
+ * shutdown budget (manual stop while running uses a 1450 ms budget via
+ * aria2_proc_stop_manual). Signal the tracker worker first (non-blocking),
+ * cancel the directory watch with a bounded wait, flush aria2.session, then
+ * join the worker (<= 300 ms wait) and tear down local handles, leaving
+ * ample margin inside the 5 s window.
  */
 static void cleanup_once(void) {
     if (g_app.cleaned_up) return;
@@ -480,7 +477,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         } else if (wparam == IDT_CONF_DEBOUNCE) {
             if (!g_app.cleaned_up) {
                 if (conf_watch_on_debounce_timer(hwnd)) {
-                    handle_conf_changed(hwnd);
+                    refresh_conf_and_apply(hwnd);
                 } else if (conf_watch_take_degraded_poll()) {
                     refresh_conf_and_apply(hwnd);
                 }

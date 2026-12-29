@@ -1300,7 +1300,7 @@ static void test_rpc_deadline_and_connect_fallback(void) {
     g_drip_interval_ms = 60;
     const char *req = "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"aria2.getVersion\",\"params\":[]}";
     ULONGLONG t0 = g_tick;
-    bool ok = send_local_rpc_with_ws2(&ws2, 6800, req, strlen(req), 400, NULL);
+    bool ok = send_local_rpc_with_ws2(&ws2, 6800, req, strlen(req), 400);
     ULONGLONG dt = g_tick - t0;
     CHECK(ok == false);
     CHECK(dt <= 405);
@@ -1310,7 +1310,7 @@ static void test_rpc_deadline_and_connect_fallback(void) {
     g_partial_send_bytes = 1;
     g_partial_send_cost_ms = 30;
     t0 = g_tick;
-    ok = send_local_rpc_with_ws2(&ws2, 6800, req, strlen(req), 400, NULL);
+    ok = send_local_rpc_with_ws2(&ws2, 6800, req, strlen(req), 400);
     dt = g_tick - t0;
     printf("[short-write deadline] ok=%d elapsed=%llu ms (limit 450)\n", (int)ok, (unsigned long long)dt);
     CHECK(ok == false);
@@ -1322,7 +1322,7 @@ static void test_rpc_deadline_and_connect_fallback(void) {
     g_ioctl_fail = 1;
     int connects_before = g_connect_calls;
     int closes_before = g_closesocket_calls;
-    ok = send_local_rpc_with_ws2(&ws2, 6800, req, strlen(req), 400, NULL);
+    ok = send_local_rpc_with_ws2(&ws2, 6800, req, strlen(req), 400);
     CHECK(ok == false);
     CHECK(g_connect_calls == connects_before); /* blocking connect fallback removed */
     CHECK(g_closesocket_calls == closes_before + 1);
