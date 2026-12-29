@@ -127,7 +127,9 @@ static bool buffer_mentions_target(const WatchSession *sess, DWORD bytes) {
     while (offset + sizeof(DWORD) * 3 <= bytes) {
         const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)(base + offset);
         DWORD name_bytes = fni->FileNameLength;
-        if ((const BYTE *)fni->FileName + name_bytes <= base + bytes) {
+        const BYTE *fname_ptr = (const BYTE *)fni->FileName;
+        if (fname_ptr <= base + bytes &&
+            name_bytes <= (DWORD)((base + bytes) - fname_ptr)) {
             if (name_bytes == s_target_len * sizeof(WCHAR) &&
                 _wcsnicmp(fni->FileName, s_target_name, s_target_len) == 0) {
                 return true;
@@ -147,12 +149,20 @@ bool conf_watch_start(const WCHAR *dir, const WCHAR *conf_path) {
     size_t dlen = wcslen(dir);
     if (dlen == 0 || dlen >= MAX_PATH) return false;
 
-    const WCHAR *slash = wcsrchr(conf_path, L'\\');
+    const WCHAR *slash = NULL;
+    for (const WCHAR *p = conf_path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            slash = p;
+        }
+    }
     const WCHAR *fname = slash ? (slash + 1) : conf_path;
     size_t flen = wcslen(fname);
     if (flen == 0 || flen >= MAX_PATH) return false;
 
-    if (s_sess && s_sess->pending && !s_degraded && !s_final_stopped) {
+    if (s_sess && s_sess->pending && !s_degraded && !s_final_stopped &&
+        s_target_len == flen &&
+        _wcsnicmp(s_target_name, fname, flen) == 0 &&
+        _wcsicmp(s_dir_path, dir) == 0) {
         return true;
     }
 
@@ -192,6 +202,10 @@ void conf_watch_on_signaled(HWND hwnd) {
     DWORD bytes = 0;
     BOOL ok = GetOverlappedResult(s_sess->hdir, &s_sess->ov, &bytes, FALSE);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok && err == ERROR_IO_INCOMPLETE) {
+        /* 伪唤醒或内核 IRP 仍在途：保持 pending=true，严禁复用/释放 OVERLAPPED 与缓冲。 */
+        return;
+    }
     s_sess->pending = false;
 
     HWND target = hwnd ? hwnd : s_hwnd;
@@ -278,6 +292,8 @@ void conf_watch_on_idle_timer(HWND hwnd) {
     if (hwnd) s_hwnd = hwnd;
     if (open_session_and_issue()) {
         s_degraded = false;
+        /* 降级窗口期可能漏过配置变更：置位通知调用方执行一次补偿刷新。 */
+        s_degraded_poll_ready = true;
         return;
     }
 

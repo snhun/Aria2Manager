@@ -20,7 +20,6 @@ typedef wchar_t WCHAR;
 typedef const WCHAR *LPCWSTR;
 typedef unsigned char BYTE;
 typedef struct HINSTANCE__ *HINSTANCE;
-typedef struct STARTUPINFOA STARTUPINFOA;
 
 #ifndef TRUE
 #define TRUE 1
@@ -123,8 +122,8 @@ typedef struct _STARTUPINFOW {
     WCHAR *lpTitle;
     DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars;
     DWORD dwFillAttribute, dwFlags;
-    WCHAR wShowWindow;
-    WCHAR cbReserved2;
+    WORD wShowWindow;
+    WORD cbReserved2;
     BYTE *lpReserved2;
     HANDLE hStdInput, hStdOutput, hStdError;
 } STARTUPINFOW;
@@ -145,6 +144,7 @@ typedef BOOL (CALLBACK *PINIT_ONCE_FN)(PINIT_ONCE InitOnce, PVOID Parameter, PVO
 
 #define GetFileExInfoStandard 0
 
+/* 注意：POSIX swprintf 截断时会写 '\0'，而 msvcrt _snwprintf 不保证；调用方仍须检查返回值。 */
 #ifndef _snwprintf
 #define _snwprintf swprintf
 #endif
@@ -163,7 +163,7 @@ BOOL WINAPI GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORMATION *inf
 BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD to_read, DWORD *read, void *ov);
 BOOL WINAPI WriteFile(HANDLE h, const void *buf, DWORD to_write, DWORD *written, void *ov);
 DWORD WINAPI GetModuleFileNameW(void *mod, WCHAR *buf, DWORD size);
-DWORD WINAPI CreateDirectoryW(const WCHAR *path, void *sa);
+BOOL WINAPI CreateDirectoryW(const WCHAR *path, void *sa);
 BOOL WINAPI MoveFileExW(const WCHAR *src, const WCHAR *dst, DWORD flags);
 int WINAPI MultiByteToWideChar(unsigned int cp, DWORD flags, const char *src, int clen, WCHAR *dst, int cch);
 DWORD WINAPI GetLastError(void);

@@ -43,6 +43,12 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        with:
+          sparse-checkout: |
+            CMakeLists.txt
+          sparse-checkout-cone-mode: false
       - name: 规范化并校验版本号
         id: version
         shell: bash
@@ -58,7 +64,11 @@ jobs:
             raw="${raw%"${raw##*[![:space:]]}"}"
             ver="${raw#v}"
           else
-            ver="0.0.0"
+            ver=""
+            if [ -f CMakeLists.txt ]; then
+              ver=$(sed -n 's/^set(APP_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt | head -n 1)
+            fi
+            ver="${ver:-0.0.0}"
           fi
           if [[ ! "$ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "Invalid version '$ver': expected MAJOR.MINOR.PATCH (ASCII digits, no leading zeros)." >&2

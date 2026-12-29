@@ -108,14 +108,6 @@ static void ensure_parent_dir_exists(const WCHAR *file_path) {
     WCHAR *p = dir;
     if (p[0] != L'\0' && p[1] == L':' && p[2] == L'\\') {
         p += 3;
-    } else if (p[0] == L'\\' && p[1] == L'\\') {
-        p += 2;
-        WCHAR *s = wcschr(p, L'\\');
-        if (!s) return;
-        p = s + 1;
-        s = wcschr(p, L'\\');
-        if (!s) return;
-        p = s + 1;
     } else if (p[0] == L'\\') {
         p += 1;
     }
@@ -131,26 +123,11 @@ static void ensure_parent_dir_exists(const WCHAR *file_path) {
 }
 
 static void resolve_base_paths(Aria2Proc *ctx) {
-    DWORD len = GetModuleFileNameW(NULL, ctx->base_dir, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
+    if (!win_resolve_exe_dir(ctx->base_dir, MAX_PATH)) {
         ctx->base_dir[0] = L'\0';
         ctx->aria2_exe[0] = L'\0';
         ctx->conf_path[0] = L'\0';
         return;
-    } else {
-        WCHAR *slash = wcsrchr(ctx->base_dir, L'\\');
-        if (slash) {
-            *slash = L'\0';
-        }
-        /*
-         * The executable can live at a drive root ("C:\\Aria2Manager.exe").
-         * Keep the trailing backslash so every join produces an absolute path.
-         */
-        if (ctx->base_dir[0] != L'\0' && ctx->base_dir[1] == L':' &&
-            ctx->base_dir[2] == L'\0') {
-            ctx->base_dir[2] = L'\\';
-            ctx->base_dir[3] = L'\0';
-        }
     }
 
     const WCHAR *sep = win_path_sep(ctx->base_dir);
@@ -314,10 +291,14 @@ static void apply_conf_settings(Aria2Proc *ctx, const Aria2ConfSettings *st) {
         if (st->has_log && st->log_path[0] != '\0') {
             WCHAR candidate[MAX_PATH];
             resolve_rel_or_abs_w(ctx->base_dir, st->log_path, candidate, MAX_PATH);
-            if (candidate[0] != L'\0') {
-                DWORD attr = GetFileAttributesW(candidate);
-                if (is_safe_cli_file_path(candidate) &&
-                    !(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))) {
+            if (candidate[0] != L'\0' && is_safe_cli_file_path(candidate)) {
+                /* 不在 UI 线程对远端 UNC/SMB 路径做同步文件属性探测，避免断网时卡死消息循环。 */
+                bool is_dir = false;
+                if (!is_unc_path_w(candidate)) {
+                    DWORD attr = GetFileAttributesW(candidate);
+                    is_dir = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                }
+                if (!is_dir) {
                     wcsncpy(ctx->log_path, candidate, MAX_PATH - 1);
                     ctx->log_path[MAX_PATH - 1] = L'\0';
                 } else {
@@ -612,10 +593,10 @@ static void rotate_log_if_needed(const WCHAR *log_path) {
     ULONGLONG size = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
     if (size < ARIA2_LOG_ROTATE_BYTES) return;
 
-    WCHAR backup[MAX_PATH + 8];
-    int n = _snwprintf(backup, MAX_PATH + 8, L"%ls.1", log_path);
-    if (n < 0 || n >= MAX_PATH + 8) return;
-    backup[MAX_PATH + 7] = L'\0';
+    WCHAR backup[MAX_PATH];
+    int n = _snwprintf(backup, MAX_PATH, L"%ls.1", log_path);
+    if (n < 0 || n >= MAX_PATH) return;
+    backup[MAX_PATH - 1] = L'\0';
 
     MoveFileExW(log_path, backup, MOVEFILE_REPLACE_EXISTING);
 }
@@ -831,7 +812,11 @@ static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *jso
                         cur_rcvtimeo = remain_ms;
                     }
                     int r = ws2->p_recv(sock, resp + total, (int)(sizeof(resp) - 1 - total), 0);
-                    if (r <= 0) break;
+                    if (r < 0) {
+                        recv_err = true;
+                        break;
+                    }
+                    if (r == 0) break;
                     total += (size_t)r;
                     resp[total] = '\0';
 
@@ -882,7 +867,7 @@ bool aria2_rpc_update_trackers_cached(int rpc_port, const char *rpc_secret, cons
     if (!rpc_secret) rpc_secret = "";
 
     size_t secret_len = strlen(rpc_secret);
-    if (secret_len > ARIA2_CONF_SECRET_MAX) {
+    if (secret_len >= ARIA2_CONF_SECRET_MAX) {
         return false;
     }
     size_t esc_secret_len = aria2_json_escaped_len(rpc_secret);
@@ -1059,7 +1044,7 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx) {
          * 仅当配置可读且用户未显式配置 log= 时才补默认日志路径；
          * 且绝不在用户已配置 log-level= 时用命令行 --log-level=notice 覆盖其级别。
          */
-        if (ctx->conf_readable && !ctx->conf_has_log_key && is_safe_cli_file_path(ctx->log_path)) {
+        if (!ctx->conf_has_log_key && is_safe_cli_file_path(ctx->log_path)) {
             if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --log=\"%ls\"", ctx->log_path)) {
                 return false;
             }
@@ -1073,7 +1058,7 @@ static bool aria2_proc_start_ex(Aria2Proc *ctx) {
          * 使退出时 aria2.saveSession / aria2.shutdown 真正能落盘进度；
          * 若用户显式写了 save-session=（空值），则完全尊重不注入。
          */
-        if (ctx->conf_readable && !ctx->conf_has_save_session_key && is_safe_cli_file_path(ctx->save_session)) {
+        if (!ctx->conf_has_save_session_key && is_safe_cli_file_path(ctx->save_session)) {
             if (!append_cmd_arg(cmdline, cmd_cap, &cmd_pos, L" --save-session=\"%ls\"", ctx->save_session)) {
                 return false;
             }
@@ -1205,7 +1190,7 @@ static bool aria2_proc_stop(Aria2Proc *ctx, bool is_shutdown) {
             exited = (WaitForSingleObject(ctx->process_handle, 0) == WAIT_OBJECT_0);
         }
         if (!exited) {
-            (void)TerminateProcess(ctx->process_handle, 0);
+            (void)TerminateProcess(ctx->process_handle, 1);
             ULONGLONG now = GetTickCount64();
             DWORD remain = (now < deadline) ? (DWORD)(deadline - now) : 0;
             DWORD wait_ms = remain < ARIA2_TERM_WAIT_MS ? remain : ARIA2_TERM_WAIT_MS;
@@ -1299,13 +1284,18 @@ void aria2_proc_get_download_dir(Aria2Proc *ctx, WCHAR *out_dir, size_t out_cap)
 
     aria2_proc_refresh_conf_if_changed(ctx);
 
-    DWORD attr = (ctx->download_dir[0] != L'\0')
-                     ? GetFileAttributesW(ctx->download_dir)
-                     : INVALID_FILE_ATTRIBUTES;
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    if (ctx->download_dir[0] != L'\0' && is_unc_path_w(ctx->download_dir)) {
+        /* 跳过 UNC 同步属性探测，避免断网 SMB 在 UI 线程长阻塞；直接交由 Explorer 异步打开。 */
         wcsncpy(out_dir, ctx->download_dir, out_cap - 1);
     } else {
-        wcsncpy(out_dir, ctx->base_dir, out_cap - 1);
+        DWORD attr = (ctx->download_dir[0] != L'\0')
+                         ? GetFileAttributesW(ctx->download_dir)
+                         : INVALID_FILE_ATTRIBUTES;
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            wcsncpy(out_dir, ctx->download_dir, out_cap - 1);
+        } else {
+            wcsncpy(out_dir, ctx->base_dir, out_cap - 1);
+        }
     }
     out_dir[out_cap - 1] = L'\0';
 }

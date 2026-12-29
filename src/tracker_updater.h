@@ -9,8 +9,9 @@
 #include "aria2_proc.h"
 
 /* WPARAM status codes posted with WM_APP_TRACKERS_DONE */
-#define TRACKER_UPDATE_FAILED        0
+#define TRACKER_UPDATE_FAILED        0 /* network fetch or mirror sanitization failed */
 #define TRACKER_UPDATE_NO_CONF       3
+#define TRACKER_UPDATE_WRITE_FAILED  4 /* conf rejected (encoding/NUL/size) or atomic write failed */
 #define TRACKER_UPDATE_WRITTEN       5 /* conf atomically updated; UI thread applies RPC with latest snapshot */
 
 /*

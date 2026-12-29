@@ -905,6 +905,32 @@ int main(void) {
     test_upstream_bom_secret_port_alignment();
     test_parse_settings();
     test_bare_keys_ws_and_rewriter_strip();
+    /* T2-09: 连续多 UTF-8 BOM 前缀不应导致首条 tracker 被丢弃。 */
+    {
+        const char *multi_bom = "\xEF\xBB\xBF\xEF\xBB\xBFudp://t1.example:80/announce\nhttps://t2.example/a\n";
+        char out[256];
+        size_t n = aria2_sanitize_trackers(multi_bom, strlen(multi_bom), out, sizeof(out));
+        assert(n == 2);
+        assert(strcmp(out, "udp://t1.example:80/announce,https://t2.example/a") == 0);
+    }
+    /* Wave 2: T1-01 扩展/设备盘符根目录保留尾斜杠 & T1-02 纯 CR 换行注释不吞下一行。 */
+    {
+        char p1[32] = "\\\\?\\C:\\";
+        aria2_normalize_win_path(p1);
+        assert(strcmp(p1, "\\\\?\\C:\\") == 0);
+        char p2[32] = "\\\\.\\D:/";
+        aria2_normalize_win_path(p2);
+        assert(strcmp(p2, "\\\\.\\D:\\") == 0);
+        char p3[32] = "\\\\?\\C:\\dir\\";
+        aria2_normalize_win_path(p3);
+        assert(strcmp(p3, "\\\\?\\C:\\dir") == 0);
+
+        const char *cr_comment = "# comment\rudp://t1.example:80/announce\r# c2\rhttps://t2.example/a\r";
+        char out[256];
+        size_t n = aria2_sanitize_trackers(cr_comment, strlen(cr_comment), out, sizeof(out));
+        assert(n == 2);
+        assert(strcmp(out, "udp://t1.example:80/announce,https://t2.example/a") == 0);
+    }
     printf("All Aria2Manager unit tests PASSED.\n");
     return 0;
 }

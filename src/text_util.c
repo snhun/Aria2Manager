@@ -46,7 +46,7 @@ size_t log_trim_head_to_budget(const wchar_t **text, size_t *len, size_t budget)
     size_t cut = 0;
     while (cut < total) {
         const size_t kept = total - cut;
-        if (kept + lines * LOG_LINE_OVERHEAD_W + 1 <= budget) break;
+        if (budget > kept && lines <= (budget - 1 - kept) / LOG_LINE_OVERHEAD_W) break;
 
         /*
          * Scanned as wide characters on purpose. memchr() matches the single

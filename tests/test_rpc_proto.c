@@ -367,6 +367,43 @@ int main(void) {
     test_verify_http_response();
     test_rpc_recv_state_machine();
     test_recv_error_latching();
+    /* T2-06: HTTP 状态行 reason phrase 含 " : " 不应误判为畸形头。 */
+    {
+        const char *resp = "HTTP/1.1 200 OK : Ready\r\nContent-Length: 15\r\n\r\n{\"result\":\"OK\"}";
+        size_t cl = 999;
+        assert(aria2_rpc_parse_content_length_ex(resp, strlen(resp), &cl) == ARIA2_RPC_CL_OK);
+        assert(cl == 15);
+        assert(aria2_rpc_verify_http_response(resp, strlen(resp)));
+    }
+    /* T2-07: ERROR 锁存后重喂更短合法缓冲仍须返回 ERROR。 */
+    {
+        Aria2RpcRecvState st;
+        aria2_rpc_recv_init(&st, 256);
+        const char *bad = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        const char *good_short = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        assert(aria2_rpc_recv_feed(&st, bad, strlen(bad)) == ARIA2_RPC_RECV_ERROR);
+        assert(aria2_rpc_recv_feed(&st, good_short, strlen(good_short)) == ARIA2_RPC_RECV_ERROR);
+    }
+    /* Wave 3 补盲：空字段名拒绝、max_bytes 精确边界（命中通过/差1字节拒收）、JSON-RPC 2.0 含 error:null 显式拒绝。 */
+    {
+        const char *empty_name = "HTTP/1.1 200 OK\r\n: bad\r\nContent-Length: 15\r\n\r\n";
+        size_t cl = 0;
+        assert(aria2_rpc_parse_content_length_ex(empty_name, strlen(empty_name), &cl) == ARIA2_RPC_CL_INVALID);
+
+        const char *exact = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n{\"id\":\"1\",\"result\":\"OK\"}";
+        size_t exact_len = strlen(exact);
+        Aria2RpcRecvState st;
+        aria2_rpc_recv_init(&st, exact_len);
+        assert(aria2_rpc_recv_feed(&st, exact, exact_len) == ARIA2_RPC_RECV_COMPLETE);
+        assert(aria2_rpc_verify_http_response(exact, exact_len));
+
+        Aria2RpcRecvState st_short;
+        aria2_rpc_recv_init(&st_short, exact_len - 1);
+        assert(aria2_rpc_recv_feed(&st_short, exact, exact_len - 1) == ARIA2_RPC_RECV_ERROR);
+
+        const char *err_null = "HTTP/1.1 200 OK\r\nContent-Length: 28\r\n\r\n{\"result\":\"OK\",\"error\":null}";
+        assert(!aria2_rpc_verify_http_response(err_null, strlen(err_null)));
+    }
     printf("All Aria2Manager rpc_proto tests PASSED.\n");
     return 0;
 }

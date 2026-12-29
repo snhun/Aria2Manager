@@ -411,6 +411,22 @@ int main(void) {
     test_trim_utf8_tail();
     test_trim_utf8_tail_rfc3629_properties();
     test_format_bytes();
+    /* T2-12: 极端 budget == SIZE_MAX 与 0/1 边界不发生乘法/加法溢出。 */
+    {
+        const wchar_t *sample = L"line1\nline2\n";
+        const wchar_t *pt = sample;
+        size_t ln = wcslen(sample);
+        assert(log_trim_head_to_budget(&pt, &ln, SIZE_MAX) == 3);
+        assert(pt == sample && ln == wcslen(sample));
+
+        pt = sample; ln = wcslen(sample);
+        assert(log_trim_head_to_budget(&pt, &ln, 0) == 1);
+        assert(ln == 0);
+
+        pt = sample; ln = wcslen(sample);
+        assert(log_trim_head_to_budget(&pt, &ln, 1) == 1);
+        assert(ln == 0);
+    }
     printf("All Aria2Manager text_util tests PASSED.\n");
     return 0;
 }

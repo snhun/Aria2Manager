@@ -36,6 +36,8 @@ typedef struct AppContext {
     bool         cleaned_up;
     bool         shutdown_reason_set;
     bool         startup_notice_shown;
+    bool         warned_job_degraded;
+    bool         warned_secret_overflow;
     ULONGLONG    last_already_running_tick;
 } AppContext;
 
@@ -94,6 +96,29 @@ static void schedule_start_retry_or_report(HWND hwnd, bool user_initiated) {
 static void after_start_attempt(HWND hwnd, bool started, bool user_initiated) {
     if (started) {
         KillTimer(hwnd, IDT_RESTART_BACKOFF);
+        if (g_app.proc.running_job_protected) {
+            g_app.warned_job_degraded = false;
+        }
+        if (!g_app.proc.running_rpc_secret_overflow) {
+            g_app.warned_secret_overflow = false;
+        }
+        if (g_app.startup_notice_shown && g_app.tray.icon_added) {
+            if (g_app.proc.running_rpc_secret_overflow && !g_app.warned_secret_overflow) {
+                g_app.warned_secret_overflow = true;
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"rpc-secret 超出管理器长度上限", L"rpc-secret Too Long for Manager"),
+                                  i18n_tr(L"密钥超过 255 字节，管理器无法携带完整 token；退出时将跳过 RPC 直接结束进程，下载进度可能丢失。请将 rpc-secret 缩短到 255 字节以内。",
+                                          L"The secret exceeds 255 bytes, so the manager cannot send a complete token. Exit skips RPC and terminates aria2c directly, risking download progress. Shorten rpc-secret to 255 bytes or fewer."),
+                                  true);
+            } else if (!g_app.proc.running_job_protected && !g_app.warned_job_degraded) {
+                g_app.warned_job_degraded = true;
+                tray_show_balloon(&g_app.tray,
+                                  i18n_tr(L"进程隔离已降级", L"Process Isolation Degraded"),
+                                  i18n_tr(L"无法将 aria2c 加入 Job Object，管理器被强杀时 aria2c 可能残留运行。",
+                                          L"Could not assign aria2c to a Job Object; killing the manager may leave aria2c running."),
+                                  true);
+            }
+        }
     } else {
         schedule_start_retry_or_report(hwnd, user_initiated);
     }
@@ -173,6 +198,7 @@ static void show_startup_notice_once(void) {
         op_msg = i18n_tr(L"aria2c 虽可读取该文件，但管理器无法确认真实 RPC 参数；为避免退出时误杀丢会话，已拒绝托管启动。请将 aria2.conf 精简到 512KB 以下。",
                          L"aria2c can read this file, but the manager cannot verify its real RPC settings, so managed start was refused to prevent session loss on exit. Reduce aria2.conf below 512KB.");
     } else if (g_app.proc.conf_exists && g_app.proc.rpc_secret_overflow) {
+        g_app.warned_secret_overflow = true;
         op_title = i18n_tr(L"rpc-secret 超出管理器长度上限", L"rpc-secret Too Long for Manager");
         op_msg = i18n_tr(L"密钥超过 255 字节，管理器无法携带完整 token；退出时将跳过 RPC 直接结束进程，下载进度可能丢失。请将 rpc-secret 缩短到 255 字节以内。",
                          L"The secret exceeds 255 bytes, so the manager cannot send a complete token. Exit skips RPC and terminates aria2c directly, risking download progress. Shorten rpc-secret to 255 bytes or fewer.");
@@ -189,6 +215,7 @@ static void show_startup_notice_once(void) {
         op_msg = i18n_tr(L"管理器无法通过 HTTPS 连接本机 RPC：退出将直接结束 aria2c，BT Tracker 也无法热生效。",
                          L"The manager cannot reach a HTTPS RPC endpoint: aria2c will be terminated on exit and tracker changes cannot apply live.");
     } else if (aria2_proc_is_running(&g_app.proc) && !g_app.proc.running_job_protected) {
+        g_app.warned_job_degraded = true;
         op_title = i18n_tr(L"进程隔离已降级", L"Process Isolation Degraded");
         op_msg = i18n_tr(L"无法将 aria2c 加入 Job Object，管理器被强杀时 aria2c 可能残留运行。",
                          L"Could not assign aria2c to a Job Object; killing the manager may leave aria2c running.");
@@ -323,7 +350,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     }
 
     case WM_APP_TRACKERS_DONE: {
-        if (g_app.cleaned_up) return 0;
+        if (g_app.cleaned_up || tracker_updater_is_busy()) return 0;
         tracker_updater_reap_thread();
         unsigned long count = (unsigned long)(size_t)lparam;
         if (wparam == TRACKER_UPDATE_WRITTEN) {
@@ -374,11 +401,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                               i18n_tr(L"同目录下不存在 aria2.conf，BT Tracker 列表未写入。",
                                       L"aria2.conf was not found in the app folder; the tracker list was not written."),
                               true);
+        } else if (wparam == TRACKER_UPDATE_WRITE_FAILED) {
+            tray_show_balloon(&g_app.tray,
+                              i18n_tr(L"BT Tracker 写入失败", L"BT Tracker Write Failed"),
+                              i18n_tr(L"无法写入 aria2.conf：请检查文件权限、大小（上限 512 KB），并确认其为 UTF-8/ANSI 纯文本（不支持 UTF-16 或含 NUL 字节）。",
+                                      L"Could not write aria2.conf: check permissions and 512 KB size limit, and verify it is UTF-8/ANSI plain text (UTF-16 or NUL bytes unsupported)."),
+                              true);
         } else {
             tray_show_balloon(&g_app.tray,
-                              i18n_tr(L"BT Tracker 更新失败", L"BT Tracker Update Failed"),
-                              i18n_tr(L"请检查网络连接、文件写入权限，或确认 aria2.conf 为纯文本编码（不支持 UTF-16 或含 NUL 字节，请另存为 UTF-8 后重试）。",
-                                      L"Check network connectivity and file write permission, or verify aria2.conf is plain text (UTF-16 or embedded NUL bytes are unsupported; save as UTF-8 and retry)."),
+                              i18n_tr(L"BT Tracker 获取失败", L"BT Tracker Fetch Failed"),
+                              i18n_tr(L"无法从在线镜像获取 BT Tracker 列表，请检查网络连接后重试。",
+                                      L"Could not fetch the BT tracker list from online mirrors; check your network connection and retry."),
                               true);
         }
         schedule_idle_mem_trim(hwnd);
@@ -397,6 +430,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             KillTimer(hwnd, wparam);
             if (!g_app.cleaned_up) {
                 conf_watch_on_idle_timer(hwnd);
+                if (conf_watch_take_degraded_poll()) {
+                    refresh_conf_and_apply(hwnd);
+                }
                 /* Non-blocking 0 ms reap; a handle not yet exited is left to later maintenance or the next start. */
                 tracker_updater_reap_thread();
                 if (!g_app.tray.menu_open &&
@@ -430,6 +466,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
     /* 仅在启动、关闭日志窗口、完成 Tracker 更新等重内存事件后裁剪工作集，
        避免常规菜单操作或系统广播后强行逐出代码页造成交互卡顿。 */
+
+    case 0x02E0 /* WM_DPICHANGED */:
+        if (!g_app.cleaned_up) {
+            tray_reload_icons(&g_app.tray, g_app.hinst, (UINT)HIWORD(wparam), &g_app.proc);
+        }
+        return 0;
 
     case WM_COMMAND:
         if (g_app.cleaned_up) return 0;
@@ -501,7 +543,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         case IDM_RESTART_ARIA2:
             KillTimer(hwnd, IDT_RESTART_BACKOFF);
             if (!aria2_proc_restart(&g_app.proc)) {
-                if (aria2_proc_is_running(&g_app.proc)) {
+                if (aria2_proc_is_running(&g_app.proc) || aria2_proc_is_manual_stopped(&g_app.proc)) {
                     tray_show_balloon(&g_app.tray,
                                       i18n_tr(L"重启 Aria2 失败", L"Could Not Restart Aria2"),
                                       i18n_tr(L"旧的 aria2c 进程未能在超时内退出，已取消重启以防双实例冲突。",
@@ -614,21 +656,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-static bool resolve_exe_dir_early(WCHAR *out_dir, size_t cap) {
-    if (!out_dir || cap < 4) return false;
-    DWORD len = GetModuleFileNameW(NULL, out_dir, (DWORD)cap);
-    if (len == 0 || len >= cap) {
-        out_dir[0] = L'\0';
-        return false;
-    }
-    WCHAR *slash = wcsrchr(out_dir, L'\\');
-    if (slash) *slash = L'\0';
-    if (out_dir[0] != L'\0' && out_dir[1] == L':' && out_dir[2] == L'\0') {
-        out_dir[2] = L'\\';
-        out_dir[3] = L'\0';
-    }
-    return out_dir[0] != L'\0';
-}
+/* win_resolve_exe_dir 由 win_io.h 统一提供，避免与 aria2_proc.c 重复维护。 */
 
 static void notify_existing_instance(void) {
     /* 极快双击时首实例窗口可能仍在创建，有限重试 10x50ms 以确保提示送达。 */
@@ -685,7 +713,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
 
     /* 在配置解析与窗口创建之前尽早安装崩溃过滤器并预加载 dbghelp.dll。 */
     WCHAR early_dir[MAX_PATH];
-    if (resolve_exe_dir_early(early_dir, MAX_PATH)) {
+    if (win_resolve_exe_dir(early_dir, MAX_PATH)) {
         crash_handler_install(early_dir);
     }
 
@@ -789,6 +817,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
             continue;
         }
 
+        static unsigned int proc_wait_fail_streak = 0;
         DWORD wait_rc = MsgWaitForMultipleObjectsEx(
             count, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait_rc == WAIT_FAILED) {
@@ -804,8 +833,18 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
             if (proc_idx != (DWORD)-1) {
                 DWORD pst = WaitForSingleObject(handles[proc_idx], 0);
                 if (pst == WAIT_OBJECT_0) {
+                    proc_wait_fail_streak = 0;
                     handle_aria2_exited(hwnd);
+                } else if (pst == WAIT_FAILED) {
+                    /* 进程句柄持续失效时退避并在连续失败后收割，避免 20Hz 空转唤醒。 */
+                    if (++proc_wait_fail_streak >= 10) {
+                        proc_wait_fail_streak = 0;
+                        handle_aria2_exited(hwnd);
+                    } else {
+                        Sleep(200);
+                    }
                 } else {
+                    proc_wait_fail_streak = 0;
                     Sleep(50);
                 }
                 continue;
@@ -814,6 +853,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, PWSTR cmdline, int show) {
                 break;
             }
         } else if (proc_idx != (DWORD)-1 && wait_rc == WAIT_OBJECT_0 + proc_idx) {
+            proc_wait_fail_streak = 0;
             handle_aria2_exited(hwnd);
         } else if (conf_idx != (DWORD)-1 && wait_rc == WAIT_OBJECT_0 + conf_idx) {
             conf_watch_on_signaled(hwnd);

@@ -335,6 +335,13 @@ void aria2_normalize_win_path(char *path) {
         if (is_unc && write_idx > 3 && memchr(path + 2, '\\', write_idx - 3) == NULL) {
             break;
         }
+        /* 扩展/设备命名空间盘符根目录 "\\?\C:\"、"\\.\C:\" 必须保留尾斜杠，
+           否则退化为卷设备路径而非驱动器根目录。 */
+        if (is_unc && write_idx == 7 &&
+            (path[2] == '?' || path[2] == '.') && path[3] == '\\' &&
+            ascii_is_alpha((unsigned char)path[4]) && path[5] == ':') {
+            break;
+        }
         path[--write_idx] = '\0';
     }
 }
@@ -474,7 +481,10 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
 
     size_t out_len = 0;
     size_t count = 0;
-    size_t i = aria2_has_utf8_bom(raw, raw_len) ? 3 : 0;
+    size_t i = 0;
+    while (i + 3 <= raw_len && aria2_has_utf8_bom(raw + i, raw_len - i)) {
+        i += 3;
+    }
     bool at_line_start = true;
 
     while (i < raw_len) {
@@ -486,7 +496,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
             } else if (c == ',' || ascii_is_space(c)) {
                 i++;
             } else if (at_line_start && c == '#') {
-                while (i < raw_len && raw[i] != '\n') i++;
+                while (i < raw_len && raw[i] != '\n' && raw[i] != '\r') i++;
             } else {
                 break;
             }
@@ -515,7 +525,7 @@ size_t aria2_sanitize_trackers(const char *raw, size_t raw_len, char *out_buf, s
         if (dup) continue;
 
         size_t need = tok_len + (count > 0 ? 1 : 0);
-        if (out_len + need + 1 > out_cap) {
+        if (need >= out_cap - out_len) {
             break;
         }
         if (count > 0) {
@@ -662,9 +672,6 @@ size_t aria2_update_conf_key_in_memory(const char *conf_text, const char *key,
     }
 
     if (!replaced) {
-        if (out_pos > 0 && out_buf[out_pos - 1] != '\n') {
-            if (!append_bytes(out_buf, &out_pos, out_cap, eol, eol_len)) return (size_t)-1;
-        }
         if (!append_bytes(out_buf, &out_pos, out_cap, key, key_len)) return (size_t)-1;
         if (!append_bytes(out_buf, &out_pos, out_cap, "=", 1)) return (size_t)-1;
         if (!append_bytes(out_buf, &out_pos, out_cap, new_value, val_len)) return (size_t)-1;

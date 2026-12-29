@@ -8,9 +8,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Palette resolved once per window from the per-user AppsUseLightTheme setting. */
+/* Palette resolved from High Contrast system colors or per-user AppsUseLightTheme. */
 typedef struct LogTheme {
     bool     dark;
+    bool     high_contrast;
     COLORREF win_bg;
     COLORREF edit_bg;
     COLORREF edit_text;
@@ -44,11 +45,6 @@ typedef struct LogViewer {
     bool            have_file_id;
     uint64_t        tail_hash;
     DWORD           tail_hash_len;
-    /* Consecutive polls where an unconsumed UTF-8 tail at EOF made no progress
-       (0 = not stalled, saturates at 10). Purely observational: it never forces
-       partial UTF-8 sequences to render; incomplete tails stay at last_offset
-       until continuation bytes (or a following byte/newline) resolve them. */
-    unsigned int    utf8_tail_stall_polls;
     uint64_t        file_bytes;  /* last seen size, shown in the status bar */
     unsigned int    line_num;    /* 下一条渲染行使用的显示行号：真重置归 1；突发 tail_skip 窗口滑动时不清零、继续递增 */
     unsigned int    line_count;  /* 控件内当前保留的逻辑行数（顶部裁剪后同步扣减） */

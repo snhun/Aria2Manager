@@ -44,6 +44,7 @@ typedef struct TrayState {
 
 /* 图标加载失败时优雅降级为系统默认图标或 NULL，不阻断程序启动。 */
 void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst);
+void tray_reload_icons(TrayState *tray, HINSTANCE hinst, UINT dpi, const Aria2Proc *proc);
 bool tray_add_or_restore(TrayState *tray, const Aria2Proc *proc);
 void tray_update_status(TrayState *tray, const Aria2Proc *proc);
 void tray_show_balloon(const TrayState *tray, const WCHAR *title, const WCHAR *msg, bool is_error);

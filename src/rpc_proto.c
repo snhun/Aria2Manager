@@ -51,7 +51,14 @@ void aria2_rpc_recv_init(Aria2RpcRecvState *st, size_t max_bytes) {
 }
 
 Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, size_t total) {
-    if (!st || !buf || total > st->max_bytes) {
+    if (!st) {
+        return ARIA2_RPC_RECV_ERROR;
+    }
+    if (st->failed) {
+        return ARIA2_RPC_RECV_ERROR;
+    }
+    if (!buf || total > st->max_bytes) {
+        st->failed = true;
         return ARIA2_RPC_RECV_ERROR;
     }
     if (!st->headers_parsed) {
@@ -61,18 +68,18 @@ Aria2RpcRecvStatus aria2_rpc_recv_feed(Aria2RpcRecvState *st, const char *buf, s
             size_t cl = 0;
             Aria2RpcClStatus cl_st = aria2_rpc_parse_content_length_ex(buf, hbytes, &cl);
             if (cl_st == ARIA2_RPC_CL_INVALID) {
+                st->failed = true;
                 return ARIA2_RPC_RECV_ERROR;
             }
             if (cl_st == ARIA2_RPC_CL_OK) {
                 if (cl > st->max_bytes - hbytes) {
                     /* 超出缓冲区容量的响应直接拒绝，绝不静默截断后误判成功。 */
+                    st->failed = true;
                     return ARIA2_RPC_RECV_ERROR;
                 }
                 st->have_cl = true;
                 st->expected_total = hbytes + cl;
             }
-            /* 仅在头部合法性及 max_bytes 检查全部通过后置位：
-               一旦返回 ERROR 则 headers_parsed 保持 false，后续重喂稳定再次返回 ERROR。 */
             st->headers_parsed = true;
         }
     }
@@ -184,6 +191,15 @@ Aria2RpcClStatus aria2_rpc_parse_content_length_ex(const char *headers, size_t h
     size_t parsed_val = 0;
     const char *p = headers;
     const char *end = headers + hdr_len;
+    /* 若首行为 HTTP 状态行（如 HTTP/1.1 200 OK），跳过该行避免 reason phrase 中的 ':' 触发误判。 */
+    if ((size_t)(end - p) >= 5 && memcmp(p, "HTTP/", 5) == 0) {
+        const char *status_nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        if (!status_nl) {
+            *out_len = 0;
+            return ARIA2_RPC_CL_ABSENT;
+        }
+        p = status_nl + 1;
+    }
     while (p < end) {
         const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
         size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);

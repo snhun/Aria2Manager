@@ -51,6 +51,23 @@ static int scale_du(int value, int dpi) {
 /* ------------------------------------------------------------------------- */
 
 static void theme_resolve(LogTheme *t) {
+    HIGHCONTRASTW hc;
+    memset(&hc, 0, sizeof(hc));
+    hc.cbSize = sizeof(hc);
+    t->high_contrast = (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                        (hc.dwFlags & HCF_HIGHCONTRASTON) != 0);
+    if (t->high_contrast) {
+        t->dark      = false;
+        t->win_bg    = GetSysColor(COLOR_3DFACE);
+        t->edit_bg   = GetSysColor(COLOR_WINDOW);
+        t->edit_text = GetSysColor(COLOR_WINDOWTEXT);
+        t->frame     = GetSysColor(COLOR_WINDOWFRAME);
+        t->bar_bg    = GetSysColor(COLOR_3DFACE);
+        t->bar_text  = GetSysColor(COLOR_BTNTEXT);
+        t->bar_dim   = GetSysColor(COLOR_GRAYTEXT);
+        return;
+    }
+
     DWORD light = 1;
     DWORD cb = sizeof(light);
     if (RegGetValueW(HKEY_CURRENT_USER,
@@ -123,7 +140,7 @@ static void apply_title_theme(HWND hwnd, bool dark) {
 }
 
 /* Best effort: themed scrollbar (uxtheme is already resident in most sessions). */
-static void apply_edit_theme(HWND edit, bool dark) {
+static void apply_edit_theme(HWND edit, bool dark, bool high_contrast) {
     typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
     static HMODULE s_hux = NULL;
     static PFN_SetWindowTheme s_set_theme = NULL;
@@ -137,7 +154,7 @@ static void apply_edit_theme(HWND edit, bool dark) {
         }
     }
     if (s_set_theme) {
-        s_set_theme(edit, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+        s_set_theme(edit, high_contrast ? NULL : (dark ? L"DarkMode_Explorer" : L"Explorer"), NULL);
     }
 }
 
@@ -172,7 +189,13 @@ static void theme_release(LogViewer *lv) {
 static void theme_apply(LogViewer *lv, bool force) {
     LogTheme fresh;
     theme_resolve(&fresh);
-    bool need_colors = force || !lv->theme_ready || (fresh.dark != lv->theme.dark);
+    bool need_colors = force || !lv->theme_ready ||
+                       (fresh.dark != lv->theme.dark) ||
+                       (fresh.high_contrast != lv->theme.high_contrast) ||
+                       (fresh.high_contrast &&
+                        (fresh.win_bg != lv->theme.win_bg ||
+                         fresh.edit_bg != lv->theme.edit_bg ||
+                         fresh.edit_text != lv->theme.edit_text));
     bool need_fonts  = force || !lv->theme_ready || (lv->theme_dpi != lv->dpi);
     if (!need_colors && !need_fonts) {
         return;
@@ -185,7 +208,7 @@ static void theme_apply(LogViewer *lv, bool force) {
         HBRUSH new_bar   = CreateSolidBrush(lv->theme.bar_bg);
         HBRUSH new_frame = CreateSolidBrush(lv->theme.frame);
         if (lv->edit_hwnd) {
-            apply_edit_theme(lv->edit_hwnd, lv->theme.dark);
+            apply_edit_theme(lv->edit_hwnd, lv->theme.dark, lv->theme.high_contrast);
         }
         iswap_brush(&lv->brush_edit, new_edit);
         iswap_brush(&lv->brush_win, new_win);
@@ -204,7 +227,9 @@ static void theme_apply(LogViewer *lv, bool force) {
         }
         iswap_font(&lv->font, new_font);
         iswap_font(&lv->font_ui, new_ui);
-        lv->theme_dpi = lv->dpi;
+        if (new_font && new_ui) {
+            lv->theme_dpi = lv->dpi;
+        }
     }
 
     lv->theme_ready = true;
@@ -256,7 +281,6 @@ static void reset_read_cache(LogViewer *lv) {
     lv->have_file_id = false;
     lv->tail_hash = 0;
     lv->tail_hash_len = 0;
-    lv->utf8_tail_stall_polls = 0;
     lv->file_bytes = 0;
 }
 
@@ -391,56 +415,6 @@ typedef enum LogRenderMode {
     LOG_RENDER_REPLACE_TAIL        /* burst window slide: replace text, keep line counter & prior follow */
 } LogRenderMode;
 
-/*
- * Upper bound (and saturation point) for the informational stall counter.
- * Reaching it never authorizes consuming an incomplete UTF-8 sequence.
- */
-#define LOG_UTF8_STALL_SATURATE 10U
-
-typedef struct LogTailConsume {
-    size_t       bytes;        /* bytes of the current read to render and consume */
-    unsigned int stall_polls;  /* updated utf8_tail_stall_polls counter */
-} LogTailConsume;
-
-/*
- * Pure EOF UTF-8 consumption policy, independent of whether
- * log_trim_incomplete_utf8_tail keeps or drops invalid (non-incomplete) bytes:
- * it only relies on the general contract 0 <= trim_keep <= bytes_read.
- *
- * `consume_bytes` is never larger than `trim_keep`, so structurally incomplete
- * lead/continuation bytes at the end of the buffer are never rendered early and
- * never pushed past `last_offset`. They stay on disk and are re-read from
- * `last_offset` together with later bytes on a subsequent poll; once the late
- * continuation arrives, one complete codepoint is decoded (no double U+FFFD).
- * They are likewise unblocked if any later byte (e.g. '\n') makes the tail end
- * on a character boundary, at which point `trim_keep` covers them.
- *
- * Upper-bound strategy under an indefinitely stuck writer: there is no carry
- * heap buffer (unconsumed bytes remain in the file and each poll reads at most
- * LOG_TAIL_MAX_BYTES), no inner retry loop, and no view update when
- * `consume_bytes == 0`. A permanently stuck incomplete suffix holds back at
- * most `bytes_read - trim_keep` unconsumed bytes on disk (<= 3 bytes for any
- * valid RFC 3629 partial sequence) and never blocks bytes appended after a
- * line break.
- */
-static LogTailConsume decide_log_tail_consume(size_t bytes_read, size_t trim_keep,
-                                              bool at_eof, bool true_reset, bool tail_skip,
-                                              bool same_mtime_as_cached, unsigned int prev_stall_polls) {
-    LogTailConsume out;
-    out.bytes = (trim_keep <= bytes_read) ? trim_keep : bytes_read;
-    out.stall_polls = 0;
-    if (!true_reset && !tail_skip && at_eof && out.bytes < bytes_read) {
-        if (same_mtime_as_cached && out.bytes == 0) {
-            out.stall_polls = (prev_stall_polls < LOG_UTF8_STALL_SATURATE)
-                                  ? (prev_stall_polls + 1U)
-                                  : LOG_UTF8_STALL_SATURATE;
-        } else {
-            out.stall_polls = 1U;
-        }
-    }
-    return out;
-}
-
 typedef struct LogViewPos {
     DWORD sel_s;
     DWORD sel_e;
@@ -526,7 +500,7 @@ static void convert_and_render_log(LogViewer *lv, const char *utf8, size_t len, 
         for (int i = 0; i < wlen; ++i) {
             if (wbuf[i] == L'\n') est_lines++;
         }
-        long long est_incoming = (long long)wlen + (long long)est_lines * 10LL;
+        long long est_incoming = (long long)wlen + (long long)est_lines * (long long)LOG_LINE_OVERHEAD_W;
         cur_len = GetWindowTextLengthW(lv->edit_hwnd);
         if ((long long)cur_len + est_incoming > LOG_TRIM_THRESHOLD) {
             /* Redraw stays off until the append below finishes: re-enabling it
@@ -789,8 +763,11 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         meta_size.u.LowPart = fad.nFileSizeLow;
         bool same_mtime = (fad.ftLastWriteTime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
                            fad.ftLastWriteTime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
+        bool same_ctime = (!lv->have_file_id ||
+                           (fad.ftCreationTime.dwLowDateTime == lv->last_creation.dwLowDateTime &&
+                            fad.ftCreationTime.dwHighDateTime == lv->last_creation.dwHighDateTime));
         if (meta_size.QuadPart == lv->last_offset.QuadPart) {
-            if (same_mtime) {
+            if (same_mtime && same_ctime) {
                 return;
             }
             mtime_changed_same_size = true;
@@ -902,16 +879,9 @@ static void refresh_log_content(LogViewer *lv, bool initial_load) {
         if (buf) {
             DWORD bytes_read = 0;
             if (win_read_file_exact(hfile, buf, (DWORD)to_read, &bytes_read) && bytes_read > 0) {
+                /* 不完整 UTF-8 尾字节停留在 last_offset，等待后续字节补齐，不强行渲染 U+FFFD。 */
                 size_t trim_keep = log_trim_incomplete_utf8_tail(buf, bytes_read);
-                bool same_mtime_as_cached =
-                    (cur_mtime.dwLowDateTime == lv->last_mtime.dwLowDateTime &&
-                     cur_mtime.dwHighDateTime == lv->last_mtime.dwHighDateTime);
-                bool at_eof = (start_pos.QuadPart + (LONGLONG)bytes_read == fsize.QuadPart);
-                LogTailConsume consume = decide_log_tail_consume(
-                    (size_t)bytes_read, trim_keep, at_eof, true_reset, tail_skip,
-                    same_mtime_as_cached, lv->utf8_tail_stall_polls);
-                size_t valid_bytes = consume.bytes;
-                lv->utf8_tail_stall_polls = consume.stall_polls;
+                size_t valid_bytes = (trim_keep <= (size_t)bytes_read) ? trim_keep : (size_t)bytes_read;
                 buf[valid_bytes] = '\0';
                 const char *text = buf;
                 size_t text_len = valid_bytes;
@@ -1302,6 +1272,7 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         }
         break;
 
+    case WM_SYSCOLORCHANGE:
     case WM_THEMECHANGED:
         if (lv) {
             theme_apply(lv, true);
@@ -1366,9 +1337,13 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
             DWORD sel_s = 0, sel_e = 0;
             SendMessageW(lv->edit_hwnd, EM_GETSEL, (WPARAM)&sel_s, (LPARAM)&sel_e);
             int first_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+            DWORD clip_seq = GetClipboardSequenceNumber();
             SendMessageW(lv->edit_hwnd, WM_SETREDRAW, FALSE, 0);
             SendMessageW(lv->edit_hwnd, EM_SETSEL, 0, -1);
             SendMessageW(lv->edit_hwnd, WM_COPY, 0, 0);
+            if (GetClipboardSequenceNumber() == clip_seq) {
+                MessageBeep(MB_ICONWARNING);
+            }
             SendMessageW(lv->edit_hwnd, EM_SETSEL, sel_s, sel_e);
             int cur_vis = (int)SendMessageW(lv->edit_hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
             if (cur_vis != first_vis) {

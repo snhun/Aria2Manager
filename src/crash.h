@@ -21,7 +21,7 @@ bool crash_handler_has_previous_dump(void);
 /* Marks the latest crash dump as notified so subsequent launches do not re-alert. */
 void crash_handler_mark_notified(void);
 
-/* Copies the diagnostics folder path (exists after crash_handler_install). */
+/* Copies the diagnostics folder path (created lazily when a dump is written). */
 void crash_handler_get_dir(WCHAR *out, size_t cap);
 
 #endif /* ARIA2_CRASH_H */

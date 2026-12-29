@@ -39,6 +39,25 @@ static inline const WCHAR *win_path_sep(const WCHAR *dir) {
     return (dir[len - 1] == L'\\') ? L"" : L"\\";
 }
 
+/* 解析当前可执行文件所在目录；盘符根目录（如 "C:"）保留末尾 '\' 以便安全拼接子路径。 */
+static inline bool win_resolve_exe_dir(WCHAR *out_dir, size_t cap) {
+    if (!out_dir || cap < 4) return false;
+    DWORD len = GetModuleFileNameW(NULL, out_dir, (DWORD)cap);
+    if (len == 0 || len >= cap) {
+        out_dir[0] = L'\0';
+        return false;
+    }
+    WCHAR *slash = wcsrchr(out_dir, L'\\');
+    if (slash) {
+        *slash = L'\0';
+    }
+    if (out_dir[0] != L'\0' && out_dir[1] == L':' && out_dir[2] == L'\0') {
+        out_dir[2] = L'\\';
+        out_dir[3] = L'\0';
+    }
+    return out_dir[0] != L'\0';
+}
+
 /*
  * 循环读取直到凑满 to_read 字节或遇到 EOF。
  * 若 out_read 非 NULL，会写入实际读到的总字节数；仅当 ReadFile 报错时返回 false。

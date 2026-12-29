@@ -260,6 +260,7 @@ static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
          * 注意 WinHTTP 超时参数 0 表示“无限等待”，绝不可传 0。
          */
         do {
+            now_tick = GetTickCount64();
             ULONGLONG budget = tracker_stage_budget_ms(now_tick, total_start, mirror_start);
             ULONGLONG send_budget = (budget / 2ULL < 7000ULL) ? (budget / 2ULL) : 7000ULL;
             if (send_budget < 3ULL) {
@@ -270,8 +271,8 @@ static bool fetch_and_sanitize_trackers(char **out_clean, size_t *out_count) {
                 int c_ms = (int)(send_budget / 3ULL);
                 int s_ms = (int)(send_budget - (ULONGLONG)r_ms - (ULONGLONG)c_ms);
                 ULONGLONG rest_ms = budget - send_budget;
+                /* send_budget <= budget / 2 且 >= 3，因此 rest_ms >= 3，v_ms 恒 >= 3（绝不为 0）。 */
                 int v_ms = (int)((rest_ms < 8000ULL) ? rest_ms : 8000ULL);
-                if (v_ms < 1) v_ms = 1;
                 (void)pTimeouts(hreq, r_ms, c_ms, s_ms, v_ms);
             }
             if (is_aborted() ||
@@ -418,8 +419,9 @@ cleanup:
  * (length, FNV-1a hash and bytes) before each MoveFileExW attempt. Catches FAT32
  * same-size edits made within a single 2-second coarse mtime tick. */
 static bool conf_snapshot_matches(const WCHAR *conf_path, const BY_HANDLE_FILE_INFORMATION *snap,
-                                  const char *expected, size_t expected_len, uint64_t expected_hash) {
-    if (!expected || expected_len > ARIA2_CONF_MAX_BYTES) return false;
+                                  const char *expected, size_t expected_len, uint64_t expected_hash,
+                                  char **scratch, size_t *scratch_cap) {
+    if (!expected || expected_len > ARIA2_CONF_MAX_BYTES || !scratch || !scratch_cap) return false;
     HANDLE hcheck = CreateFileW(conf_path, GENERIC_READ,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -439,18 +441,23 @@ static bool conf_snapshot_matches(const WCHAR *conf_path, const BY_HANDLE_FILE_I
               cur_size == (ULONGLONG)expected_len);
     }
     if (ok && expected_len > 0) {
-        char *buf = (char *)malloc(expected_len);
-        if (!buf) {
-            ok = false;
-        } else {
+        if (*scratch_cap < expected_len) {
+            char *grown = (char *)realloc(*scratch, expected_len);
+            if (!grown) {
+                ok = false;
+            } else {
+                *scratch = grown;
+                *scratch_cap = expected_len;
+            }
+        }
+        if (ok) {
             DWORD got = 0;
-            if (!win_read_file_exact(hcheck, buf, (DWORD)expected_len, &got) ||
+            if (!win_read_file_exact(hcheck, *scratch, (DWORD)expected_len, &got) ||
                 got != (DWORD)expected_len ||
-                aria2_fnv1a_64(buf, expected_len) != expected_hash ||
-                memcmp(buf, expected, expected_len) != 0) {
+                aria2_fnv1a_64(*scratch, expected_len) != expected_hash ||
+                memcmp(*scratch, expected, expected_len) != 0) {
                 ok = false;
             }
-            free(buf);
         }
     }
     CloseHandle(hcheck);
@@ -618,22 +625,39 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
 
         /* 保留原 aria2.conf 的自定义 DACL（如收紧的 rpc-secret 权限）与文件属性。 */
         {
+            bool dacl_restore_failed = false;
             PACL orig_dacl = NULL;
             PSECURITY_DESCRIPTOR orig_sd = NULL;
-            if (GetNamedSecurityInfoW(conf_path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                      NULL, NULL, &orig_dacl, NULL, &orig_sd) == ERROR_SUCCESS && orig_sd) {
+            DWORD get_sec_err = GetNamedSecurityInfoW(conf_path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                                      NULL, NULL, &orig_dacl, NULL, &orig_sd);
+            if (get_sec_err == ERROR_SUCCESS && orig_sd) {
                 SECURITY_DESCRIPTOR_CONTROL sd_ctrl = 0;
                 DWORD sd_rev = 0;
                 SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION;
+                bool dacl_protected = false;
                 if (GetSecurityDescriptorControl(orig_sd, &sd_ctrl, &sd_rev)) {
                     if (sd_ctrl & SE_DACL_PROTECTED) {
                         si |= PROTECTED_DACL_SECURITY_INFORMATION;
+                        dacl_protected = true;
                     } else {
                         si |= UNPROTECTED_DACL_SECURITY_INFORMATION;
                     }
                 }
-                (void)SetNamedSecurityInfoW(tmp_path, SE_FILE_OBJECT, si, NULL, NULL, orig_dacl, NULL);
+                DWORD sec_err = SetNamedSecurityInfoW(tmp_path, SE_FILE_OBJECT, si, NULL, NULL, orig_dacl, NULL);
                 LocalFree(orig_sd);
+                if (sec_err != ERROR_SUCCESS && dacl_protected) {
+                    /* 原文件有受保护 DACL 时，恢复失败绝不能用宽继承权限临时文件覆盖。 */
+                    dacl_restore_failed = true;
+                }
+            } else if (get_sec_err == ERROR_ACCESS_DENIED ||
+                       get_sec_err == ERROR_PRIVILEGE_NOT_HELD) {
+                /* 无法读取原文件 DACL（可能已收紧 READ_CONTROL），禁止用宽继承权限临时文件覆盖。 */
+                dacl_restore_failed = true;
+            }
+            if (dacl_restore_failed) {
+                free(old_conf);
+                DeleteFileW(tmp_path);
+                return false;
             }
             DWORD keep_attrs = finfo.dwFileAttributes &
                                (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
@@ -648,8 +672,11 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
 
         bool moved = false;
         bool concurrent_edit = false;
+        char *snap_buf = NULL;
+        size_t snap_cap = 0;
         for (int attempt = 0; attempt < 3; ++attempt) {
-            if (!conf_snapshot_matches(conf_path, &finfo, old_conf, old_len, old_hash)) {
+            if (!conf_snapshot_matches(conf_path, &finfo, old_conf, old_len, old_hash,
+                                       &snap_buf, &snap_cap)) {
                 concurrent_edit = true;
                 break;
             }
@@ -664,6 +691,7 @@ static bool write_updated_conf_atomic(const TrackerJob *job, const char *tracker
             if (is_aborted()) break;
             Sleep(50);
         }
+        free(snap_buf);
         if (moved) {
             free(old_conf);
             if (have_written_meta) {
@@ -704,6 +732,8 @@ static DWORD WINAPI tracker_worker_proc(LPVOID param) {
             status = TRACKER_UPDATE_WRITTEN;
         } else if (no_conf) {
             status = TRACKER_UPDATE_NO_CONF;
+        } else {
+            status = TRACKER_UPDATE_WRITE_FAILED;
         }
     }
     if (status != TRACKER_UPDATE_WRITTEN) {

@@ -106,15 +106,27 @@ static void fill_nid(const TrayState *tray, TrayVisualState st, NOTIFYICONDATAW 
     wcsncpy(nid->szTip, select_tray_tip(st), (sizeof(nid->szTip) / sizeof(WCHAR)) - 1);
 }
 
-void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
-    memset(tray, 0, sizeof(*tray));
-    tray->hwnd = hwnd;
-    tray->taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
+static void load_tray_icons_for_dpi(TrayState *tray, HINSTANCE hinst, UINT dpi) {
+    int cx = 0;
+    int cy = 0;
+    if (dpi > 0) {
+        typedef int (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
+        HMODULE huser = GetModuleHandleW(L"user32.dll");
+        if (huser) {
+            PFN_GetSystemMetricsForDpi pfn =
+                (PFN_GetSystemMetricsForDpi)(ULONG_PTR)GetProcAddress(huser, "GetSystemMetricsForDpi");
+            if (pfn) {
+                cx = pfn(SM_CXSMICON, dpi);
+                cy = pfn(SM_CYSMICON, dpi);
+            }
+        }
+    }
+    if (cx <= 0 || cy <= 0) {
+        cx = GetSystemMetrics(SM_CXSMICON);
+        cy = GetSystemMetrics(SM_CYSMICON);
+    }
 
-    int cx = GetSystemMetrics(SM_CXSMICON);
-    int cy = GetSystemMetrics(SM_CYSMICON);
-
-    /* 使用 LR_SHARED 共享图标句柄：系统自动复用，退出时无需 DestroyIcon。 */
+    /* 使用 LR_SHARED 共享图标句柄：系统按尺寸自动复用，退出与重载时无需 DestroyIcon。 */
     tray->icon_running = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON),
                                            IMAGE_ICON, cx, cy, LR_SHARED);
     if (!tray->icon_running) {
@@ -123,6 +135,26 @@ void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
 
     tray->icon_stopped = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_STOPPED_ICON),
                                            IMAGE_ICON, cx, cy, LR_SHARED);
+}
+
+void tray_init(TrayState *tray, HWND hwnd, HINSTANCE hinst) {
+    memset(tray, 0, sizeof(*tray));
+    tray->hwnd = hwnd;
+    tray->taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
+    load_tray_icons_for_dpi(tray, hinst, 0);
+}
+
+void tray_reload_icons(TrayState *tray, HINSTANCE hinst, UINT dpi, const Aria2Proc *proc) {
+    if (!tray || !tray->hwnd) return;
+    load_tray_icons_for_dpi(tray, hinst, dpi);
+    if (tray->icon_added) {
+        TrayVisualState st = compute_visual_state(proc);
+        NOTIFYICONDATAW nid;
+        fill_nid(tray, st, &nid);
+        if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+            tray->last_state = st;
+        }
+    }
 }
 
 bool tray_add_or_restore(TrayState *tray, const Aria2Proc *proc) {

@@ -77,6 +77,8 @@ static int g_proc_count = 0;
 static WCHAR g_last_cmdline[4096];
 static WCHAR g_last_app[MAX_PATH];
 static int g_terminate_calls = 0;
+static unsigned int g_last_terminate_code = 0;
+static DWORD g_resume_thread_ret = 1;
 static int g_assign_job_ret = 1;
 static int g_assign_job_calls = 0;
 static int g_create_file_total_calls = 0;
@@ -113,9 +115,16 @@ static int g_connect_calls = 0;
 static int g_ioctl_fail = 0;
 static int g_rpc_allow_connect = 1;
 static int g_all_silent = 0;
+static int g_omit_content_length = 0;
+static int g_recv_err_after_rx = 0;
 static DWORD g_term_exit_delay_ms = 0;
 static int g_fail_connect_after_closes = 0;
 static int g_rpc_json_error = 0;
+static int g_wsa_last_err = 10035;
+static int g_so_err = 0;
+static int g_move_file_calls = 0;
+static WCHAR g_last_move_dst[MAX_PATH + 16];
+static int g_get_attr_unc_calls = 0;
 
 static int g_sim_save_session_ms = 20;
 static int g_sim_shutdown_delay_ms = 3000;
@@ -229,11 +238,18 @@ static void reset_mocks(void) {
     g_last_error = 0;
     g_proc_count = 0;
     g_terminate_calls = 0;
+    g_last_terminate_code = 0;
+    g_resume_thread_ret = 1;
     g_assign_job_ret = 1;
     g_assign_job_calls = 0;
     g_create_file_total_calls = 0;
     g_create_file_unc_count = 0;
     g_unc_attr_ex_calls = 0;
+    g_get_attr_unc_calls = 0;
+    g_wsa_last_err = 10035;
+    g_so_err = 0;
+    g_move_file_calls = 0;
+    g_last_move_dst[0] = L'\0';
     g_read_file_calls = 0;
     g_closesocket_calls = 0;
     g_wsa_startup_calls = 0;
@@ -242,6 +258,8 @@ static void reset_mocks(void) {
     g_ioctl_fail = 0;
     g_rpc_allow_connect = 1;
     g_all_silent = 0;
+    g_omit_content_length = 0;
+    g_recv_err_after_rx = 0;
     g_term_exit_delay_ms = 0;
     g_fail_connect_after_closes = 0;
     g_rpc_json_error = 0;
@@ -314,9 +332,14 @@ static void build_rpc_response(FakeSock *s) {
         ? "{\"jsonrpc\":\"2.0\",\"id\":\"quit\",\"error\":{\"code\":-32601,\"message\":\"err\"}}"
         : "{\"jsonrpc\":\"2.0\",\"id\":\"quit\",\"result\":\"OK\"}";
     char hdr[256];
-    snprintf(hdr, sizeof(hdr),
-             "HTTP/1.1 200 OK\r\nContent-Type: application/json-rpc\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-             (unsigned long)strlen(jb));
+    if (g_omit_content_length) {
+        snprintf(hdr, sizeof(hdr),
+                 "HTTP/1.1 200 OK\r\nContent-Type: application/json-rpc\r\nConnection: close\r\n\r\n");
+    } else {
+        snprintf(hdr, sizeof(hdr),
+                 "HTTP/1.1 200 OK\r\nContent-Type: application/json-rpc\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                 (unsigned long)strlen(jb));
+    }
     s->rx_len = (size_t)snprintf(s->rx, sizeof(s->rx), "%s%s", hdr, jb);
 }
 
@@ -325,7 +348,7 @@ static int WSAAPI mock_WSAStartup(WORD v, LPWSADATA d) {
     (void)v; (void)d; g_wsa_startup_calls++; return 0;
 }
 static int WSAAPI mock_WSACleanup(void) { g_wsa_cleanup_calls++; return 0; }
-static int WSAAPI mock_WSAGetLastError(void) { return 10035; }
+static int WSAAPI mock_WSAGetLastError(void) { return g_wsa_last_err; }
 static SOCKET WSAAPI mock_socket(int af, int type, int proto) {
     (void)af; (void)type; (void)proto;
     for (int i = 0; i < 8; ++i) {
@@ -352,7 +375,7 @@ static int WSAAPI mock_setsockopt(SOCKET sock, int level, int opt, const char *o
 }
 static int WSAAPI mock_getsockopt(SOCKET sock, int level, int opt, char *optval, int *optlen) {
     (void)level; (void)opt; (void)optlen; (void)sock;
-    int val = 0;
+    int val = g_so_err;
     memcpy(optval, &val, sizeof(int));
     return 0;
 }
@@ -434,7 +457,7 @@ static int WSAAPI mock_recv(SOCKET sock, char *buf, int len, int flags) {
     (void)flags;
     FakeSock *s = &g_socks[(int)sock - 10];
     if (s->rx_pos >= s->rx_len) {
-        if (s->rx_len > 0) return 0;
+        if (s->rx_len > 0) return g_recv_err_after_rx ? -1 : 0;
         advance_time(g_tick + s->rcvtimeo);
         return -1;
     }
@@ -530,6 +553,7 @@ BOOL WINAPI CloseHandle(HANDLE h) {
     return TRUE;
 }
 DWORD WINAPI GetFileAttributesW(const WCHAR *path) {
+    if (path && path[0] == L'\\' && path[1] == L'\\') g_get_attr_unc_calls++;
     VFile *vf = find_vfile(path);
     if (!vf || !vf->exists) { g_last_error = ERROR_FILE_NOT_FOUND; return INVALID_FILE_ATTRIBUTES; }
     return vf->is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
@@ -621,11 +645,17 @@ BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD to_read, DWORD *read, void *ov) 
     }
     return TRUE;
 }
-DWORD WINAPI CreateDirectoryW(const WCHAR *path, void *sa) {
+BOOL WINAPI CreateDirectoryW(const WCHAR *path, void *sa) {
     (void)path; (void)sa; return 1;
 }
 BOOL WINAPI MoveFileExW(const WCHAR *src, const WCHAR *dst, DWORD flags) {
-    (void)src; (void)dst; (void)flags; return TRUE;
+    (void)src; (void)flags;
+    g_move_file_calls++;
+    if (dst) {
+        wcsncpy(g_last_move_dst, dst, (sizeof(g_last_move_dst) / sizeof(WCHAR)) - 1);
+        g_last_move_dst[(sizeof(g_last_move_dst) / sizeof(WCHAR)) - 1] = L'\0';
+    }
+    return TRUE;
 }
 int WINAPI MultiByteToWideChar(unsigned int cp, DWORD flags, const char *src, int clen, WCHAR *dst, int cch) {
     (void)cp; (void)flags; (void)clen;
@@ -667,9 +697,9 @@ BOOL WINAPI AssignProcessToJobObject(HANDLE job, HANDLE proc) {
     mp->assigned_to_job = g_assign_job_ret;
     return g_assign_job_ret;
 }
-DWORD WINAPI ResumeThread(HANDLE th) { (void)th; return 1; }
+DWORD WINAPI ResumeThread(HANDLE th) { (void)th; return g_resume_thread_ret; }
 BOOL WINAPI TerminateProcess(HANDLE proc, unsigned int code) {
-    (void)code;
+    g_last_terminate_code = code;
     MockProc *mp = (MockProc *)proc;
     g_terminate_calls++;
     mp->terminated++;
@@ -1329,6 +1359,7 @@ static void test_tracker_timeout_and_unc_guards(void) {
     CHECK(aria2_proc_start(&ctx));
     CHECK(g_create_file_unc_count == 0);
     CHECK(g_unc_attr_ex_calls == 0);
+    CHECK(g_get_attr_unc_calls == 0);
     aria2_proc_cleanup(&ctx);
 
     /* Local relative input-file is still pre-created (prevents upstream openUriListParser abort). */
@@ -1587,6 +1618,99 @@ int main(void) {
     test_attr_error_marks_conf_unreadable();
     test_oversized_generation_stable_and_recovery();
     test_refresh_if_changed_fast_path();
-    printf("ALL PROC MOCK REGRESSION TESTS PASSED (19 groups)\n");
+    /* Wave 2: Job 降级、ResumeThread 失败回滚、强杀退出码非零、256B secret 边界与下载目录回退。 */
+    {
+        /* 1. AssignProcessToJobObject 失败 -> 启动成功但 running_job_protected == false */
+        reset_mocks();
+        put_vfile(L"C:\\app\\aria2c.exe", "MZ", 2, 100);
+        put_vfile(L"C:\\app\\aria2.conf", "enable-rpc=true\n", 16, 100);
+        g_assign_job_ret = 0;
+        Aria2Proc ctx;
+        aria2_proc_init(&ctx);
+        CHECK(aria2_proc_start(&ctx) == true);
+        CHECK(ctx.running_job_protected == false);
+        aria2_proc_cleanup(&ctx);
+
+        /* 2. ResumeThread 返回 (DWORD)-1 -> 触发 TerminateProcess(..., 1) 回滚并返回 false */
+        reset_mocks();
+        put_vfile(L"C:\\app\\aria2c.exe", "MZ", 2, 100);
+        put_vfile(L"C:\\app\\aria2.conf", "enable-rpc=true\n", 16, 100);
+        g_resume_thread_ret = (DWORD)-1;
+        aria2_proc_init(&ctx);
+        CHECK(aria2_proc_start(&ctx) == false);
+        CHECK(g_terminate_calls == 1);
+        CHECK(g_last_terminate_code == 1);
+        CHECK(ctx.process_handle == NULL);
+        aria2_proc_cleanup(&ctx);
+
+        /* 3. T1-03: 恰好 256 字节的 rpc_secret 必须被拒绝（有效上限 255） */
+        char sec256[257];
+        memset(sec256, 'a', 256);
+        sec256[256] = '\0';
+        CHECK(aria2_rpc_update_trackers_cached(6800, sec256, "udp://t:80") == false);
+
+        /* 4. aria2_proc_get_download_dir: 配置目录存在则返回，不存在则回退 base_dir */
+        reset_mocks();
+        put_vfile(L"C:\\app\\aria2c.exe", "MZ", 2, 100);
+        put_vfile(L"C:\\app\\aria2.conf", "dir=D:\\downloads\n", 17, 100);
+        aria2_proc_init(&ctx);
+        WCHAR out_dir[MAX_PATH];
+        aria2_proc_get_download_dir(&ctx, out_dir, MAX_PATH);
+        CHECK(wcscmp(out_dir, L"C:\\app") == 0);
+        put_vdir(L"D:\\downloads");
+        aria2_proc_get_download_dir(&ctx, out_dir, MAX_PATH);
+        CHECK(wcscmp(out_dir, L"D:\\downloads") == 0);
+        aria2_proc_cleanup(&ctx);
+    }
+    /* Wave 2 (T2-02, T2-03, T2-06): UNC 下载目录零探测、日志轮转 MAX_PATH 守卫与 so_err!=0 失败路径。 */
+    {
+        /* 1. T2-02: dir=\\unreachable\share\downloads 不得调用 GetFileAttributesW */
+        reset_mocks();
+        put_vfile(L"C:\\app\\aria2c.exe", "MZ", 2, 100);
+        const char *unc_conf = "dir=\\\\unreachable\\share\\downloads\n";
+        put_vfile(L"C:\\app\\aria2.conf", unc_conf, strlen(unc_conf), 100);
+        Aria2Proc ctx;
+        aria2_proc_init(&ctx);
+        WCHAR out_dir[MAX_PATH];
+        aria2_proc_get_download_dir(&ctx, out_dir, MAX_PATH);
+        CHECK(g_get_attr_unc_calls == 0);
+        CHECK(wcscmp(out_dir, L"\\\\unreachable\\share\\downloads") == 0);
+        aria2_proc_cleanup(&ctx);
+
+        /* 2. T2-03: 8 MiB 日志正常路径轮转为 .1；258 字符超 MAX_PATH 备份路径不调用 MoveFileExW */
+        reset_mocks();
+        VFile *big = put_vfile(L"C:\\app\\aria2.log", "x", 1, 100);
+        big->len = ARIA2_LOG_ROTATE_BYTES;
+        rotate_log_if_needed(L"C:\\app\\aria2.log");
+        CHECK(g_move_file_calls == 1);
+        CHECK(wcscmp(g_last_move_dst, L"C:\\app\\aria2.log.1") == 0);
+
+        WCHAR long_log[MAX_PATH];
+        wcscpy(long_log, L"C:\\");
+        size_t pos = 3;
+        while (pos < MAX_PATH - 2) long_log[pos++] = L'a';
+        long_log[pos] = L'\0'; /* len == 258; + ".1" == 260 >= MAX_PATH */
+        VFile *big_long = put_vfile(long_log, "x", 1, 100);
+        big_long->len = ARIA2_LOG_ROTATE_BYTES;
+        g_move_file_calls = 0;
+        rotate_log_if_needed(long_log);
+        CHECK(g_move_file_calls == 0);
+
+        /* 3. T2-06: connect_with_timeout 在 getsockopt 返回 so_err != 0 时必须判失败 */
+        reset_mocks();
+        g_so_err = 10061; /* WSAECONNREFUSED */
+        CHECK(aria2_rpc_update_trackers_cached(6800, "tok", "udp://t:80") == false);
+
+        /* 4. P2-02: 无 Content-Length 响应遇到 recv() < 0（超时/错误）必须置 recv_err 判失败，正常 EOF 才成功 */
+        reset_mocks();
+        g_omit_content_length = 1;
+        g_recv_err_after_rx = 0;
+        CHECK(aria2_rpc_update_trackers_cached(6800, "tok", "udp://t:80") == true);
+        reset_mocks();
+        g_omit_content_length = 1;
+        g_recv_err_after_rx = 1;
+        CHECK(aria2_rpc_update_trackers_cached(6800, "tok", "udp://t:80") == false);
+    }
+    printf("ALL PROC MOCK REGRESSION TESTS PASSED (22 groups)\n");
     return 0;
 }

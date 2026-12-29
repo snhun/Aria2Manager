@@ -79,7 +79,7 @@
 ## 构建、测试与发布 / Build, Test & Release
 
 - **Windows 构建**：`build_mingw.bat`（MinGW 构建，链接系统 `msvcrt.dll`，与官方 Release 一致）或 `build_msvc.bat`（本地 MSVC `/MT` 静态 CRT 构建，保留给习惯 MSVC 的开发者），均可传版本参数（如 `build_mingw.bat 1.1.3`）；脚本会预检依赖并把 exe 复制到当前目录（注意别覆盖正在运行的实例）。
-- **跨平台单测**：纯 C 4 模块测试 + 非 Windows 第 5 组 `proc_mock`（模拟 Win32/Winsock 回归停机时序；Windows 为 4 组）：
+- **跨平台单测**：纯 C 4 模块测试 + 非 Windows 2 组 Win32/Winsock 桩测试（`proc_mock`、`conf_watch`，共 6 组；Windows 为 4 组）：
 
   ```bash
   cmake -B build-tests -DCMAKE_BUILD_TYPE=Debug

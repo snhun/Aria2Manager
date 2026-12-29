@@ -34,6 +34,7 @@ typedef struct Aria2RpcRecvState {
     size_t max_bytes;            /* 接收缓冲区可用字节上限（不含结尾 '\0'） */
     bool   headers_parsed;
     bool   have_cl;
+    bool   failed;               /* 锁存错误态：一旦置位，后续任意 feed 均返回 ERROR */
     size_t expected_total;
 } Aria2RpcRecvState;
 

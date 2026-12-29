@@ -32,7 +32,7 @@ typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, int, void *,
 static WCHAR                 s_dir[MAX_PATH];
 static WCHAR                 s_latest_recent_dump[CRASH_NAME_CHARS + 1];
 static bool                  s_have_previous_dump = false;
-static volatile LONG         s_in_filter = 0;
+static volatile LONG         s_filter_tid = 0;
 static HMODULE               s_hdbg = NULL;
 static PFN_MiniDumpWriteDump s_write_dump = NULL;
 
@@ -302,9 +302,14 @@ static void write_minidump(const WCHAR *path, EXCEPTION_POINTERS *ep) {
 }
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
-    if (InterlockedExchange(&s_in_filter, 1) != 0) {
-        /* 另一线程正在落盘 minidump：短暂等待避免进程提前终止导致转储文件截断损坏。 */
-        Sleep(5000);
+    LONG tid = (LONG)GetCurrentThreadId();
+    if (tid == 0) tid = 1;
+    LONG owner = InterlockedCompareExchange(&s_filter_tid, tid, 0);
+    if (owner != 0) {
+        if (owner != tid) {
+            /* 另一线程正在落盘 minidump：短暂等待避免进程提前终止导致转储文件截断损坏。 */
+            Sleep(5000);
+        }
         return EXCEPTION_EXECUTE_HANDLER;
     }
 
@@ -314,7 +319,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
         write_minidump(path, ep);
     }
 
-    /* 进程即将终止，不复位 s_in_filter，防止并发线程重复写盘覆盖。 */
+    /* 进程即将终止，不复位 s_filter_tid，防止并发线程重复写盘覆盖。 */
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -392,7 +397,8 @@ void crash_handler_mark_notified(void) {
                             FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return;
 
-    bool written = win_write_file_exact(hf, utf8, (DWORD)(ulen - 1));
+    bool written = win_write_file_exact(hf, utf8, (DWORD)(ulen - 1)) &&
+                   (FlushFileBuffers(hf) != FALSE);
     CloseHandle(hf);
     if (!written) {
         DeleteFileW(tmp_path);
