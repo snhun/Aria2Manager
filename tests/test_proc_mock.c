@@ -1710,7 +1710,14 @@ int main(void) {
         g_omit_content_length = 1;
         g_recv_err_after_rx = 1;
         CHECK(aria2_rpc_update_trackers_cached(6800, "tok", "udp://t:80") == false);
+
+        /* 5. W4-P0-01: 无 Content-Length 响应在两次 recv 之间耗尽墙钟预算，必须置 recv_err 判失败 */
+        reset_mocks();
+        g_omit_content_length = 1;
+        g_drip_bytes = 45;
+        g_drip_interval_ms = 125; /* 第 1/2/3 包分别在 0/125/250ms 抵达，下一轮循环精确命中 elapsed >= timeout_ms */
+        CHECK(aria2_rpc_update_trackers_cached(6800, "tok", "udp://t:80") == false);
     }
-    printf("ALL PROC MOCK REGRESSION TESTS PASSED (22 groups)\n");
+    printf("ALL PROC MOCK REGRESSION TESTS PASSED (23 groups)\n");
     return 0;
 }

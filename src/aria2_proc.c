@@ -803,6 +803,7 @@ static bool send_local_rpc_with_ws2(const Ws2Api *ws2, int port, const char *jso
                 while (total < sizeof(resp) - 1) {
                     ULONGLONG elapsed = GetTickCount64() - start_tick;
                     if (elapsed >= (ULONGLONG)timeout_ms) {
+                        recv_err = true;
                         break;
                     }
                     DWORD remain_ms = (DWORD)((ULONGLONG)timeout_ms - elapsed);

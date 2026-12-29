@@ -82,7 +82,7 @@ if(WIN32)
         set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /c65001")
     else()
         target_compile_options(Aria2Manager PRIVATE
-            -finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra
+            -finput-charset=UTF-8 -fexec-charset=UTF-8 -Wall -Wextra -Werror
             # Release already defines NDEBUG via CMake toolchain flags; keep size-oriented -Os.
             $<$<NOT:$<CONFIG:Debug>>:-Os -ffunction-sections -fdata-sections>
         )
@@ -111,7 +111,7 @@ if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
                 MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
             target_compile_options(test_${name} PRIVATE /utf-8 /W4 /WX)
         else()
-            target_compile_options(test_${name} PRIVATE -Wall -Wextra)
+            target_compile_options(test_${name} PRIVATE -Wall -Wextra -Werror)
         endif()
         add_test(NAME ${name} COMMAND test_${name})
     endfunction()
@@ -129,13 +129,13 @@ if(ARIA2_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
             src/conf_text.c src/rpc_proto.c src/retry.c)
         target_include_directories(test_proc_mock PRIVATE tests/mock_win src)
         target_compile_definitions(test_proc_mock PRIVATE _CRT_SECURE_NO_WARNINGS)
-        target_compile_options(test_proc_mock PRIVATE -Wall -Wextra)
+        target_compile_options(test_proc_mock PRIVATE -Wall -Wextra -Werror)
         add_test(NAME proc_mock COMMAND test_proc_mock)
 
         add_executable(test_conf_watch tests/test_conf_watch.c)
         target_include_directories(test_conf_watch PRIVATE tests/mock_win src)
         target_compile_definitions(test_conf_watch PRIVATE _CRT_SECURE_NO_WARNINGS)
-        target_compile_options(test_conf_watch PRIVATE -Wall -Wextra)
+        target_compile_options(test_conf_watch PRIVATE -Wall -Wextra -Werror)
         add_test(NAME conf_watch COMMAND test_conf_watch)
     endif()
 endif()

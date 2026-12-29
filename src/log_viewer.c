@@ -186,17 +186,23 @@ static void theme_release(LogViewer *lv) {
  * ones: the edit control keeps using lv->font until WM_SETFONT is processed, so
  * deleting it up front would leave a dangling handle for that window.
  */
-static void theme_apply(LogViewer *lv, bool force) {
+static bool theme_equal(const LogTheme *a, const LogTheme *b) {
+    return a->dark == b->dark &&
+           a->high_contrast == b->high_contrast &&
+           a->win_bg == b->win_bg &&
+           a->edit_bg == b->edit_bg &&
+           a->edit_text == b->edit_text &&
+           a->frame == b->frame &&
+           a->bar_bg == b->bar_bg &&
+           a->bar_text == b->bar_text &&
+           a->bar_dim == b->bar_dim;
+}
+
+static void theme_apply(LogViewer *lv, bool force_colors) {
     LogTheme fresh;
     theme_resolve(&fresh);
-    bool need_colors = force || !lv->theme_ready ||
-                       (fresh.dark != lv->theme.dark) ||
-                       (fresh.high_contrast != lv->theme.high_contrast) ||
-                       (fresh.high_contrast &&
-                        (fresh.win_bg != lv->theme.win_bg ||
-                         fresh.edit_bg != lv->theme.edit_bg ||
-                         fresh.edit_text != lv->theme.edit_text));
-    bool need_fonts  = force || !lv->theme_ready || (lv->theme_dpi != lv->dpi);
+    bool need_colors = force_colors || !lv->theme_ready || !theme_equal(&fresh, &lv->theme);
+    bool need_fonts  = !lv->theme_ready || (lv->theme_dpi != lv->dpi);
     if (!need_colors && !need_fonts) {
         return;
     }
@@ -237,9 +243,9 @@ static void theme_apply(LogViewer *lv, bool force) {
     if (lv->hwnd) {
         InvalidateRect(lv->hwnd, NULL, FALSE);
     }
-    if (need_colors && !need_fonts && lv->edit_hwnd) {
-        /* Parent uses WS_CLIPCHILDREN, so a color-only theme change must
-           explicitly repaint the edit control and its themed scrollbar. */
+    if (need_colors && lv->edit_hwnd) {
+        /* Parent uses WS_CLIPCHILDREN, so any color theme change must
+           explicitly repaint the edit control and its themed scrollbar frame. */
         RedrawWindow(lv->edit_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
     }
 }
