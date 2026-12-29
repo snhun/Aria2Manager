@@ -302,6 +302,20 @@ void conf_watch_on_idle_timer(HWND hwnd) {
                         WATCH_TIMER_DEGRADED_POLL, CONF_WATCH_DEGRADED_POLL_MS);
 }
 
+void conf_watch_schedule_recheck(HWND hwnd) {
+    if (s_final_stopped) return;
+    if (hwnd) s_hwnd = hwnd;
+
+    HWND target = hwnd ? hwnd : s_hwnd;
+    if (!target) return;
+
+    if (s_timer_mode == WATCH_TIMER_DEBOUNCE || s_timer_mode == WATCH_TIMER_ERROR_RETRY) {
+        return;
+    }
+
+    schedule_conf_timer(target, WATCH_TIMER_ERROR_RETRY, CONF_WATCH_ERROR_RETRY_MS);
+}
+
 void conf_watch_handle_broken(HWND hwnd) {
     if (s_final_stopped) return;
     if (hwnd) s_hwnd = hwnd;

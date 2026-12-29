@@ -1,3 +1,5 @@
+/* Keep assert() active even when the compiler is invoked with -DNDEBUG. */
+#undef NDEBUG
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -212,11 +214,61 @@ static void test_w1_io_incomplete_keeps_pending(void) {
     conf_watch_stop();
 }
 
+static void test_w1b_schedule_recheck(void) {
+    HWND fake_hwnd = (HWND)(uintptr_t)0x1234;
+
+    /* 1. 健康监听态 -> 切至 ERROR_RETRY、等待句柄返回 NULL，到期返回 true 并恢复监听。 */
+    reset_watch_mock();
+    assert(conf_watch_start(L"C:\\app", L"C:\\app\\aria2.conf"));
+    assert(conf_watch_wait_handle() != NULL);
+    conf_watch_schedule_recheck(fake_hwnd);
+    assert(s_timer_mode == WATCH_TIMER_ERROR_RETRY);
+    assert(g_last_timer_ms == CONF_WATCH_ERROR_RETRY_MS);
+    assert(conf_watch_wait_handle() == NULL);
+    assert(conf_watch_on_debounce_timer(fake_hwnd) == true);
+    assert(s_timer_mode == WATCH_TIMER_NONE);
+    assert(!s_degraded);
+    assert(conf_watch_wait_handle() != NULL);
+
+    /* 2. 已有 WATCH_TIMER_DEBOUNCE 挂起 -> 不覆盖既有防抖模式与定时器。 */
+    g_overlapped_ok = TRUE;
+    g_overlapped_bytes = 0; /* 触发 WATCH_TIMER_DEBOUNCE */
+    conf_watch_on_signaled(fake_hwnd);
+    assert(s_timer_mode == WATCH_TIMER_DEBOUNCE);
+    int timers_before = g_set_timer_calls;
+    conf_watch_schedule_recheck(fake_hwnd);
+    assert(s_timer_mode == WATCH_TIMER_DEBOUNCE);
+    assert(g_set_timer_calls == timers_before);
+    assert(conf_watch_on_debounce_timer(fake_hwnd) == true);
+
+    /* 3. 降级模式 WATCH_TIMER_DEGRADED_POLL 下 -> 挂 ERROR_RETRY，到期返回 true；目录仍不可打开时退回 DEGRADED_POLL。 */
+    g_create_file_fail = TRUE;
+    conf_watch_handle_broken(fake_hwnd);
+    assert(s_degraded);
+    assert(s_timer_mode == WATCH_TIMER_DEGRADED_POLL);
+    conf_watch_schedule_recheck(fake_hwnd);
+    assert(s_timer_mode == WATCH_TIMER_ERROR_RETRY);
+    assert(g_last_timer_ms == CONF_WATCH_ERROR_RETRY_MS);
+    assert(conf_watch_on_debounce_timer(fake_hwnd) == true);
+    assert(s_degraded);
+    assert(s_timer_mode == WATCH_TIMER_DEGRADED_POLL);
+
+    /* 4. conf_watch_stop 后调用 -> 严格空操作、不挂定时器。 */
+    g_create_file_fail = FALSE;
+    conf_watch_stop();
+    int timers_after_stop = g_set_timer_calls;
+    conf_watch_schedule_recheck(fake_hwnd);
+    assert(s_timer_mode == WATCH_TIMER_NONE);
+    assert(g_set_timer_calls == timers_after_stop);
+    assert(conf_watch_wait_handle() == NULL);
+}
+
 int main(void) {
     test_t2_01_bogus_filename_length_no_oob();
     test_t2_03_idle_timer_recovery_sets_degraded_poll();
     test_t2_05_slash_and_target_switch();
     test_w1_io_incomplete_keeps_pending();
+    test_w1b_schedule_recheck();
     /* Wave 2 (T2-05): on_signaled 过滤/溢出/ENUM_DIR、debounce 3 模式、stop 后防重启。 */
     {
         reset_watch_mock();
